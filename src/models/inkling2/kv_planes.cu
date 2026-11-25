@@ -31,7 +31,8 @@ __launch_bounds__(kWarps * 32) __global__ void kv_store_kernel(KvStoreArgs a) {
     if (unit >= a.rows_count * a.heads) { return; }
     const int head = unit % a.heads;
     const int r    = unit / a.heads;
-    const int slot = physical(a.rows, r);
+    const int at   = physical(a.rows, r);
+    const int slot = a.ring != 0 ? at % a.ring : at;
     const int sequence = row_sequence(a.rows, r);
     const __half* src = a.src + head * a.src_head_stride + std::int64_t(r) * kKvRowDims;
     float x[4];

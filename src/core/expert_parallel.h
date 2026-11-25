@@ -28,8 +28,10 @@ namespace ninfer {
 class ExpertParallelExchange {
 public:
     // `input_bytes` and `part_bytes`: the largest input and part of one call.
+    // `kernel_copy_bytes`: rank 0 copies inputs and replies up to this size with a kernel instead of
+    // its copy queue (StageLinkOptions).
     ExpertParallelExchange(const DeviceContext& context, std::size_t input_bytes,
-                           std::size_t part_bytes);
+                           std::size_t part_bytes, std::size_t kernel_copy_bytes = 0);
     ~ExpertParallelExchange();
 
     ExpertParallelExchange(const ExpertParallelExchange&)            = delete;

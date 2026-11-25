@@ -181,6 +181,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                     .vision            = vision,
                                     .dspark   = dspark};
     if (dspine) { load.dspine = speculative.draft_model; }
+    load.cold_experts = options.cold_experts;
     // Expert parallelism: the routed experts divided over the devices, everything else on the
     // first. Without --tensor-split each device takes a share of its speed that fits beside what
     // it holds.
@@ -249,6 +250,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
         executor.draft_tokens = std::max(drafts, lookup_drafts);
     }
     executor.expert_cache_bytes = options.expert_cache_bytes;
+    executor.kv_stream = {.resident      = options.kv_resident_positions.value_or(0),
+                          .staging_bytes = options.kv_staging_bytes,
+                          .draft_window  = options.draft_window};
     executor.expert_dma_share   = hybrid.dma_share;
     executor.expert_cpu_threads = hybrid.cpu_threads;
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
@@ -285,6 +289,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     // sliding-window rings (window + chunk). A device without room for that chunk's workspace takes
     // the widest of 1024 and 512 that fits.
     for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
+        // An explicit narrower chunk leaves the workspace it does not take to the weights.
+        if (options.prefill_chunk != 0 && chunk > options.prefill_chunk && chunk > 512) { continue; }
         executor.prefill_chunk = chunk;
         try {
             instance->executor =
@@ -313,6 +319,19 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            ? " at most, growing with the sequences beside an elastic expert cache"
                            : "",
                        double(instance->executor->memory().workspace_bytes) / 1048576.0);
+    if (executor.kv_stream.resident != 0) {
+        const auto memory = instance->executor->memory();
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Inkling 2: Adaptive KV, %u positions of each full-attention visit on the "
+                           "device, older ones in pinned host memory through %.0f MiB of staging",
+                           memory.kv_stream_slots, double(memory.kv_stream_staging) / 1048576.0);
+    }
+    if (model->cold_bytes() != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Inkling 2: each layer's first %u experts in pinned host memory (%.0f MiB), "
+                           "read in place",
+                           options.cold_experts, double(model->cold_bytes()) / 1048576.0);
+    }
     if (model->expert_parallel()) {
         std::string ranges;
         for (std::size_t rank = 0; rank < device.size(); ++rank) {

@@ -810,6 +810,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.api_key = require_value("--api-key");
             continue;
         }
+        if (arg == "--api-key-env") {
+            // The key from an environment variable, so it stands on no command line.
+            const char* name  = require_value("--api-key-env");
+            const char* value = std::getenv(name);
+            if (value == nullptr || *value == 0) {
+                throw std::invalid_argument(std::string("--api-key-env: ") + name + " is not set");
+            }
+            options.api_key = value;
+            continue;
+        }
         if (arg == "--admin-token") {
             options.admin_token = require_value("--admin-token");
             if (options.admin_token.empty()) {
@@ -1309,6 +1319,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::parse_ngram_table_option(arg, options.ngram_table,
+                                              [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
+        if (product::parse_adaptive_kv_option(arg, options,
                                               [&] { return require_value(arg.c_str()); })) {
             continue;
         }

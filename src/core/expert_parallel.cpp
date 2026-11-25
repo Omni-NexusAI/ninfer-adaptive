@@ -6,7 +6,8 @@
 namespace ninfer {
 
 ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
-                                               std::size_t input_bytes, std::size_t part_bytes)
+                                               std::size_t input_bytes, std::size_t part_bytes,
+                                               std::size_t kernel_copy_bytes)
     : input_bytes_(input_bytes), part_bytes_(part_bytes) {
     if (context.size() < 2) {
         throw std::invalid_argument("expert parallelism needs at least two ranks");
@@ -19,9 +20,9 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
     for (std::size_t r = 1; r < context.size(); ++r) {
         Peer& peer = peers_[r];
         peer.down  = std::make_unique<StageLink>(
-            context, 0, r, StageLinkOptions{.slot_bytes = input_bytes, .slots = 2});
+            context, 0, r, StageLinkOptions{.slot_bytes = input_bytes, .slots = 2, .kernel_send_bytes = kernel_copy_bytes});
         peer.up = std::make_unique<StageLink>(
-            context, r, 0, StageLinkOptions{.slot_bytes = part_bytes, .slots = 2});
+            context, r, 0, StageLinkOptions{.slot_bytes = part_bytes, .slots = 2, .kernel_recv_bytes = kernel_copy_bytes});
         {
             RankBinding bind(context, r);
             peer.input = DeviceBuffer(input_bytes);

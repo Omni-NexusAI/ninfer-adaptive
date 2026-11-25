@@ -167,6 +167,7 @@ struct VisitPlan {
     // [sequences][kv heads][slots] addressing, one row of codes and one of scales per slot.
     KvArea k_codes, k_scales, v_codes, v_scales;
     int slots = 0, ring = 0;
+    int streamed = -1; // Adaptive KV: the full visit's index in KvStream
     std::int64_t seq_stride = 0, head_stride = 0;
     std::vector<DeviceBuffer> checkpoint; // sliding: every sequence's rings, K then V
 };
@@ -177,12 +178,33 @@ struct GraphEntry {
     bool warmed = false;
 };
 
+// Adaptive KV: a decode or verification pass that reads cold blocks, as the graphs of what lies
+// between its streamed visits' attentions and those attentions' arguments. The attentions run
+// between the graphs, eagerly: their launches and copies follow the context's length.
+struct SegmentedGraph {
+    struct Cut {
+        kernels::AttentionArgs attention;
+        int visit = 0;
+    };
+    std::vector<cudaGraphExec_t> segments; // one more than the cuts
+    std::vector<Cut> cuts;
+    bool warmed = false;
+
+    SegmentedGraph()                                 = default;
+    SegmentedGraph(const SegmentedGraph&)            = delete;
+    SegmentedGraph& operator=(const SegmentedGraph&) = delete;
+    ~SegmentedGraph() {
+        for (cudaGraphExec_t exec : segments) { cudaGraphExecDestroy(exec); }
+    }
+};
+
 // A DSpark drafter layer: its matrices (rows of the stored parents), vectors and caches.
 struct SparkLayer {
     Weight query, key, value, output, context_key, context_value, gate, up, down;
     const float *context_norm = nullptr, *attention_norm = nullptr, *ffn_norm = nullptr,
                 *query_norm = nullptr, *key_norm = nullptr, *context_key_norm = nullptr;
     VisitPlan cache; // full, k, v, slots, ring, strides, checkpoint
+    int window = 0;  // the positions a layer with a ring sees
 };
 
 // The DSpark drafter (Model::dspark()): its layers, the taps it reads, every sequence's ring of
@@ -244,6 +266,8 @@ struct Executor::Impl {
     KvFormat kvfmt; // the caches' storage: F16, or the quantized full-attention visits of rk8v4/rk4v4
     DeviceBuffer staging_k, staging_v;
     bool growing = false;
+    std::unique_ptr<KvStream> kv_stream;
+    int split_size = 0;
     std::vector<KvArea*> sequence_areas;
     std::atomic<std::uint64_t> kv_backed{0};
     std::uint64_t kv_fixed = 0;
@@ -264,6 +288,9 @@ struct Executor::Impl {
     std::unique_ptr<ExpertParallelExchange> expert_exchange;
     DeviceBuffer expert_pack;
     std::unique_ptr<models::DividedHead> divided_head;
+    DeviceBuffer cold_slots; // kColdSlots of the layers' largest expert
+    std::int64_t cold_slot = 0;
+    static constexpr int kColdSlots = 4;
     mutable std::mutex expert_stats_mutex;
     ExpertDeliveryStats expert_startup_stats;
     // head: the vocabulary's rows; head_tiles: the stored rows the matrix kernel reads for them,
@@ -285,6 +312,8 @@ struct Executor::Impl {
     std::uint64_t kv_bytes      = 0;
     int decode_splits_full = 1, decode_splits_sliding = 1;
     std::map<std::uint32_t, GraphEntry> graphs;
+    std::map<std::uint32_t, std::unique_ptr<SegmentedGraph>> segmented;
+    SegmentedGraph* capturing = nullptr; // the pass being captured in segments
     std::vector<std::uint32_t> verify_widths;
     std::unique_ptr<dspine::Runtime> spine;
     std::unique_ptr<Spark> spark;
@@ -338,6 +367,18 @@ struct Executor::Impl {
         ring         = int(round_up(config.sliding_window + kR, 16));
         prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
         global_slots = int(round_up(options.max_context + 1, 256));
+        const bool streaming = options.kv_stream.resident != 0;
+        int full_slots       = global_slots;
+        if (streaming) {
+            if (options.sequences != 1) {
+                throw std::invalid_argument("Adaptive KV serves one sequence (--max-concurrency 1)");
+            }
+            if (growing) {
+                throw std::invalid_argument("Adaptive KV needs device experts or a fixed expert cache "
+                                            "(--expert-cache-mib)");
+            }
+            full_slots = KvStream::ring_slots(options.kv_stream.resident, global_slots);
+        }
         positions.assign(options.sequences, 0);
         ring_floor.assign(options.sequences, 0);
         const auto& w  = model.weights();
@@ -378,7 +419,7 @@ struct Executor::Impl {
             std::size_t needed = 0;
             for (const auto& [layer, pass] : schedule) {
                 needed += config.full_attention[layer]
-                              ? std::size_t(global_slots) * full_slot_bytes
+                              ? std::size_t(full_slots) * full_slot_bytes
                               : (options.checkpoints ? 2 : 1) * std::size_t(ring) *
                                     2 * std::size_t(kv_heads) * row_f16 * std::size_t(sequences);
             }
@@ -407,6 +448,7 @@ struct Executor::Impl {
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
             layers.push_back(plan_layer(i));
         }
+        int streamed_visits = 0;
         for (std::size_t v = 0; v < schedule.size(); ++v) {
             const auto [layer, pass] = schedule[v];
             VisitPlan p;
@@ -417,8 +459,9 @@ struct Executor::Impl {
             p.restart      = config.core(layer) && layer == config.core_start && pass > 0;
             p.control      = config.core(layer) && pass > 0;
             p.start        = layer % config.block_size == 0;
-            p.slots        = p.full ? global_slots : ring;
-            p.ring         = p.full ? 0 : ring;
+            p.slots        = p.full ? full_slots : ring;
+            p.ring         = p.full ? (streaming ? full_slots : 0) : ring;
+            if (p.full && streaming) { p.streamed = streamed_visits++; }
             p.head_stride  = std::int64_t(p.slots) * kD;
             p.seq_stride   = p.head_stride * kv_heads;
             const bool grows = growing && p.full;
@@ -490,6 +533,25 @@ struct Executor::Impl {
                 ? std::clamp((32 * sms + kv_divisor - 1) / kv_divisor, 1, 512)
                 : std::clamp(2 * sms / kv_divisor, 1, 512);
         decode_splits_sliding = 16;
+        if (streaming) {
+            // Fixed splits, so a block holds whole ones and a split's keys never move.
+            split_size = 2048;
+            while (std::int64_t(split_size) * 512 < global_slots) { split_size *= 2; }
+            if (KvStream::kBlock % split_size != 0) {
+                throw std::invalid_argument("Adaptive KV: at most 2,097,152 positions");
+            }
+            decode_splits_full = std::max(2, (global_slots + split_size - 1) / split_size);
+            const int near     = int(config.relative_extent) + 64;
+            kv_stream = std::make_unique<KvStream>(device, kvfmt, kv_heads, streamed_visits, full_slots,
+                                                   global_slots, near, options.kv_stream.staging_bytes);
+            for (const VisitPlan& p : visits) {
+                if (p.streamed < 0) { continue; }
+                kv_stream->bind(p.streamed, {{static_cast<std::uint8_t*>(p.k_codes.p),
+                                              static_cast<std::uint8_t*>(p.k_scales.p),
+                                              static_cast<std::uint8_t*>(p.v_codes.p),
+                                              static_cast<std::uint8_t*>(p.v_scales.p)}});
+            }
+        }
         const std::size_t rows = std::max<std::size_t>(options.prefill_chunk, sequences);
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
@@ -541,6 +603,15 @@ struct Executor::Impl {
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (options.dspine) { make_spine(); }
         allocate_expert_peers();
+        if (model.cold_bank(0) != nullptr) {
+            const std::int64_t w = config.moe_intermediate_size;
+            for (const LayerPlan& p : layers) {
+                if (p.bf16) { continue; }
+                cold_slot = std::max(cold_slot, kernels::cold_slot_bytes(2 * w * p.gate_up_row_bytes,
+                                                                         std::int64_t(hidden) * p.down_row_bytes));
+            }
+            if (cold_slot > 0) { cold_slots = DeviceBuffer(std::size_t(cold_slot) * kColdSlots); }
+        }
         if (!model.expert_banks().empty()) { plan_delivery(); }
     }
 
@@ -598,7 +669,7 @@ struct Executor::Impl {
         if (mw.down_scale) { p.down_scale = fp32(model, *mw.down_scale, e); }
         if (model.expert_residency() == ExpertResidency::Device) {
             const auto bank_tables = [&](WeightId gate_up_id, WeightId down_id, std::uint32_t first,
-                                         std::uint32_t last) {
+                                         std::uint32_t last, const ColdBank* cold = nullptr) {
                 const Weight gate_up = matrix(model, {gate_up_id});
                 const Weight down    = matrix(model, {down_id});
                 const bool bf16      = gate_up.qtype == QType::BF16 && down.qtype == QType::BF16;
@@ -629,6 +700,16 @@ struct Executor::Impl {
                     table[3 * e + x] = static_cast<const std::byte*>(down.qdata) +
                                        std::int64_t(x - first) * hidden * p.down_row_bytes;
                 }
+                if (cold != nullptr) {
+                    // Experts [0, cold->count) in mapped host memory, which the kernels read in place.
+                    for (std::uint32_t x = 0; x < cold->count; ++x) {
+                        const auto* gu = cold->gate_up + std::int64_t(x) * 2 * width * p.gate_up_row_bytes;
+                        table[x]         = gu;
+                        table[e + x]     = gu + std::int64_t(width) * p.gate_up_row_bytes;
+                        table[2 * e + x] = gu;
+                        table[3 * e + x] = cold->down + std::int64_t(x) * hidden * p.down_row_bytes;
+                    }
+                }
                 bool gate_up_aligned = true, down_aligned = true;
                 for (std::size_t j = 0; j < table.size(); ++j) {
                     const auto address = reinterpret_cast<std::uintptr_t>(table[j]);
@@ -648,8 +729,10 @@ struct Executor::Impl {
                 for (std::size_t r = 0; r < device.size(); ++r) {
                     const auto [first, last] = model.expert_range(r);
                     RankBinding bind(device, r);
-                    (r == 0 ? p.tables : p.peer_tables[r]) = bank_tables(
-                        mw.gate_up_shares.at(r), mw.down_shares.at(r), first, last);
+                    const ColdBank* cold = r == 0 ? model.cold_bank(i) : nullptr;
+                    (r == 0 ? p.tables : p.peer_tables[r]) =
+                        bank_tables(mw.gate_up_shares.at(r), mw.down_shares.at(r),
+                                    cold != nullptr ? cold->count : first, last, cold);
                 }
             }
         } else {
@@ -818,6 +901,11 @@ struct Executor::Impl {
                                options.sequences;
         std::size_t bytes = 0;
         for (const bool full : dc.full_attention) {
+            const std::uint32_t narrow = options.kv_stream.draft_window;
+            if (full && narrow != 0 && narrow < options.max_context) {
+                bytes += (options.checkpoints ? 2 : 1) * round_up(std::max<std::size_t>(narrow, 1024) + kR, 256) * kv;
+                continue;
+            }
             bytes += full ? std::size_t(round_up(options.max_context + 1, 256)) * kv
                           : (options.checkpoints ? 2 : 1) * std::size_t(ring) * kv;
         }
@@ -896,6 +984,17 @@ struct Executor::Impl {
             c.full         = dc.full_attention[i];
             c.slots        = c.full ? global_slots : ring;
             c.ring         = c.full ? 0 : ring;
+            l.window       = d->window;
+            if (c.full && options.kv_stream.draft_window != 0 &&
+                options.kv_stream.draft_window < options.max_context) {
+                // The drafter's full layer over its newest positions: drafts are proposals, so its
+                // window changes how many the target keeps, never what it writes.
+                l.window = int(std::max<std::uint32_t>(options.kv_stream.draft_window,
+                                                       std::uint32_t(window)));
+                c.full   = false;
+                c.slots  = int(round_up(std::size_t(l.window) + kR, 256));
+                c.ring   = c.slots;
+            }
             c.head_stride  = std::int64_t(c.slots) * kD;
             c.seq_stride   = c.head_stride * kv_heads;
             for (KvArea* area : {&c.k, &c.v}) {
@@ -1021,7 +1120,7 @@ struct Executor::Impl {
             ra.x           = kv;
             ra.stride      = 2 * kvd;
             ra.heads       = kv_heads;
-            ra.begin       = layer.cache.full ? 0 : std::max(0, n - d.window);
+            ra.begin       = layer.cache.full ? 0 : std::max(0, n - layer.window);
             ra.end         = n;
             ra.norm        = layer.context_key_norm;
             ra.eps         = dc.rms_norm_eps;
@@ -1065,7 +1164,8 @@ struct Executor::Impl {
         auto* gu       = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * 2 * w * 4).data);
         auto* mid      = static_cast<__nv_bfloat16*>(workspace->alloc_bytes(std::size_t(b) * w * 2).data);
         void* act      = workspace->alloc_bytes(gguf::vector_activation_bytes(w, b)).data;
-        const int splits_sliding = 4;
+        const int splits_sliding    = 4;
+        const int spark_splits_full = std::min(decode_splits_full, 32);
         auto* partial = static_cast<float*>(workspace->alloc_bytes(
             kernels::attention_workspace_floats(b, query_heads,
                                                 std::max(decode_splits_full, splits_sliding)) * 4).data);
@@ -1102,11 +1202,11 @@ struct Executor::Impl {
             aa.seq_stride  = l.cache.seq_stride;
             aa.head_stride = l.cache.head_stride;
             aa.ring        = l.cache.ring;
-            aa.window      = l.cache.full ? 0 : d.window + b;
+            aa.window      = l.cache.full ? 0 : l.window + b;
             aa.query_heads = query_heads;
             aa.kv_heads    = kv_heads;
             aa.scale       = 1.0f / std::sqrt(float(kD));
-            aa.splits      = l.cache.full ? decode_splits_full : splits_sliding;
+            aa.splits      = l.cache.full || l.window > d.window ? spark_splits_full : splits_sliding;
             aa.uniform     = true;
             aa.partial     = partial;
             aa.out_q       = attn.rows;
@@ -1195,7 +1295,7 @@ struct Executor::Impl {
         tokens[0] = anchor;
         for (int i = 0; i < b; ++i) { pos[i] = std::int32_t(first) + i; }
         stage(tokens, pos, seq);
-        run_graph(48 + std::uint32_t(k), [&] { spark_pass(k); });
+        run_graph(48 + std::uint32_t(k), -1, [&] { spark_pass(k); });
         d.copied->record(stream);
         d.copied->synchronize();
         const auto* host = static_cast<const std::uint8_t*>(d.host->data());
@@ -1482,6 +1582,7 @@ struct Executor::Impl {
         add(t * q_floats * 4);            // q
         add(t * query_heads * 16 * 4);    // r
         add(kernels::attention_workspace_floats(int(t), query_heads, 1) * 4); // far field states
+        if (options.kv_stream.resident != 0) { add(t * query_heads * 4 * 4); } // their lanes
         add(t * q_floats * 2);            // attention out BF16
         add(t * h * 4);                   // output product
         if (kvfmt.staged()) { add(t * 2 * kvd * 2); } // a quantized visit's F16 staging (kv_store reads it)
@@ -1503,6 +1604,7 @@ struct Executor::Impl {
             moe += round_up(gguf::moe_matrix_activation_bytes(int(width), int(pairs)), kAlign);
             moe += round_up(pairs * h * 4, kAlign);
             if (model.expert_parallel()) {
+                moe += round_up(std::size_t(config.num_experts) * 32, kAlign) + kAlign; // cold_fetch
                 moe += round_up(pairs * 4, kAlign) +
                        round_up(gguf::moe_routing_bytes(int(config.num_experts), int(pairs)), kAlign) +
                        round_up(t * h * 8, kAlign);
@@ -1564,7 +1666,11 @@ struct Executor::Impl {
             std::max(expert_input(t, false).bytes, expert_input(gguf::kMaxVectorColumns, true).bytes);
         const std::size_t part = std::size_t(t) * hidden * 8;
         expert_pack            = DeviceBuffer(input);
-        expert_exchange        = std::make_unique<ExpertParallelExchange>(device, input, part);
+        expert_exchange        = std::make_unique<ExpertParallelExchange>(
+            device, input, part,
+            // The history's copies fill the first device's copy queue, which a driver of one queue
+            // would make each small exchange wait behind.
+            options.kv_stream.resident != 0 && serialized_copy_queue() ? std::size_t(256) << 10 : 0);
         expert_peers.resize(device.size());
         for (std::size_t r = 1; r < device.size(); ++r) {
             RankBinding bind(device, r);
@@ -1578,6 +1684,8 @@ struct Executor::Impl {
         const int columns = gguf::kMaxVectorColumns;
         // Only the q8_1 decode head divides; a model with BF16 matrices has no such calls.
         if (bf16_rows) { return; }
+        // Adaptive KV leaves the other devices' memory to the experts.
+        if (options.kv_stream.resident != 0) { return; }
         if (!models::DividedHead::divides(head, device.size())) { return; }
         const auto speed        = rank_copy_bandwidth(device);
         const auto free         = rank_free_bytes(device);
@@ -1626,13 +1734,30 @@ struct Executor::Impl {
                      std::pair<std::uint32_t, std::uint32_t> range, const void* act,
                      const __nv_bfloat16* x, const std::int32_t* ids, const float* weights,
                      const float* pair_scale, int t, unsigned long long* fixed,
-                     WorkspaceArena& space, cudaStream_t on) {
+                     WorkspaceArena& space, cudaStream_t on, int cold = 0) {
         auto scope  = space.scope();
         const int e = int(config.num_experts), k = int(config.top_k_experts);
         const int width = int(config.moe_intermediate_size);
         const int pairs = t * k;
         auto* mine = static_cast<std::int32_t*>(space.alloc_bytes(std::size_t(pairs) * 4).data);
         gguf::moe_keep_experts(ids, pairs, int(range.first), int(range.second), mine, on);
+        if (cold > 0 && cold_slot > 0 && !p.bf16 && act != nullptr && t <= gguf::kMaxVectorColumns) {
+            kernels::ColdFetchArgs f;
+            f.ids       = mine;
+            f.pairs     = pairs;
+            f.experts   = e;
+            f.cold      = cold;
+            f.max_slots = kColdSlots;
+            f.table     = tables;
+            f.dynamic   = static_cast<const void**>(space.alloc_bytes(4 * std::size_t(e) * sizeof(void*)).data);
+            f.slots     = static_cast<unsigned char*>(cold_slots.p);
+            f.slot_bytes    = cold_slot;
+            f.gate_up_bytes = 2 * std::int64_t(width) * p.gate_up_row_bytes;
+            f.down_bytes    = std::int64_t(hidden) * p.down_row_bytes;
+            f.assigned = static_cast<std::int32_t*>(space.alloc_bytes(kColdSlots * 4).data);
+            kernels::cold_fetch(f, on);
+            tables = f.dynamic;
+        }
         const gguf::MoeRouting routing = gguf::moe_sort_routes(
             mine, pairs, e, space.alloc_bytes(gguf::moe_routing_bytes(e, pairs)).data, on);
         const gguf::MoeTable gate_up{tables + 2 * e, p.gate_up_row_bytes, 2 * width, hidden,
@@ -1719,8 +1844,10 @@ struct Executor::Impl {
             expert_exchange->reply(r, part, slot, peer.stream);
         }
         auto* fixed = static_cast<unsigned long long*>(workspace->alloc_bytes(part).data);
+        const ColdBank* cold = model.cold_bank(std::uint32_t(&p - layers.data()));
         expert_part(p, static_cast<const void* const*>(p.tables.p), model.expert_range(0), act, x,
-                    ids, weights, pair_scale, t, fixed, *workspace, stream);
+                    ids, weights, pair_scale, t, fixed, *workspace, stream,
+                    cold != nullptr ? int(cold->count) : 0);
         std::vector<const unsigned long long*> parts;
         for (void* received : expert_exchange->collect(part, slot, stream)) {
             parts.push_back(static_cast<const unsigned long long*>(received));
@@ -1859,6 +1986,7 @@ struct Executor::Impl {
         int first = 0;              // a prompt chunk's first position
         int kept  = 0;              // a prompt chunk's rows the sequence keeps
         bool keep = false;          // a decode or verification call keeps its rows' history
+        int end = 0;                // a decode or verification call's end position (Adaptive KV)
         int row_group = 1;          // a verification's rows a full visit's attention block takes
         kernels::Rows rows;
         States states;
@@ -2311,6 +2439,7 @@ struct Executor::Impl {
                 store.rows_count      = t;
                 store.heads           = kv_heads;
                 store.dst             = plane;
+                store.ring            = vp.ring;
                 kernels::kv_store(store, stream);
             }
         }
@@ -2348,13 +2477,19 @@ struct Executor::Impl {
             aa.kv_heads    = kv_heads;
             aa.scale       = 1.0f / std::sqrt(float(kD));
             aa.splits      = c.chunk ? 1 : (lp.full ? decode_splits_full : decode_splits_sliding);
+            const bool streamed = vp.streamed >= 0;
+            if (streamed) {
+                aa.ring       = vp.ring;
+                aa.paged      = true;
+                aa.split_size = c.chunk ? 0 : split_size;
+            }
+            const bool whole = ka.ring == 0 || streamed;
             // A prompt chunk far enough into a full visit runs its far field on tensor cores.
-            if (c.chunk && lp.full && ka.ring == 0 &&
-                c.first > int(config.relative_extent)) {
+            if (c.chunk && lp.full && whole && c.first > int(config.relative_extent)) {
                 aa.far = static_cast<float*>(workspace->alloc_bytes(
                     kernels::attention_workspace_floats(t, query_heads, 1) * 4).data);
             }
-            if (!c.chunk && lp.full && ka.ring == 0 && c.row_group > 1) {
+            if (!c.chunk && lp.full && whole && c.row_group > 1) {
                 // The groups: at most ceil(t / row_group), one more for each further sequence.
                 aa.row_group  = c.row_group;
                 aa.row_groups = std::min(t, (t + c.row_group - 1) / c.row_group +
@@ -2368,7 +2503,20 @@ struct Executor::Impl {
             aa.gate_stride = lp.query_rows;
             aa.out         = attn;
             aa.out_q       = attn_q.rows;
-            kernels::attention(aa, stream);
+            if (streamed && kv_stream->cold_blocks() > 0) {
+                if (c.chunk) {
+                    if (aa.far == nullptr) { throw std::logic_error("inkling2: a cold chunk without a far field"); }
+                    aa.far_lanes = static_cast<float*>(workspace->alloc_bytes(
+                        std::size_t(t) * query_heads * 4 * 4).data);
+                }
+                if (capturing != nullptr) {
+                    cut_segment(aa, vp.streamed);
+                } else {
+                    streamed_attention(aa, vp.streamed, c.end);
+                }
+            } else {
+                kernels::attention(aa, stream);
+            }
         }
         if (staging && c.kept > 0) {
             kernels::RingCopyArgs back = keep;
@@ -2433,6 +2581,55 @@ struct Executor::Impl {
             const auto [begin, end] = kept_history(c);
             kernels::keep_products(ra, begin, end, stream);
         }
+    }
+
+    // A streamed visit's attention over its cold blocks and its ring. `end`: a decode or
+    // verification call's end position.
+    void streamed_attention(kernels::AttentionArgs aa, int visit, int end) {
+        const int cold = kv_stream->cold_blocks(), per_block = KvStream::kBlock / split_size;
+        const bool chunk = aa.rows.chunk;
+        for (int b = 0; b < cold; ++b) {
+            kernels::AttentionArgs part = aa;
+            kv_stream->acquire(visit, b, part.k_plane, part.v_plane, stream);
+            part.ring = 0;
+            if (chunk) {
+                part.near_field = false;
+                part.far_first  = b * KvStream::kBlock;
+                part.far_stop   = part.far_first + KvStream::kBlock;
+                part.far_last   = false;
+            } else {
+                part.combine     = false;
+                part.split_first = b * per_block;
+                part.split_count = per_block;
+            }
+            kernels::attention(part, stream);
+            kv_stream->release(visit, b, stream);
+        }
+        if (chunk) {
+            aa.far_first = cold * KvStream::kBlock;
+        } else {
+            aa.split_first = cold * per_block;
+            aa.split_count = (end + split_size - 1) / split_size - aa.split_first;
+        }
+        kernels::attention(aa, stream);
+    }
+
+    void begin_segment() {
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    }
+    void end_segment() {
+        cudaGraph_t graph = nullptr;
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        cudaGraphExec_t exec     = nullptr;
+        const cudaError_t status = cudaGraphInstantiate(&exec, graph, 0);
+        cudaGraphDestroy(graph);
+        CUDA_CHECK(status);
+        capturing->segments.push_back(exec);
+    }
+    void cut_segment(const kernels::AttentionArgs& aa, int visit) {
+        end_segment();
+        capturing->cuts.push_back({aa, visit});
+        begin_segment();
     }
 
     // The routed experts of layer `p` for the call's MoE input; their product lands where the
@@ -2650,6 +2847,7 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, first + std::uint32_t(t));
+        if (kv_stream) { kv_stream->prepare(first, first + std::uint32_t(t), stream); }
         std::vector<std::int32_t> pos(t), starts;
         for (int i = 0; i < t; ++i) { pos[i] = std::int32_t(first) + i; }
         if (branching) {
@@ -2767,10 +2965,11 @@ struct Executor::Impl {
     // `keep` (a decode step) each row's drafter taps go into its sequence's lane; a verification
     // keeps them for commit(). Both keep every row's convolution history (positions a later call
     // rewrites when commit() keeps fewer).
-    void decode_body(int b, bool keep, int row_group = 1) {
+    void decode_body(int b, bool keep, int row_group = 1, std::uint32_t end = 0) {
         workspace->reset();
         auto scope = workspace->scope();
         Call c;
+        c.end            = int(end);
         c.t              = b;
         c.row_group      = row_group;
         c.q8             = !bf16_rows;
@@ -2793,9 +2992,46 @@ struct Executor::Impl {
     }
 
     template <typename Body>
-    void run_graph(std::uint32_t key, Body&& body) {
+    void run_segmented(std::uint32_t key, int end, Body&& body) {
+        auto& entry = segmented[key];
+        if (!entry) { entry = std::make_unique<SegmentedGraph>(); }
+        if (!entry->warmed) {
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            body();
+            entry->warmed = true;
+            return;
+        }
+        if (entry->segments.empty()) {
+            capturing = entry.get();
+            begin_segment();
+            try {
+                body();
+            } catch (...) {
+                cudaGraph_t discard = nullptr;
+                cudaStreamEndCapture(stream, &discard);
+                if (discard != nullptr) { cudaGraphDestroy(discard); }
+                capturing = nullptr;
+                throw;
+            }
+            end_segment();
+            capturing = nullptr;
+        }
+        for (std::size_t i = 0; i < entry->segments.size(); ++i) {
+            CUDA_CHECK(cudaGraphLaunch(entry->segments[i], stream));
+            if (i < entry->cuts.size()) {
+                streamed_attention(entry->cuts[i].attention, entry->cuts[i].visit, end);
+            }
+        }
+    }
+
+    template <typename Body>
+    void run_graph(std::uint32_t key, int end, Body&& body) {
         if (!options.cuda_graphs) {
             body();
+            return;
+        }
+        if (end >= 0 && kv_stream && kv_stream->cold_blocks() > 0) {
+            run_segmented(key, end, body);
             return;
         }
         GraphEntry& entry = graphs[key];
@@ -2831,8 +3067,10 @@ struct Executor::Impl {
             seq[i] = std::int32_t(sequences[i]);
         }
         for (int i = 0; i < b; ++i) { back(sequences[i], positions[sequences[i]] + 1); }
+        const std::uint32_t end = positions[sequences[0]] + 1;
+        if (kv_stream) { kv_stream->prepare(end - 1, end, stream); }
         stage(tokens, pos, seq);
-        run_graph(std::uint32_t(b), [&] { decode_body(b, true); });
+        run_graph(std::uint32_t(b), int(end), [&] { decode_body(b, true, 1, end); });
         for (int i = 0; i < b; ++i) { positions[sequences[i]] += 1; }
     }
 
@@ -2874,10 +3112,12 @@ struct Executor::Impl {
             }
         }
         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
+        const std::uint32_t end = positions[sequences[0]] + row_widths[0];
+        if (kv_stream) { kv_stream->prepare(positions[sequences[0]], end, stream); }
         stage(tokens, pos, seq);
         // A full visit's attention reads each key tile once for up to four rows of a sequence.
-        run_graph(16 + std::uint32_t(rows),
-                  [&] { decode_body(rows, false, std::min(rows, kernels::kMaxRowGroup)); });
+        run_graph(16 + std::uint32_t(rows), int(end),
+                  [&] { decode_body(rows, false, std::min(rows, kernels::kMaxRowGroup), end); });
         verify_widths = std::move(row_widths);
     }
 
@@ -3060,6 +3300,11 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 image: pages do not hold the image");
         }
         std::size_t at = 0;
+        if (kv_stream) {
+            // The host blocks' rows are copied here and now: what a flush or a pass still moves first.
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            if (!save) { kv_stream->reserve(position); }
+        }
         const auto copy = [&](std::uint8_t* device, std::size_t bytes) {
             while (bytes > 0) {
                 const std::size_t in_page = std::min(bytes, page_bytes - at % page_bytes);
@@ -3077,6 +3322,10 @@ struct Executor::Impl {
         const std::size_t head_bytes = std::size_t(global_slots) * kD * sizeof(__half);
         for (const VisitPlan* p : cache_plans()) {
             if (p->full) {
+                if (p->streamed >= 0) {
+                    copy_streamed(*p, position, pages, page_bytes, at, save);
+                    continue;
+                }
                 if (p->k_codes.p != nullptr) {
                     for (const KvArea* area :
                          {&p->k_codes, &p->k_scales, &p->v_codes, &p->v_scales}) {
@@ -3115,6 +3364,42 @@ struct Executor::Impl {
         copy(static_cast<std::uint8_t*>(checkpoint ? history_kept.p : history.p) + sequence * bytes,
              bytes);
         if (spine) { spine->copy_image(spine->lane(sequence, checkpoint ? 1 : 0), position, copy); }
+        if (kv_stream && !save) { kv_stream->adopt(position, stream); }
+    }
+
+    // Adaptive KV: a streamed visit's rows below `position` between an image's pages and the host
+    // blocks (the ring for a saved image's rows the host does not hold yet), in the order copy_image
+    // keeps a resident visit's.
+    void copy_streamed(const VisitPlan& p, std::uint32_t position, std::span<std::byte* const> pages,
+                       std::size_t page_bytes, std::size_t& at, bool save) {
+        for (int plane = 0; plane < 4; ++plane) {
+            const std::size_t row = kv_stream->row_bytes(plane);
+            for (int h = 0; h < kv_heads; ++h) {
+                for (std::uint32_t q = 0; q < position;) {
+                    const std::uint32_t stop =
+                        std::min<std::uint32_t>(position, (q / KvStream::kBlock + 1) * KvStream::kBlock);
+                    const bool host  = !save || stop <= kv_stream->flushed_end();
+                    std::uint8_t* from = host ? kv_stream->host_row(p.streamed, plane, h, q)
+                                              : kv_stream->ring_row(p.streamed, plane, h, q);
+                    std::size_t bytes = std::size_t(stop - q) * row;
+                    while (bytes > 0) {
+                        const std::size_t in_page = std::min(bytes, page_bytes - at % page_bytes);
+                        std::byte* page           = pages[at / page_bytes] + at % page_bytes;
+                        if (!save) {
+                            std::memcpy(from, page, in_page);
+                        } else if (host) {
+                            std::memcpy(page, from, in_page);
+                        } else {
+                            CUDA_CHECK(cudaMemcpyAsync(page, from, in_page, cudaMemcpyDeviceToHost, stream));
+                        }
+                        from += in_page;
+                        bytes -= in_page;
+                        at += in_page;
+                    }
+                    q = stop;
+                }
+            }
+        }
     }
 
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
@@ -3175,6 +3460,9 @@ ExecutorMemory Executor::memory() const noexcept {
                           .kv_grows        = impl_->growing,
                           .history_bytes   = impl_->history_bytes,
                           .workspace_bytes = impl_->workspace_bytes,
+                          .kv_stream_slots = impl_->kv_stream ? std::uint32_t(impl_->kv_stream->slots()) : 0,
+                          .kv_stream_staging = impl_->kv_stream ? impl_->kv_stream->device_bytes() : 0,
+                          .kv_stream = impl_->kv_stream ? impl_->kv_stream->stats() : KvStreamStats{},
                           .vision_encode_bytes = impl_->tower ? impl_->tower->workspace_bytes() : 0,
                           .vision_owned_bytes  = impl_->vision_owned_bytes(),
                           .drafter_bytes   = impl_->spine   ? impl_->spine->device_bytes()

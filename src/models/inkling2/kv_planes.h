@@ -18,6 +18,7 @@ struct KvStoreArgs {
     std::int64_t src_head_stride = 0;
     int rows_count = 0, heads = 0;
     KvPlaneView dst;
+    int ring = 0; // Adaptive KV: position p at slot p % ring (0: slot p)
 };
 void kv_store(const KvStoreArgs& args, cudaStream_t stream);
 

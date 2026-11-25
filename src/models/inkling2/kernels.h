@@ -240,6 +240,24 @@ struct AttentionArgs {
     int query_heads = 0, kv_heads = 0;
     float scale = 1.0f;
     int splits  = 1;
+    // Adaptive KV: split s of a row reads the keys [s * split_size, (s + 1) * split_size) (a multiple
+    // of 16; 0: the keys divide over the splits a row needs), so a split's keys do not depend on the
+    // row's position. `splits` * split_size covers every position.
+    int split_size = 0;
+    // Adaptive KV: a full visit's history in parts. A decode or verification call runs the splits
+    // [split_first, split_first + split_count) into `partial` only (split_count 0: every split) and
+    // merges them only with `combine`; a prompt chunk's far field runs the keys [far_first, far_stop)
+    // (multiples of 32; far_stop 0: to its end) and continues the states of the parts before it when
+    // far_first > 0. far_lanes: [T][query_heads][4] floats that keep the states' sums between parts
+    // as the kernel holds them (null with the far field in one part).
+    int split_first = 0, split_count = 0;
+    bool partials = true, combine = true;
+    int far_first = 0, far_stop = 0;
+    float* far_lanes = nullptr;
+    bool far_field = true, near_field = true, far_last = true;
+    // A full visit whose planes are a ring of `ring` slots (position p in slot p % ring), which hold
+    // every key the call reads from it.
+    bool paged   = false;
     bool uniform = false;
     float* partial = nullptr; // decode: attention_workspace_floats
     // A full visit's decode or verification call (window 0, no ring): up to `row_group` (1 to
@@ -474,6 +492,26 @@ struct SparkStepArgs {
 };
 [[nodiscard]] std::size_t spark_step_floats(int vocab);
 void spark_step(const SparkStepArgs& args, cudaStream_t stream);
+
+// Experts [0, cold) of a layer lie in mapped host memory (ColdBank). Before a decode or verification
+// call's products: the cold experts among its pairs (`ids`, other ranks' pairs negative) go into up
+// to `max_slots` device slots in ascending order, and `dynamic` ([4][experts] pointers: gate, up,
+// [gate; up], down) takes their addresses there and `table`'s for every other expert. A cold expert
+// past the slots is read in place.
+inline constexpr int kColdTail = 512; // bytes past an expert's rows its kernels may read
+struct ColdFetchArgs {
+    const std::int32_t* ids = nullptr;
+    int pairs = 0, experts = 0, cold = 0, max_slots = 0;
+    const void* const* table = nullptr;
+    const void** dynamic     = nullptr;
+    unsigned char* slots     = nullptr;
+    std::int64_t slot_bytes = 0, gate_up_bytes = 0, down_bytes = 0;
+    std::int32_t* assigned = nullptr; // [max_slots]
+};
+[[nodiscard]] constexpr std::int64_t cold_slot_bytes(std::int64_t gate_up, std::int64_t down) {
+    return (gate_up + kColdTail + 255) / 256 * 256 + (down + kColdTail + 255) / 256 * 256;
+}
+void cold_fetch(const ColdFetchArgs& args, cudaStream_t stream);
 
 // sums[i] += products[i] for i < n when *flag is nonzero: the 2^-32 fixed-point sums of the
 // routed experts the CPU computed for a call (ExpertDelivery), added as the expert kernels add

@@ -121,7 +121,14 @@ endif()
 # _sm70, one per unit; the router in ninfer_ops calls them): each unit instantiates dozens of
 # kernels, and a DLL can name at most 65535 exports. The DLL links its own copy of the device
 # layer's launch helpers (core/device_launch.cpp), bound to its own CUDA runtime.
-if(NINFER_WINDOWS_KERNEL_DLL)
+if(NINFER_WINDOWS_KERNEL_DLL AND NINFER_PREBUILT_KERNELS)
+  # A kernel DLL an equal commit's release built (with its import library) in place of compiling it.
+  add_library(ninfer_kernels SHARED IMPORTED GLOBAL)
+  set_target_properties(ninfer_kernels PROPERTIES
+    IMPORTED_LOCATION "${NINFER_PREBUILT_KERNELS}/bin/ninfer_kernels.dll"
+    IMPORTED_IMPLIB "${NINFER_PREBUILT_KERNELS}/lib/ninfer_kernels.lib")
+  target_link_libraries(ninfer_ops PRIVATE ninfer_kernels)
+elseif(NINFER_WINDOWS_KERNEL_DLL)
   add_library(ninfer_kernels SHARED
     $<TARGET_OBJECTS:ninfer_ggml_quants> $<TARGET_OBJECTS:ninfer_device_tier>
     $<TARGET_OBJECTS:ninfer_device_route>)

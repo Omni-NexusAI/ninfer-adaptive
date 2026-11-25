@@ -13,6 +13,11 @@ namespace ninfer {
 // host-to-device copy behind such a wait uses MappedHostBuffer instead where this is true.
 [[nodiscard]] bool serialized_copy_queue() noexcept;
 
+// Copies `bytes` between device memory of the current device and pinned host memory it maps
+// (cudaHostAlloc), either way round, with a kernel on `stream`: both ends 16-byte aligned. A copy that
+// takes no place in the device's copy queue.
+void copy_with_kernel(void* destination, const void* source, std::size_t bytes, cudaStream_t stream);
+
 // Pinned host memory that every device also maps into its address space, so a kernel reads it in
 // place: its copy to device memory is an exact, capturable kernel launch on the compute queue.
 class MappedHostBuffer {

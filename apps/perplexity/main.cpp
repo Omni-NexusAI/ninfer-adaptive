@@ -76,6 +76,8 @@ struct Options {
     ninfer::HybridExpertOptions hybrid_experts;
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident;
+    std::uint64_t kv_staging_bytes = 0;
+    std::uint32_t draft_window = 0, cold_experts = 0;
 #if defined(NINFER_SM8X_COMPAT)
     // FP8 E4M3 KV attention has no SM86 implementation, so the upstream default would fail at
     // engine construction on this fork. INT8 group-64 is the qualified quantized profile here.
@@ -318,6 +320,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                        option, out.ngram_table, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_prompt_route_option(
                        option, out.prompt_routes, [&] { return value(option.data()); }, false)) {
+        } else if (ninfer::product::parse_adaptive_kv_option(
+                       option, out, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_kv_resident_option(
                        option, out.kv_resident, [&] { return value(option.data()); })) {
         } else if (ninfer::product::switch_option(option, "rope-yarn",
@@ -502,6 +506,9 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.hybrid_experts                = options.hybrid_experts;
     engine_options.ngram_table                   = options.ngram_table;
     engine_options.kv_resident_positions         = options.kv_resident;
+    engine_options.kv_staging_bytes              = options.kv_staging_bytes;
+    engine_options.draft_window                  = options.draft_window;
+    engine_options.cold_experts                  = options.cold_experts;
     engine_options.max_context      = options.context;
     engine_options.kv_cache         = options.kv;
     engine_options.kv_cache_automatic = !options.kv_explicit;

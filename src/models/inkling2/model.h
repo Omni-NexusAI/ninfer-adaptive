@@ -12,6 +12,7 @@
 #include "artifact/materializer.h"
 #include "core/device.h"
 #include "core/expert_delivery.h"
+#include "core/host_pages.h"
 #include "core/startup.h"
 #include "models/dspine/model.h"
 #include "models/inkling2/config.h"
@@ -89,6 +90,14 @@ struct TextWeights {
     std::vector<LayerWeights> layers;
 };
 
+// A layer's first `count` experts in host memory mapped into the devices (LoadOptions::cold_experts):
+// the addresses the devices read their rows at.
+struct ColdBank {
+    std::uint32_t count      = 0;
+    const std::byte* gate_up = nullptr;
+    const std::byte* down    = nullptr;
+};
+
 struct ExpertBanks {
     QType gate_up_type{}, down_type{};
     std::uint64_t gate_up_row_bytes = 0, down_row_bytes = 0;
@@ -143,6 +152,10 @@ struct LoadOptions {
     // routed experts; empty for one device. Everything else stays on rank 0, and the experts must
     // be device resident.
     std::vector<double> expert_split;
+    // Expert parallelism: every layer's first experts stay in pinned host memory, which rank 0 reads
+    // in place over its bus. An artifact whose layers hold their least routed experts first makes
+    // these rarely read. Rank 0's share must hold more experts than these.
+    std::uint32_t cold_experts = 0;
     // Binds the artifact's `vision` component, which must then exist, in this placement.
     VisionPlacement vision = VisionPlacement::None;
     bool dspark            = false; // bind the artifact's DSpark drafter
@@ -164,6 +177,10 @@ public:
     // [first, second) rank `rank` holds.
     [[nodiscard]] bool expert_parallel() const noexcept { return !expert_split_.empty(); }
     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> expert_range(std::size_t rank) const;
+    [[nodiscard]] const ColdBank* cold_bank(std::uint32_t layer) const {
+        return cold_banks_.empty() ? nullptr : &cold_banks_.at(layer);
+    }
+    [[nodiscard]] std::uint64_t cold_bytes() const noexcept { return cold_ ? cold_->size() : 0; }
     // Host or disk experts: one bank per stored layer, in layer order.
     [[nodiscard]] std::span<const ExpertBanks> expert_banks() const noexcept { return expert_banks_; }
     [[nodiscard]] std::uint64_t expert_pinned_bytes() const noexcept {
@@ -223,6 +240,8 @@ private:
     ExpertResidency expert_residency_ = ExpertResidency::Device;
     std::vector<double> expert_split_;
     std::vector<ExpertBanks> expert_banks_;
+    std::unique_ptr<HostPages> cold_;
+    std::vector<ColdBank> cold_banks_;
     std::vector<std::filesystem::path> expert_files_;
     std::optional<VisionConfig> vision_config_;
     std::optional<VisionWeights> vision_;

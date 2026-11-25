@@ -27,7 +27,31 @@ __global__ void copy_mapped_bytes(unsigned char* destination, const unsigned cha
     }
 }
 
+constexpr unsigned kWordThreads = 128;
+
+__global__ void copy_words(uint4* destination, const uint4* source, std::size_t words,
+                           unsigned char* tail_to, const unsigned char* tail_from, int tail) {
+    const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+    for (std::size_t at = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; at < words; at += stride) {
+        destination[at] = source[at];
+    }
+    if (blockIdx.x == 0 && int(threadIdx.x) < tail) { tail_to[threadIdx.x] = tail_from[threadIdx.x]; }
+}
+
 } // namespace
+
+void copy_with_kernel(void* destination, const void* source, std::size_t bytes, cudaStream_t stream) {
+    if (bytes == 0) { return; }
+    const std::size_t words = bytes / 16;
+    const int tail          = int(bytes % 16);
+    const auto blocks       = static_cast<unsigned>(
+        std::clamp<std::size_t>((words + kWordThreads - 1) / kWordThreads, 1, 256));
+    copy_words<<<blocks, kWordThreads, 0, stream>>>(
+        static_cast<uint4*>(destination), static_cast<const uint4*>(source), words,
+        static_cast<unsigned char*>(destination) + words * 16,
+        static_cast<const unsigned char*>(source) + words * 16, tail);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 bool serialized_copy_queue() noexcept {
 #ifdef _WIN32

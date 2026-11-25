@@ -1,6 +1,7 @@
 #include "core/stage_link.h"
 
 #include "core/device_wait.h"
+#include "core/mapped_host_copy.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -44,7 +45,8 @@ std::size_t pieces_for(LinkTransport transport, std::size_t bytes) {
 StageLink::StageLink(const DeviceContext& context, std::size_t from_rank, std::size_t to_rank,
                      StageLinkOptions options)
     : from_rank_(from_rank), to_rank_(to_rank), slots_(options.slots),
-      slot_bytes_(options.slot_bytes) {
+      slot_bytes_(options.slot_bytes), kernel_send_bytes_(options.kernel_send_bytes),
+      kernel_recv_bytes_(options.kernel_recv_bytes) {
     if (from_rank >= context.size() || to_rank >= context.size()) {
         throw std::out_of_range("StageLink rank is out of range");
     }
@@ -120,7 +122,8 @@ void StageLink::release() noexcept {
 StageLink::StageLink(StageLink&& other) noexcept
     : from_rank_(other.from_rank_), to_rank_(other.to_rank_), from_device_(other.from_device_),
       to_device_(other.to_device_), transport_(other.transport_), slots_(other.slots_),
-      slot_bytes_(other.slot_bytes_), ring_(std::move(other.ring_)) {
+      slot_bytes_(other.slot_bytes_), kernel_send_bytes_(other.kernel_send_bytes_),
+      kernel_recv_bytes_(other.kernel_recv_bytes_), ring_(std::move(other.ring_)) {
     other.ring_.clear();
     other.slots_ = 0;
 }
@@ -133,6 +136,8 @@ StageLink& StageLink::operator=(StageLink&& other) noexcept {
     from_device_ = other.from_device_;
     to_device_   = other.to_device_;
     transport_   = other.transport_;
+    kernel_send_bytes_ = other.kernel_send_bytes_;
+    kernel_recv_bytes_ = other.kernel_recv_bytes_;
     slots_       = other.slots_;
     slot_bytes_  = other.slot_bytes_;
     ring_        = std::move(other.ring_);
@@ -216,7 +221,7 @@ void StageLink::send(const void* source, std::size_t bytes, std::size_t slot,
     Slot& target                  = ring_[slot];
     const std::size_t pieces      = pieces_for(transport_, bytes);
     target.pieces                 = pieces;
-    const std::size_t piece_bytes = (bytes + pieces - 1) / pieces;
+    const std::size_t piece_bytes = ((bytes + pieces - 1) / pieces + 15) / 16 * 16;
     const cudaMemcpyKind kind     = transport_ == LinkTransport::StagedHost
                                         ? cudaMemcpyDeviceToHost
                                         : cudaMemcpyDeviceToDevice;
@@ -224,7 +229,10 @@ void StageLink::send(const void* source, std::size_t bytes, std::size_t slot,
     for (std::size_t piece = 0; piece < pieces; ++piece) {
         const std::size_t offset = std::min(piece * piece_bytes, bytes);
         const std::size_t length = std::min(piece_bytes, bytes - offset);
-        if (length != 0) {
+        if (length != 0 && transport_ == LinkTransport::StagedHost && bytes <= kernel_send_bytes_) {
+            copy_with_kernel(static_cast<std::byte*>(target.data) + offset,
+                             static_cast<const std::byte*>(source) + offset, length, from_stream);
+        } else if (length != 0) {
             check(cudaMemcpyAsync(static_cast<std::byte*>(target.data) + offset,
                                   static_cast<const std::byte*>(source) + offset, length, kind,
                                   from_stream),
@@ -240,7 +248,7 @@ void StageLink::recv(void* destination, std::size_t bytes, std::size_t slot,
 
     Slot& source                  = ring_[slot];
     const std::size_t pieces      = source.pieces;
-    const std::size_t piece_bytes = (bytes + pieces - 1) / pieces;
+    const std::size_t piece_bytes = ((bytes + pieces - 1) / pieces + 15) / 16 * 16;
     const cudaMemcpyKind kind     = transport_ == LinkTransport::StagedHost
                                         ? cudaMemcpyHostToDevice
                                         : cudaMemcpyDeviceToDevice;
@@ -251,7 +259,10 @@ void StageLink::recv(void* destination, std::size_t bytes, std::size_t slot,
         check(cudaStreamWaitEvent(to_stream, source.filled[piece], 0), "recv wait");
         // Read after the wait: only then is `to_stream` part of the capture the send was in.
         const unsigned long long capture = capture_id(to_stream);
-        if (length != 0) {
+        if (length != 0 && transport_ == LinkTransport::StagedHost && bytes <= kernel_recv_bytes_) {
+            copy_with_kernel(static_cast<std::byte*>(destination) + offset,
+                             static_cast<const std::byte*>(source.data) + offset, length, to_stream);
+        } else if (length != 0) {
             check(cudaMemcpyAsync(static_cast<std::byte*>(destination) + offset,
                                   static_cast<const std::byte*>(source.data) + offset, length,
                                   kind, to_stream),
