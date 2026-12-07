@@ -36,7 +36,7 @@ void validate_curve(const SequenceCapacityCurve& curve) {
             throw std::invalid_argument("sequence capacity curve has an empty device reservation");
         }
     }
-    if (curve.minimum_main_page_groups < curve.maximum_main_page_groups &&
+    if (!curve.host_backed_kv && curve.minimum_main_page_groups < curve.maximum_main_page_groups &&
         curve.bytes_per_additional_main_page_group == 0) {
         throw std::invalid_argument("expandable sequence capacity curve has zero byte stride");
     }
@@ -173,6 +173,12 @@ KvCapacityResolution resolve_on_curve(const KvCapacityPolicy& policy,
         pages = explicit_page_groups(policy, curve);
         break;
     case KvCapacityMode::Automatic:
+        if (curve.host_backed_kv) {
+            // Host-backed KV costs the device only its staging buffer, so there is no page axis to
+            // shrink: the caller must say how much context it wants.
+            throw std::invalid_argument(
+                "host-backed KV requires explicit --kv-capacity");
+        }
         if (available_runtime_bytes < policy.automatic_headroom_bytes) {
             throw std::invalid_argument(
                 "automatic KV headroom requires " +

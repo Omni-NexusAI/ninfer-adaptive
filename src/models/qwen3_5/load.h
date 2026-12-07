@@ -78,6 +78,12 @@ struct StageSizing {
     // every device.
     bool automatic_kv               = false;
     std::uint64_t kv_headroom_bytes = 0;
+    // The KV lives in pinned host memory behind a staging buffer: the full-attention layers cost no
+    // device KV bytes, `kv_staging_bytes` is the staging buffer size, and `kv_home_rank` restricts
+    // staging (and all full-attention KV execution) to one pipeline rank when set.
+    bool host_backed_kv      = false;
+    std::uint64_t kv_staging_bytes = 0;
+    std::optional<std::size_t> kv_home_rank;
 };
 [[nodiscard]] std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
                                                               LoadOptions options,

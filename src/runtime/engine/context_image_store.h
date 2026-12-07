@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -84,6 +85,20 @@ static_assert(sizeof(ContextMediaMark) == 16);
 struct MessageCheckpoint {
     static constexpr std::uint32_t kGrain = 256, kSlack = 512, kLong = 768, kSeparation = 64;
 
+    // NINFER_CHECKPOINT_AT_MESSAGE_START=1 (Adaptive KV fork, 2026-11-27): with the last message long,
+    // the checkpoint lies at its start, the boundary below it, instead of inside it. For clients that
+    // rebuild the end of their last message on every turn (Agent Zero appends a ~18K-token [EXTRAS]
+    // block of memories and skills to it): the next prompt keeps the history up to that message's start
+    // and departs inside it, farther back than the sliding-window rings reach, so a checkpoint inside
+    // the message never serves and the whole prompt was prefilled again.
+    [[nodiscard]] static bool at_message_start() {
+        static const bool on = [] {
+            const char* value = std::getenv("NINFER_CHECKPOINT_AT_MESSAGE_START");
+            return value != nullptr && value[0] == '1';
+        }();
+        return on;
+    }
+
     [[nodiscard]] static std::uint32_t at(std::span<const prefix_cache::TapHint> hints,
                                           std::uint32_t end,
                                           std::span<const std::uint32_t> frontiers,
@@ -101,7 +116,7 @@ struct MessageCheckpoint {
         const std::uint32_t low = k > 1 ? bounds[k - 2] : 0;
         std::uint32_t frontier  = 0;
         if (top - low >= kLong) {
-            frontier = (top - kSlack) / kGrain * kGrain;
+            frontier = k > 1 && at_message_start() ? low : (top - kSlack) / kGrain * kGrain;
         } else if (k > 2 && low - bounds[k - 3] >= kLong) {
             frontier = low;
         }

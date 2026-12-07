@@ -117,6 +117,18 @@ struct StageRuntime {
         TensorParallelPartials prompt_partials = TensorParallelPartials::Fp32;
     };
     std::optional<TensorParallel> tensor_parallel;
+
+    // Phase 2 remote attention (`--kv-home-device`): every text full-attention layer runs its KV
+    // read/write core on `home_rank`, receiving packed BF16 [qn, kn, v] from `src_rank` and
+    // returning ungated BF16 attention output `a` before `src_rank` applies the gate + output
+    // projection. Empty unless `--kv-home-device` is enabled on a pipeline-staged model.
+    struct RemoteAttention {
+        std::size_t home_rank = 0;
+        std::vector<std::optional<StageLink>> to_home;
+        std::vector<std::optional<StageLink>> from_home;
+        std::uint32_t next_slot = 0;
+    };
+    std::optional<RemoteAttention> remote_attention;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

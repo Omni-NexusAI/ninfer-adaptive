@@ -154,6 +154,9 @@ struct SequencePlanningInputs {
     // Loaded LoRA adapters, and whether control vectors are loaded.
     std::uint32_t steering_adapters = 0;
     bool steering_vectors           = false;
+    bool kv_stream                  = false;
+    std::optional<std::size_t> kv_home_rank;
+    std::vector<std::size_t> kv_staging_bytes_by_rank;
 };
 
 } // namespace ninfer::models::qwen3_5::detail
@@ -193,6 +196,9 @@ struct SequencePlanImpl {
     ContextCacheOptions context_cache;
     std::uint32_t steering_adapters = 0;
     bool steering_vectors           = false;
+    bool kv_stream                  = false;
+    std::optional<std::size_t> kv_home_rank;
+    std::vector<std::size_t> kv_staging_bytes_by_rank;
     PersistentLayout persistent;
     WorkspacePlan workspace;
     std::size_t graph_allowance_bytes    = 0;

@@ -11,6 +11,7 @@
 #include "core/gdn_replay_records.h"
 #include "core/host_kv_arena.h"
 #include "core/kv_expert_loan.h"
+#include "core/kv_stream/pinned_plane_pool.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/sampling.h"
 #include "core/decode_graph.h"
@@ -31,6 +32,7 @@
 #include "models/qwen3_5/program/planning/output_budget.h"
 #include "models/qwen3_5/program/planning/resource_projection.h"
 #include "models/qwen3_5/execution/text.h"
+#include "models/qwen3_5/execution/paged_kv_stream.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_prefill.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
@@ -1013,6 +1015,12 @@ public:
     // loop walks stages, so every existing workspace call site keeps using one arena object.
     std::vector<DeviceArena> workspace_storage_by_rank;
     WorkspaceArena work;
+    // Host-backed KV pools must outlive `decoder`, whose planes hold non-owning DeviceSpans into
+    // them.
+    std::optional<kv_stream::PinnedPlanePool> text_kv_host_pool;
+    std::optional<kv_stream::PinnedPlanePool> mtp_kv_host_pool;
+    std::vector<std::unique_ptr<execution::PagedKvStream>> paged_kv_streams;
+    std::vector<execution::PagedKvStream*> paged_kv_stream_ptrs;
     std::unique_ptr<qwen3_5::DecoderState> decoder;
     std::unique_ptr<HostKVArena> host_kv_arena;
     std::unique_ptr<LogicalKVPageStore> text_kv_pages;

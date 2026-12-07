@@ -60,6 +60,7 @@ void configure_text_card(TextContext& card, const ExecutionCore& execution,
     card.set_gdn_state_action(GdnStateAction::UpdateInPlace, nullptr);
     card.set_mtp_proposal_extent(mtp_proposal_extent);
     card.set_fast_prefill_kernel(execution.fast_prefill_kernel);
+    card.set_paged_kv_streams(execution.kv_streams);
     if (execution.proposal_head == ProposalHead::Full) {
         card.set_proposal_head(nullptr, nullptr, 0);
         return;
@@ -1366,7 +1367,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get()},
+             mtp_attention_window, experts.get(), steering.get(), paged_kv_stream_ptrs},
             text_kv_view(sequence),
             mtp_kv_view(sequence),
             decoder->text_kv,
@@ -2006,6 +2007,7 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
                                     &decoder->text_kv, nullptr);
         card.set_expert_runtime(experts.get());
         card.set_steering(steering.get());
+        card.set_paged_kv_streams(paged_kv_stream_ptrs);
         card.set_rope_yarn(rope_yarn);
         card.set_fast_prefill_kernel(fast_prefill_kernel);
         card.set_gdn_state_action(execution::GdnStateAction::UpdateInPlace, nullptr);

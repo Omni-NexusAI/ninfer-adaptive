@@ -1,5 +1,7 @@
 #include "models/qwen3_5/state/decoder_state.h"
 
+#include "core/kv_stream/pinned_plane_pool.h"
+
 #include "ninfer/ops/softmax_attention.h"
 #include "ops/kv_cache/d256_profile.h"
 
@@ -22,7 +24,8 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
                               std::uint32_t position_ranks, std::uint32_t layers,
                               std::uint32_t capacity, std::int32_t kv_heads, std::int32_t head_dim,
                               KvCacheStorage storage, std::int32_t table_rows,
-                              std::uint32_t physical_page_groups, bool invariant_attention) {
+                              std::uint32_t physical_page_groups, bool invariant_attention,
+                              bool host_backed_kv) {
     if (layers == 0 ||
         layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         kv_heads <= 0 || head_dim <= 0 || table_rows <= 0) {
@@ -58,6 +61,10 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
                       position_ranks > static_cast<std::uint32_t>(builders.size()) ||
                       position_ranks > physical_page_groups)) {
         throw std::invalid_argument("Paged KV position ranks are invalid");
+    }
+    if (host_backed_kv && (positions || !head_shares.empty())) {
+        throw std::invalid_argument(
+            "Host-backed Paged KV does not support head shares or position-split attention");
     }
     const auto rank_of = [&](std::uint32_t layer) {
         return layer_rank.empty() ? std::size_t{0} : layer_rank[layer];
@@ -117,11 +124,13 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
     }
     std::sort(table_ranks.begin(), table_ranks.end());
 
+    DeviceKVPagePoolSpec pool_spec{.page_group_count = physical_page_groups,
+                                   .geometry         = std::move(geometry)};
     PagedKVCacheLayout out{
         .pages =
-            plan_device_kv_page_pool(builders, plane_rank,
-                                     DeviceKVPagePoolSpec{.page_group_count = physical_page_groups,
-                                                          .geometry         = std::move(geometry)}),
+            host_backed_kv
+                ? plan_host_backed_kv_page_pool(plane_rank, pool_spec)
+                : plan_device_kv_page_pool(builders, plane_rank, pool_spec),
         .execution_tables = {},
         .layers           = layers,
         .max_context      = capacity,
@@ -159,12 +168,14 @@ DecoderStateLayout plan_decoder_state(std::span<LayoutBuilder* const> builders,
                                 spec.text_kv_position_ranks, spec.full_attention_layers,
                                 spec.capacity, spec.kv_heads, spec.attention_head_dim,
                                 spec.kv_storage, spec.kv_table_rows,
-                                spec.text_physical_page_groups, spec.invariant_attention);
+                                spec.text_physical_page_groups, spec.invariant_attention,
+                                spec.host_backed_kv);
     if (spec.enable_mtp) {
         layout.mtp_kv = plan_cache(spec.mtp_kv_head_shares.empty() ? builders.first(1) : builders,
                                    {}, spec.mtp_kv_head_shares, 0, spec.mtp_layers, spec.capacity,
                                    spec.kv_heads, spec.attention_head_dim, spec.kv_storage,
-                                   spec.kv_table_rows, spec.mtp_physical_page_groups, false);
+                                   spec.kv_table_rows, spec.mtp_physical_page_groups, false,
+                                   spec.host_backed_kv);
     }
     return layout;
 }
@@ -173,7 +184,12 @@ PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
     : PagedKVCache(std::span<const DeviceSpan>(&backing, 1), layout) {}
 
 PagedKVCache::PagedKVCache(std::span<const DeviceSpan> backings, const PagedKVCacheLayout& layout)
-    : pages_(backings, layout.pages), execution_tables_(backings, layout.execution_tables, pages_),
+    : PagedKVCache(backings, layout, std::span<const DeviceSpan>{}) {}
+
+PagedKVCache::PagedKVCache(std::span<const DeviceSpan> backings, const PagedKVCacheLayout& layout,
+                           std::span<const DeviceSpan> host_plane_backings)
+    : pages_(backings, layout.pages, host_plane_backings),
+      execution_tables_(backings, layout.execution_tables, pages_),
       layers_(layout.layers), max_context_(layout.max_context), kv_heads_(layout.kv_heads),
       head_dim_(layout.head_dim), storage_(layout.storage), head_shares_(layout.head_shares),
       position_ranks_(layout.position_ranks),
@@ -256,12 +272,45 @@ std::size_t DecoderStateLayout::kv_payload_bytes() const noexcept {
     return text_kv.payload_bytes() + (mtp_kv ? mtp_kv->payload_bytes() : 0);
 }
 
+std::size_t DecoderStateLayout::device_kv_payload_bytes() const noexcept {
+    return text_kv.device_payload_bytes() + (mtp_kv ? mtp_kv->device_payload_bytes() : 0);
+}
+
+std::vector<kv_stream::PinnedPlaneRequest>
+host_plane_requests(const PagedKVCacheLayout& layout) {
+    std::vector<kv_stream::PinnedPlaneRequest> out;
+    if (!layout.host_backed()) { return out; }
+    out.reserve(layout.pages.planes.size());
+    for (const DeviceKVPlaneLayout& plane : layout.pages.planes) {
+        out.push_back(kv_stream::PinnedPlaneRequest{
+            .bytes     = plane.host_backed ? plane.storage.region.bytes : 0,
+            .alignment = plane.geometry.alignment});
+    }
+    return out;
+}
+
+std::vector<kv_stream::PinnedPlaneRequest>
+host_plane_requests(const DecoderStateLayout& layout) {
+    std::vector<kv_stream::PinnedPlaneRequest> out = host_plane_requests(layout.text_kv);
+    if (layout.mtp_kv) {
+        const std::vector<kv_stream::PinnedPlaneRequest> mtp = host_plane_requests(*layout.mtp_kv);
+        out.insert(out.end(), mtp.begin(), mtp.end());
+    }
+    return out;
+}
+
 DecoderState::DecoderState(DeviceSpan backing, const DecoderStateLayout& layout)
     : DecoderState(std::span<const DeviceSpan>(&backing, 1), layout) {}
 
 DecoderState::DecoderState(std::span<const DeviceSpan> backings, const DecoderStateLayout& layout)
-    : text_kv(backings, layout.text_kv) {
-    if (layout.mtp_kv) { mtp_kv.emplace(backings, *layout.mtp_kv); }
+    : DecoderState(backings, layout, std::span<const DeviceSpan>{},
+                   std::span<const DeviceSpan>{}) {}
+
+DecoderState::DecoderState(std::span<const DeviceSpan> backings, const DecoderStateLayout& layout,
+                           std::span<const DeviceSpan> text_host_planes,
+                           std::span<const DeviceSpan> mtp_host_planes)
+    : text_kv(backings, layout.text_kv, text_host_planes) {
+    if (layout.mtp_kv) { mtp_kv.emplace(backings, *layout.mtp_kv, mtp_host_planes); }
 }
 
 PagedKVCache* DecoderState::mtp_cache() noexcept { return mtp_kv ? &*mtp_kv : nullptr; }

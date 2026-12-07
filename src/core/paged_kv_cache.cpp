@@ -6,6 +6,7 @@
 #include "ninfer/request.h"
 
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <new>
@@ -176,9 +177,71 @@ KVExecutionTableLayout plan_kv_execution_tables(LayoutBuilder& builder,
     return layout;
 }
 
+// Plans a pool that lives in pinned host memory. Every plane gets its own fresh builder, so each
+// region's offset is that plane's start and its bytes are exactly its own storage size; the layout
+// carries no device reservation. A residue plane's page_stride is refused: a host plane is a whole
+// pool's pages of one geometry, never one rank's slice.
+DeviceKVPagePoolLayout plan_host_backed_kv_page_pool(std::span<const std::size_t> plane_rank,
+                                                    const DeviceKVPagePoolSpec& spec) {
+    const std::int32_t physical_pages =
+        checked_i32(spec.page_group_count, "Paged KV physical page count");
+    validate_geometry(spec.geometry);
+    if (plane_rank.size() != spec.geometry.planes.size()) {
+        throw std::invalid_argument("Paged KV plane rank map does not cover every plane");
+    }
+    for (const KVPlaneGeometry& plane : spec.geometry.planes) {
+        if (plane.page_stride > 1) {
+            throw std::invalid_argument("A host-backed Paged KV plane cannot be a residue plane");
+        }
+    }
+
+    DeviceKVPagePoolLayout layout;
+    layout.spec = spec;
+    layout.planes.reserve(spec.geometry.planes.size());
+    for (std::size_t index = 0; index < spec.geometry.planes.size(); ++index) {
+        const KVPlaneGeometry& plane = spec.geometry.planes[index];
+        LayoutBuilder builder;
+        DeviceKVPlaneLayout planned;
+        planned.geometry    = plane;
+        planned.rank        = plane_rank[index];
+        planned.host_backed = true;
+        const std::string label = "Host-backed Paged KV plane " + std::to_string(index);
+        const std::int32_t pages = plane.local_pages(physical_pages);
+        if (pages <= 0) {
+            throw std::invalid_argument(label + " holds no page of the pool");
+        }
+        if (spec.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor) {
+            planned.storage = builder.add_tensor(
+                plane.dtype, {plane.leading_extent, kPagedKVPageSize, plane.head_extent, pages},
+                plane.alignment, label);
+        } else {
+            planned.storage = builder.add_tensor(
+                plane.dtype, {plane.leading_extent, kPagedKVPageSize, pages, plane.head_extent},
+                plane.alignment, label);
+        }
+        layout.planes.push_back(planned);
+    }
+    return layout;
+}
+
 std::size_t DeviceKVPagePoolLayout::payload_bytes() const noexcept {
     std::size_t total = 0;
     for (const DeviceKVPlaneLayout& plane : planes) { total += plane.storage.region.bytes; }
+    return total;
+}
+
+bool DeviceKVPagePoolLayout::has_host_backed_planes() const noexcept {
+    for (const DeviceKVPlaneLayout& plane : planes) {
+        if (plane.host_backed) { return true; }
+    }
+    return false;
+}
+
+std::size_t DeviceKVPagePoolLayout::host_payload_bytes() const noexcept {
+    std::size_t total = 0;
+    for (const DeviceKVPlaneLayout& plane : planes) {
+        if (plane.host_backed) { total += plane.storage.region.bytes; }
+    }
     return total;
 }
 
@@ -269,10 +332,19 @@ DeviceKVPagePool::DeviceKVPagePool(DeviceSpan backing, const DeviceKVPagePoolLay
 
 DeviceKVPagePool::DeviceKVPagePool(std::span<const DeviceSpan> backings,
                                    const DeviceKVPagePoolLayout& layout)
+    : DeviceKVPagePool(backings, layout, std::span<const DeviceSpan>{}) {}
+
+DeviceKVPagePool::DeviceKVPagePool(std::span<const DeviceSpan> backings,
+                                   const DeviceKVPagePoolLayout& layout,
+                                   std::span<const DeviceSpan> host_plane_backings)
     : spec_(layout.spec) {
     validate_geometry(spec_.geometry);
     if (layout.planes.size() != spec_.geometry.planes.size() || layout.planes.empty()) {
         throw std::invalid_argument("Paged KV device layout plane inventory is inconsistent");
+    }
+    if (!host_plane_backings.empty() &&
+        host_plane_backings.size() != layout.planes.size()) {
+        throw std::invalid_argument("Paged KV host plane backings cover only some planes");
     }
 
     const std::int32_t physical_pages =
@@ -280,19 +352,48 @@ DeviceKVPagePool::DeviceKVPagePool(std::span<const DeviceSpan> backings,
     planes_.reserve(layout.planes.size());
     plane_ranks_.reserve(layout.planes.size());
     plane_devices_.reserve(layout.planes.size());
+    plane_host_backed_.reserve(layout.planes.size());
     for (std::size_t index = 0; index < layout.planes.size(); ++index) {
         const DeviceKVPlaneLayout& planned = layout.planes[index];
         const KVPlaneGeometry& expected    = spec_.geometry.planes[index];
         if (planned.geometry != expected) {
             throw std::logic_error("Paged KV device plane layout does not match its geometry");
         }
+        rank_count_ = std::max(rank_count_, planned.rank + 1);
+        plane_ranks_.push_back(planned.rank);
+        if (planned.host_backed) {
+            // A host plane needs a backing of its own: `planned.rank` is only its logical home, so
+            // it never indexes `backings`. `-1` makes HoldingDeviceBinding a no-op, which is right:
+            // the bytes live in pinned memory no device holds exclusively.
+            if (host_plane_backings.empty() ||
+                index >= host_plane_backings.size()) {
+                throw std::invalid_argument("Paged KV plane " + std::to_string(index) +
+                                            " is host-backed but no host backing was given");
+            }
+            has_host_backed_ = true;
+            Tensor plane = planned.storage.bind(host_plane_backings[index]);
+            if (plane.dtype != expected.dtype || plane.ne[0] != expected.leading_extent ||
+                plane.ne[1] != kPagedKVPageSize) {
+                throw std::logic_error("Paged KV host plane tensor is inconsistent");
+            }
+            const std::int32_t pages = expected.local_pages(physical_pages);
+            if (spec_.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor) {
+                if (plane.ne[2] != expected.head_extent || plane.ne[3] != pages) {
+                    throw std::logic_error("Paged KV PageMajor plane shape is inconsistent");
+                }
+            } else if (plane.ne[2] != pages || plane.ne[3] != expected.head_extent) {
+                throw std::logic_error("Paged KV HeadMajor plane shape is inconsistent");
+            }
+            plane_devices_.push_back(-1);
+            plane_host_backed_.push_back(1);
+            planes_.push_back(plane);
+            continue;
+        }
         if (planned.rank >= backings.size()) {
             throw std::invalid_argument("Paged KV plane " + std::to_string(index) + " is on rank " +
                                         std::to_string(planned.rank) + " but only " +
                                         std::to_string(backings.size()) + " backings were given");
         }
-        rank_count_ = std::max(rank_count_, planned.rank + 1);
-        plane_ranks_.push_back(planned.rank);
         Tensor plane = planned.storage.bind(backings[planned.rank]);
         if (plane.dtype != expected.dtype || plane.ne[0] != expected.leading_extent ||
             plane.ne[1] != kPagedKVPageSize) {
@@ -307,6 +408,7 @@ DeviceKVPagePool::DeviceKVPagePool(std::span<const DeviceSpan> backings,
             throw std::logic_error("Paged KV HeadMajor plane shape is inconsistent");
         }
         plane_devices_.push_back(memory_device(plane.data));
+        plane_host_backed_.push_back(0);
         planes_.push_back(plane);
     }
 
@@ -347,6 +449,10 @@ std::size_t DeviceKVPagePool::plane_rank(std::size_t index) const {
     return plane_ranks_.at(index);
 }
 
+bool DeviceKVPagePool::plane_host_backed(std::size_t index) const {
+    return plane_host_backed_.at(index) != 0;
+}
+
 std::span<const KVPageRun> DeviceKVPagePool::free_runs() const noexcept {
     return {free_page_runs_.data(), free_page_runs_.size()};
 }
@@ -364,6 +470,9 @@ KVPlaneByteRange DeviceKVPagePool::plane_page_range(std::size_t plane_index,
         static_cast<std::int64_t>(first_page) + count > capacity_pages()) {
         throw std::out_of_range("Paged KV page range is outside the pool");
     }
+    if (has_host_backed_) {
+        throw std::logic_error("Paged KV page ranges are unavailable for host-backed pools");
+    }
     const Tensor& plane          = planes_.at(plane_index);
     const std::size_t page_bytes = static_cast<std::size_t>(plane.nb[3]);
     return KVPlaneByteRange{.base  = static_cast<const std::byte*>(plane.data) +
@@ -374,6 +483,10 @@ KVPlaneByteRange DeviceKVPagePool::plane_page_range(std::size_t plane_index,
 std::vector<DeviceKVPagePool::FreeExtent> DeviceKVPagePool::free_extents() const {
     std::vector<FreeExtent> out;
     for (std::size_t plane_index = 0; plane_index < planes_.size(); ++plane_index) {
+        if (plane_host_backed_[plane_index] != 0) {
+            // Nothing to suspend: the host already holds these bytes.
+            continue;
+        }
         const Tensor& plane     = planes_[plane_index];
         const std::size_t rank  = plane_ranks_[plane_index];
         const auto* const base  = static_cast<const std::byte*>(plane.data);
@@ -404,6 +517,9 @@ std::vector<DeviceKVPagePool::FreeExtent> DeviceKVPagePool::free_extents() const
 }
 
 void DeviceKVPagePool::lend_pages(std::int32_t begin, std::uint32_t count) {
+    if (has_host_backed_) {
+        throw std::logic_error("Paged KV lending is unavailable for host-backed pools");
+    }
     if (count == 0 || begin < 0 || static_cast<std::int64_t>(begin) + count > capacity_pages()) {
         throw std::out_of_range("Paged KV loan is outside the pool");
     }
@@ -421,6 +537,9 @@ void DeviceKVPagePool::lend_pages(std::int32_t begin, std::uint32_t count) {
 }
 
 void DeviceKVPagePool::return_pages(std::int32_t begin, std::uint32_t count) {
+    if (has_host_backed_) {
+        throw std::logic_error("Paged KV loan return is unavailable for host-backed pools");
+    }
     if (count == 0 || begin < 0 || static_cast<std::int64_t>(begin) + count > capacity_pages()) {
         throw std::out_of_range("Paged KV loan return is outside the pool");
     }
@@ -434,6 +553,9 @@ void DeviceKVPagePool::return_pages(std::int32_t begin, std::uint32_t count) {
 }
 
 void DeviceKVPagePool::loan_pages(std::int32_t begin, std::uint32_t count) {
+    if (has_host_backed_) {
+        throw std::logic_error("Paged KV lending is unavailable for host-backed pools");
+    }
     if (count > unpromised_free_pages()) {
         throw std::invalid_argument("Paged KV loan takes pages a reservation needs");
     }
@@ -443,6 +565,9 @@ void DeviceKVPagePool::loan_pages(std::int32_t begin, std::uint32_t count) {
 }
 
 void DeviceKVPagePool::recall_pages(std::int32_t begin, std::uint32_t count) {
+    if (has_host_backed_) {
+        throw std::logic_error("Paged KV recall is unavailable for host-backed pools");
+    }
     if (count > loaned_pages_) {
         throw std::invalid_argument("Paged KV recall exceeds the loaned pages");
     }
@@ -765,7 +890,34 @@ void DeviceKVPagePool::release_reservation(std::uint32_t pages) noexcept {
 
 void DeviceKVPagePool::zero_pages(std::span<const DeviceKVPageHandle> pages,
                                   RankStreams streams) const {
+    if (pages.empty()) { return; }
     validate_distinct_pages(pages, "Paged KV zero destination contains duplicate pages");
+    std::vector<cudaStream_t> host_streams;
+    if (has_host_backed_) {
+        // Host-backed planes are ordinary host memory: a memset of them is a host fill, so it has
+        // to land before any device work reads the plane. Collect one stream per distinct rank of a
+        // host-backed plane and wait for those, so several planes on one rank wait once.
+        host_streams.reserve(planes_.size());
+        for (std::size_t plane_index = 0; plane_index < planes_.size(); ++plane_index) {
+            if (plane_host_backed_[plane_index] == 0) { continue; }
+            const cudaStream_t stream = streams[plane_ranks_[plane_index]];
+            if (std::find(host_streams.begin(), host_streams.end(), stream) != host_streams.end()) {
+                continue;
+            }
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+            if (capture != cudaStreamCaptureStatusNone) {
+                throw std::logic_error(
+                    "Paged KV host-backed zero_pages cannot run during CUDA stream capture");
+            }
+            host_streams.push_back(stream);
+        }
+    }
+    // The host fills below are synchronous; wait for the collect streams once per distinct
+    // rank stream, before any run is zeroed.
+    for (const cudaStream_t stream : host_streams) {
+        CUDA_CHECK(wait_for_stream(stream));
+    }
     std::size_t begin = 0;
     while (begin < pages.size()) {
         std::size_t end = begin + 1;
@@ -782,6 +934,20 @@ void DeviceKVPagePool::zero_pages(std::span<const DeviceKVPageHandle> pages,
             const cudaStream_t stream = streams[plane_ranks_[plane_index]];
             const HoldingDeviceBinding bind(plane_devices_[plane_index]);
             auto* base                = static_cast<unsigned char*>(plane.data);
+            if (plane_host_backed_[plane_index] != 0) {
+                // Pinned host memory addressed through a UVA pointer: fill it from the host.
+                if (spec_.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor) {
+                    std::memset(base + static_cast<std::int64_t>(first) * plane.nb[3], 0,
+                                static_cast<std::size_t>(count) * plane.nb[3]);
+                } else {
+                    for (std::int32_t head = 0; head < plane.ne[3]; ++head) {
+                        std::memset(base + static_cast<std::int64_t>(head) * plane.nb[3] +
+                                        static_cast<std::int64_t>(first) * plane.nb[2],
+                                    0, static_cast<std::size_t>(count) * plane.nb[2]);
+                    }
+                }
+                continue;
+            }
             if (spec_.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor) {
                 CUDA_CHECK(cudaMemsetAsync(base + static_cast<std::int64_t>(first) * plane.nb[3], 0,
                                            static_cast<std::size_t>(count) * plane.nb[3], stream));
@@ -814,16 +980,20 @@ void DeviceKVPagePool::copy_page(DeviceKVPageHandle source, DeviceKVPageHandle d
         const cudaStream_t stream = streams[plane_ranks_[plane_index]];
         const HoldingDeviceBinding bind(plane_devices_[plane_index]);
         auto* base                = static_cast<unsigned char*>(plane.data);
+        // A host-backed plane's bytes live in pinned host memory, which one endpoint addresses and
+        // the other does not: let the driver pick the direction instead of naming D2D.
+        const cudaMemcpyKind copy_kind =
+            plane_host_backed_[plane_index] != 0 ? cudaMemcpyDefault : cudaMemcpyDeviceToDevice;
         if (spec_.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor) {
             CUDA_CHECK(
                 cudaMemcpyAsync(base + static_cast<std::int64_t>(destination_index) * plane.nb[3],
                                 base + static_cast<std::int64_t>(source_index) * plane.nb[3],
-                                plane.nb[3], cudaMemcpyDeviceToDevice, stream));
+                                plane.nb[3], copy_kind, stream));
         } else {
             CUDA_CHECK(cudaMemcpy2DAsync(
                 base + static_cast<std::int64_t>(destination_index) * plane.nb[2], plane.nb[3],
                 base + static_cast<std::int64_t>(source_index) * plane.nb[2], plane.nb[3],
-                plane.nb[2], static_cast<std::size_t>(plane.ne[3]), cudaMemcpyDeviceToDevice,
+                plane.nb[2], static_cast<std::size_t>(plane.ne[3]), copy_kind,
                 stream));
         }
     }
@@ -831,6 +1001,9 @@ void DeviceKVPagePool::copy_page(DeviceKVPageHandle source, DeviceKVPageHandle d
 
 void DeviceKVPagePool::copy_residue_page(std::size_t first_sibling, std::int32_t source,
                                          std::int32_t destination, RankStreams streams) const {
+    if (has_host_backed_) {
+        throw std::logic_error("Paged KV residue copies are unavailable for host-backed pools");
+    }
     const std::int32_t stride  = spec_.geometry.planes[first_sibling].page_stride;
     const std::size_t from     = first_sibling + static_cast<std::size_t>(source % stride);
     const std::size_t to       = first_sibling + static_cast<std::size_t>(destination % stride);
@@ -874,6 +1047,10 @@ void DeviceKVPagePool::copy_host_run(cudaMemcpyKind kind, std::size_t plane_begi
         const cudaStream_t stream           = streams[plane_ranks_[plane_index]];
         const HoldingDeviceBinding bind(plane_devices_[plane_index]);
         const HostKVPlaneLayout& host_plane = host.planes[plane_index];
+        // A host-backed plane's bytes live in pinned host memory: the driver must resolve
+        // the direction (cudaMemcpyDefault) instead of the caller-named kind.
+        const cudaMemcpyKind plane_kind =
+            plane_host_backed_[plane_index] != 0 ? cudaMemcpyDefault : kind;
         auto* device_base                   = static_cast<unsigned char*>(plane.data);
         // The run's pages this plane holds: every page_stride-th record from `skip`, at
         // consecutive pages of the plane from `local`.
@@ -896,16 +1073,16 @@ void DeviceKVPagePool::copy_host_run(cudaMemcpyKind kind, std::size_t plane_begi
                     unsigned char* d   = device_ptr + row * device_pitch;
                     CUDA_CHECK(cudaMemcpyAsync(to_host ? static_cast<void*>(h) : d,
                                                to_host ? static_cast<const void*>(d) : h, width,
-                                               kind, stream));
+                                               plane_kind, stream));
                 }
                 return;
             }
             if (to_host) {
                 CUDA_CHECK(cudaMemcpy2DAsync(host_ptr, row_pitch, device_ptr, device_pitch, width,
-                                             rows, cudaMemcpyDeviceToHost, stream));
+                                             rows, plane_kind, stream));
             } else {
                 CUDA_CHECK(cudaMemcpy2DAsync(device_ptr, device_pitch, host_ptr, row_pitch, width,
-                                             rows, cudaMemcpyHostToDevice, stream));
+                                             rows, plane_kind, stream));
             }
         };
         if (this->geometry().device_plane_order == PagedKVPlaneOrder::PageMajor) {
@@ -1408,6 +1585,19 @@ Tensor KVExecutionTablePool::row(KVExecutionRowHandle handle, std::size_t rank) 
     if (!valid_handle(handle)) { throw std::invalid_argument("Paged KV execution row is stale"); }
     return replica(rank).slice(1, handle.row_, 1).view(
         {static_cast<std::int32_t>(logical_page_capacity())});
+}
+
+std::span<const std::int32_t> KVExecutionTablePool::shadow_row(std::int32_t row_index) const {
+    // The host shadow is the source of truth over the whole logical capacity, so a staging path
+    // reads a row here rather than from a device replica. The shadow is pinned, so a copy may be
+    // enqueued that reads it when the stream reaches it; the caller fences that copy before it
+    // reads the row it wrote.
+    if (row_index < 0 || row_index >= spec_.table_rows) {
+        throw std::out_of_range("Paged KV execution shadow row is out of range");
+    }
+    return {static_cast<const std::int32_t*>(host_shadow_.data()) +
+                static_cast<std::size_t>(row_index) * logical_page_capacity(),
+            logical_page_capacity()};
 }
 
 } // namespace ninfer

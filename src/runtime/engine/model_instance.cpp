@@ -17,8 +17,10 @@
 #include "core/tensor_parallel.h"
 #include "core/wddm_budget.h"
 #include "models/qwen3_5/frontend/graft.h"
+#include "models/qwen3_5/config.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/execution/expert_runtime.h"
+#include "models/qwen3_5/execution/paged_kv_stream.h"
 #include "models/qwen3_5/expert_admission.h"
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_memory.h"
@@ -221,27 +223,34 @@ std::size_t current_free_device_bytes() {
 
 // Free memory on each rank's device, in rank order. Ranks that share a physical device (a test mode
 // that exercises the multi-stage path on one card) split what is free between them, since each
-// one's budget is spent from the same memory. Under the WDDM evictable budget the primary device
-// may also count what other processes hold beyond the desktop floor: all of it but the resident
-// weights.
-std::vector<std::size_t> free_bytes_by_rank(const DeviceContext& device,
-                                            bool evictable_budget      = false,
-                                            std::size_t resident_bytes = 0) {
+// one's budget is spent from the same memory. Under the WDDM evictable budget each device may also
+// count what other processes hold beyond the desktop floor: all of it minus the resident weights
+// already placed on that device.
+std::vector<std::size_t> free_bytes_by_rank(
+    const DeviceContext& device, bool evictable_budget = false,
+    std::span<const std::uint64_t> resident_bytes_by_rank = {}) {
     std::vector<std::size_t> out;
     for (std::size_t rank = 0; rank < device.size(); ++rank) {
-        std::size_t sharing = 0;
+        std::size_t sharing        = 0;
+        std::uint64_t resident_bytes = 0;
         for (std::size_t other = 0; other < device.size(); ++other) {
-            if (device.same_physical_device(rank, other)) { ++sharing; }
+            if (device.same_physical_device(rank, other)) {
+                ++sharing;
+                if (other < resident_bytes_by_rank.size()) {
+                    resident_bytes += resident_bytes_by_rank[other];
+                }
+            }
         }
         DeviceBinding bind(device.rank(rank).device);
         std::size_t free_bytes = current_free_device_bytes();
-        if (evictable_budget && rank == 0) {
+        if (evictable_budget) {
             constexpr std::size_t kDesktopFloor = 512ULL << 20;
             std::size_t free_now                = 0;
             std::size_t total                   = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_now, &total));
             if (total > resident_bytes + kDesktopFloor) {
-                free_bytes = std::max(free_bytes, total - resident_bytes - kDesktopFloor);
+                free_bytes = std::max(
+                    free_bytes, static_cast<std::size_t>(total - resident_bytes - kDesktopFloor));
             }
         }
         out.push_back(free_bytes / sharing);
@@ -724,7 +733,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     std::vector<double> split_speed;
     models::qwen3_5::StageSizing split_sizing;
     if (automatic_split) {
-        const std::vector<std::size_t> free_now = free_bytes_by_rank(device);
+        const std::vector<std::size_t> free_now =
+            free_bytes_by_rank(device, options.wddm_evictable_budget);
         const std::vector<std::uint64_t> free_bytes(free_now.begin(), free_now.end());
         split_sizing = models::qwen3_5::StageSizing{
             .kv_storage = options.kv_cache,
@@ -740,15 +750,39 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             reader, models::load_options(options), split_sizing, free_bytes, split_speed);
     }
     if (options.devices.size() > 1 && options.stage_layers.empty() && !options.tensor_parallel) {
-        const std::vector<std::size_t> free_now = free_bytes_by_rank(device);
+        const std::vector<std::size_t> free_now =
+            free_bytes_by_rank(device, options.wddm_evictable_budget);
         const std::vector<std::uint64_t> free_bytes(free_now.begin(), free_now.end());
-        const models::qwen3_5::StageSizing sizing{
+        models::qwen3_5::StageSizing sizing{
             .kv_storage = options.kv_cache,
             .state_slots =
                 options.max_concurrency + options.context_cache.device_state_slots.value_or(0U) +
                 models::stop_hold_slots(options.context_cache, options.max_concurrency),
             .automatic_kv      = options.kv_capacity.mode == KvCapacityMode::Automatic,
             .kv_headroom_bytes = options.kv_capacity.automatic_headroom_bytes};
+        if (options.kv_stream) {
+            if (options.kv_home_device.has_value()) {
+                for (std::size_t r = 0; r < device.size(); ++r) {
+                    if (device.rank(r).device >= 0 &&
+                        static_cast<std::uint32_t>(device.rank(r).device) ==
+                            *options.kv_home_device) {
+                        sizing.kv_home_rank = r;
+                        break;
+                    }
+                }
+            }
+            const models::qwen3_5::Config cfg =
+                models::qwen3_5::parse_config(reader.directory(), models::load_options(options));
+            if (cfg.text.attention) {
+                const std::uint32_t logical_pages =
+                    1U + (options.max_context - 1U) / static_cast<std::uint32_t>(kPagedKVPageSize);
+                sizing.host_backed_kv   = true;
+                sizing.kv_staging_bytes = models::qwen3_5::execution::paged_kv_stream_staging_bytes(
+                    options.kv_cache, static_cast<std::int32_t>(cfg.text.attention->head_dim),
+                    static_cast<std::int32_t>(cfg.text.attention->num_key_value_heads),
+                    logical_pages);
+            }
+        }
         options.stage_layers = models::qwen3_5::default_stage_layers(
             reader, models::load_options(options), sizing, free_bytes);
     }
@@ -801,6 +835,12 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 options.context_cache.host_kv_capacity_bytes = 0;
             }
         }
+        if (options.kv_stream && options.context_cache.mode == ContextCacheMode::Legacy &&
+            options.context_cache.host_cache_budget_bytes == 0U) {
+            options.context_cache.host_cache_budget_bytes.reset();
+            options.context_cache.host_state_slots       = 0;
+            options.context_cache.host_kv_capacity_bytes = 0;
+        }
         StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
         instance = std::make_unique<ModelInstance>(std::move(model), options);
         frontend.complete();
@@ -825,7 +865,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         }
         plan_sequences();
         free_by_rank = free_bytes_by_rank(device, options.wddm_evictable_budget,
-                                          instance->model->storage_stats().device_capacity_bytes);
+                                          instance->model->storage_stats().device_capacity_by_rank);
         if (!automatic_split || refits == 2) { break; }
         const auto& curve = planner->capacity_curve();
         const std::uint32_t context_pages =
@@ -986,7 +1026,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                                                                              : "by measured speeds");
         }
         free_by_rank = free_bytes_by_rank(device, options.wddm_evictable_budget,
-                                          instance->model->storage_stats().device_capacity_bytes);
+                                          instance->model->storage_stats().device_capacity_by_rank);
         resolution = resolve_capacity();
     }
     auto sequence   = std::move(*planner).finalize(resolution.main_page_groups);

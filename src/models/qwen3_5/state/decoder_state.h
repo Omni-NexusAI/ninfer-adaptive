@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/kv_stream/pinned_plane_pool.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
 
@@ -42,6 +43,9 @@ struct DecoderStateSpec {
     // calls split their keys into fixed segments for the capacity
     // (ops::causal_attention_invariant_segment_keys).
     bool invariant_attention = false;
+    // Place KV planes in pinned host memory and stage prefixes per attention call (--kv-stream).
+    // Incompatible with head shares (tensor parallel) and position-split attention.
+    bool host_backed_kv = false;
 };
 
 struct PagedKVCacheLayout {
@@ -61,6 +65,11 @@ struct PagedKVCacheLayout {
     std::uint32_t attention_segment_keys = 0;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept { return pages.payload_bytes(); }
+    [[nodiscard]] bool host_backed() const noexcept { return pages.has_host_backed_planes(); }
+    // Device-resident payload bytes (0 when all planes are host-backed).
+    [[nodiscard]] std::size_t device_payload_bytes() const noexcept {
+        return payload_bytes() - pages.host_payload_bytes();
+    }
 };
 
 class PagedKVCache;
@@ -74,6 +83,7 @@ public:
     [[nodiscard]] std::uint32_t max_context() const noexcept;
     // `rank`: a tensor-parallel rank's heads of the layer; 0 otherwise.
     [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer, std::size_t rank = 0) const;
+    [[nodiscard]] std::int32_t row_index() const noexcept { return row_.row_index(); }
 
 private:
     friend class PagedKVCache;
@@ -88,6 +98,9 @@ class PagedKVCache {
 public:
     // `backings[r]` is rank r's persistent device memory.
     PagedKVCache(std::span<const DeviceSpan> backings, const PagedKVCacheLayout& layout);
+    // Host-backed planes: `host_plane_backings[i]` backs the i-th host plane of the layout.
+    PagedKVCache(std::span<const DeviceSpan> backings, const PagedKVCacheLayout& layout,
+                 std::span<const DeviceSpan> host_plane_backings);
     // Every plane and table on rank 0.
     PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout);
 
@@ -159,7 +172,15 @@ struct DecoderStateLayout {
     std::optional<PagedKVCacheLayout> mtp_kv;
 
     [[nodiscard]] std::size_t kv_payload_bytes() const noexcept;
+    // Device-resident payload bytes of both caches.
+    [[nodiscard]] std::size_t device_kv_payload_bytes() const noexcept;
 };
+
+// Pinned-host backing requests for a layout's host planes (empty when none are host-backed).
+[[nodiscard]] std::vector<kv_stream::PinnedPlaneRequest>
+host_plane_requests(const PagedKVCacheLayout& layout);
+[[nodiscard]] std::vector<kv_stream::PinnedPlaneRequest>
+host_plane_requests(const DecoderStateLayout& layout);
 
 [[nodiscard]] DecoderStateLayout plan_decoder_state(LayoutBuilder& builder,
                                                     const DecoderStateSpec& spec);
@@ -173,6 +194,9 @@ struct DecoderState {
     std::optional<PagedKVCache> mtp_kv;
 
     DecoderState(std::span<const DeviceSpan> backings, const DecoderStateLayout& layout);
+    DecoderState(std::span<const DeviceSpan> backings, const DecoderStateLayout& layout,
+                 std::span<const DeviceSpan> text_host_planes,
+                 std::span<const DeviceSpan> mtp_host_planes);
     DecoderState(DeviceSpan backing, const DecoderStateLayout& layout);
 
     [[nodiscard]] PagedKVCache* mtp_cache() noexcept;

@@ -12,6 +12,7 @@
 #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/execution/text.h"
+#include "models/qwen3_5/execution/paged_kv_stream.h"
 #include "models/qwen3_5/execution/workspace.h"
 #include "core/device.h"
 #include "core/host_kv_arena.h"
@@ -204,7 +205,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
             const std::size_t rank = parameters.text.layers[layer].rank;
             if (config.layer_types[layer] == MixerKind::FullAttention) {
-                attention_layer_rank.push_back(rank);
+                attention_layer_rank.push_back(
+                    (plan.kv_stream && plan.kv_home_rank.has_value()) ? *plan.kv_home_rank : rank);
                 continue;
             }
             if (!state_shards.empty() && state_shards.back().rank == rank) {
@@ -240,6 +242,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                               .text_kv_position_ranks    = kv_position_ranks,
                               .mtp_kv_head_shares        = std::move(mtp_kv_head_shares),
                               .invariant_attention       = plan.invariant_attention,
+                              .host_backed_kv            = plan.kv_stream,
                           });
     // The Program binds this pool's own planned geometry, so the Host page cost the RAM budget
     // trades against is priced from the plan rather than recovered from a constructed pool.
@@ -462,7 +465,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             kArenaAlign, ("persistent layout, device " + std::to_string(rank)).c_str()));
     }
     out.kv_payload_bytes =
-        out.decoder.kv_payload_bytes() + (out.dflash ? out.dflash->kv_payload_bytes() : 0);
+        out.decoder.device_kv_payload_bytes() + (out.dflash ? out.dflash->kv_payload_bytes() : 0);
     const auto plane_end = [](const qwen3_5::PagedKVCacheLayout& cache) {
         std::size_t end = 0;
         if (cache.pages.spec.geometry.device_plane_order != PagedKVPlaneOrder::PageMajor) {
@@ -470,7 +473,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         }
         for (const DeviceKVPlaneLayout& plane : cache.pages.planes) {
             // Lending is a single-device mechanism: only rank 0's planes are candidates.
-            if (plane.rank != 0) { continue; }
+            if (plane.host_backed || plane.rank != 0) { continue; }
             end = std::max(end, plane.storage.region.offset + plane.storage.region.bytes);
         }
         return end;
@@ -586,6 +589,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                  std::int32_t max_width,
                                  ops::CausalAttentionExecutionEnvelope envelope) {
         const bool wide_verification = wide_residual_verification(phase, min_width, max_width);
+        if (plan.kv_home_rank.has_value()) {
+            // Remote attention holds a pre-received control block on the home rank across the pass.
+            (void)layout.alloc_bytes(stage_control_bytes(static_cast<std::uint64_t>(last)));
+        }
         // A tensor-parallel rank's share of a layer has attention only where the rank holds KV
         // heads, and its mixer and FFN output projections write FP32 partials instead of adding to
         // the residual.
@@ -618,6 +625,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                  dimension(share.attention->num_key_value_heads)},
                                 plan.kv_storage, envelope, batch_size, min_width, max_width));
                     residual_scratch(attention->output);
+                    if (plan.kv_home_rank.has_value()) {
+                        (void)workspace::matrix(
+                            layout, DType::BF16,
+                            dimension(config.attention->query_width()) +
+                                2 * dimension(config.attention->key_width()),
+                            last);
+                    }
                     if (positions) {
                         // The merge of a position-split rank's query heads, a pass of its own.
                         auto merge = layout.scope();
@@ -1423,6 +1437,18 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     return out;
 }
 
+std::optional<std::size_t> resolve_kv_home_rank(const DeviceContext& device,
+                                                const EngineOptions& options) {
+    if (!options.kv_home_device.has_value()) { return std::nullopt; }
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        if (device.rank(rank).device >= 0 &&
+            static_cast<std::uint32_t>(device.rank(rank).device) == *options.kv_home_device) {
+            return rank;
+        }
+    }
+    throw std::invalid_argument("--kv-home-device must name one of the active --devices");
+}
+
 void validate_target_options(const execution::Parameters& parameters, DeviceContext& device,
                              const EngineOptions& options) {
     if (!parameters.model.config().text.attention ||
@@ -1602,6 +1628,73 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             "--ngram-draft-tokens must be at least --draft-tokens with a masked drafter: a copy "
             "round verifies the drafter's proposal inside its own width");
     }
+    if (options.kv_home_device.has_value() && !options.kv_stream) {
+        throw std::invalid_argument("--kv-home-device requires --kv-stream");
+    }
+    (void)resolve_kv_home_rank(device, options);
+    if (options.kv_stream) {
+        if (parameters.text.tensor_parallel() || options.tensor_parallel) {
+            throw std::invalid_argument("--kv-stream does not support --tensor-parallel");
+        }
+        if (options.tensor_attention == TensorAttention::Positions) {
+            throw std::invalid_argument(
+                "--kv-stream does not support --tensor-attention positions");
+        }
+        if (options.kv_capacity.mode != KvCapacityMode::Explicit) {
+            throw std::invalid_argument("--kv-stream requires explicit --kv-capacity");
+        }
+        if (options.max_concurrency != 1) {
+            throw std::invalid_argument("--kv-stream requires --max-concurrency 1");
+        }
+        if (options.speculative.backend != SpeculativeBackend::None &&
+            options.speculative.backend != SpeculativeBackend::Mtp) {
+            throw std::invalid_argument("--kv-stream supports only --spec none or --spec mtp");
+        }
+        if (options.speculative.backend == SpeculativeBackend::Mtp &&
+            options.speculative.draft_tokens > 7) {
+            throw std::invalid_argument(
+                "--kv-stream with --spec mtp requires --draft-tokens <= 7");
+        }
+        if (options.speculative.lookup_ngram != 0 || options.speculative.ngram_draft_tokens != 0) {
+            throw std::invalid_argument(
+                "--kv-stream does not support n-gram or lookup speculation");
+        }
+        if (!options.grafts.empty()) {
+            throw std::invalid_argument("--kv-stream does not support prompt grafts");
+        }
+        if (options.context_cache.enabled) {
+            if (options.context_cache.host_cache_auto ||
+                !options.context_cache.disk_kv_path.empty() ||
+                !options.context_cache.hybrid.persistent_file.empty()) {
+                throw std::invalid_argument(
+                    "--kv-stream requires the host cache and disk tier to be disabled");
+            }
+            const bool legacy_host =
+                options.context_cache.mode == ContextCacheMode::Legacy &&
+                (options.context_cache.host_kv_capacity_bytes != 0 ||
+                 options.context_cache.host_state_slots != 0);
+            if (options.context_cache.host_cache_budget_bytes.value_or(0) != 0 || legacy_host) {
+                throw std::invalid_argument(
+                    "--kv-stream requires the host cache and disk tier to be disabled");
+            }
+        }
+        if (options.suspend.enabled) {
+            throw std::invalid_argument("--kv-stream does not support --model-suspend");
+        }
+        if (options.purpose == EnginePurpose::CausalScoring) {
+            throw std::invalid_argument("--kv-stream does not support causal scoring");
+        }
+        if (options.kv_staging_bytes != 0 && parameters.model.config().text.attention) {
+            const auto& attn = *parameters.model.config().text.attention;
+            const std::size_t required_staging = execution::paged_kv_stream_staging_bytes(
+                options.kv_cache, dimension(attn.head_dim), dimension(attn.num_key_value_heads),
+                page_count(options.max_context));
+            if (options.kv_staging_bytes < required_staging) {
+                throw std::invalid_argument(
+                    "--kv-staging-mib is smaller than one layer's required staging buffer");
+            }
+        }
+    }
 }
 
 std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlanningInputs& inputs,
@@ -1638,9 +1731,12 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->device              = inputs.device;
     impl->context_cache       = inputs.context_cache;
     impl->kv_storage          = inputs.kv_storage;
-    impl->steering_adapters   = inputs.steering_adapters;
-    impl->steering_vectors    = inputs.steering_vectors;
-    impl->persistent          = persistent_layout(*impl);
+    impl->steering_adapters          = inputs.steering_adapters;
+    impl->steering_vectors           = inputs.steering_vectors;
+    impl->kv_stream                  = inputs.kv_stream;
+    impl->kv_home_rank               = inputs.kv_home_rank;
+    impl->kv_staging_bytes_by_rank   = inputs.kv_staging_bytes_by_rank;
+    impl->persistent                 = persistent_layout(*impl);
     if (impl->context_cache.enabled && impl->context_cache.mode == ContextCacheMode::Hybrid) {
         // The whole Host budget is the hybrid slab pool that KV blocks and state snapshots share
         // (docs/maintainer/hybrid-prefix-cache-spec.md §5.4); the Legacy Host pools stay empty.
@@ -1793,8 +1889,11 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                   inputs.features.tensor_parallel_transport,
                   inputs.features.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32)
             : 0U;
-    impl->device_reservation_bytes =
-        checked_add(impl->device_reservation_bytes, exchange_bytes, "tensor-parallel exchange");
+    const std::size_t rank0_staging =
+        impl->kv_staging_bytes_by_rank.empty() ? std::size_t{0} : impl->kv_staging_bytes_by_rank[0];
+    impl->device_reservation_bytes = checked_add(
+        checked_add(impl->device_reservation_bytes, exchange_bytes, "tensor-parallel exchange"),
+        rank0_staging, "paged KV staging buffer");
     for (std::size_t rank = 1; rank < text.rank_count; ++rank) {
         const std::uint64_t layers_here =
             text.tensor_parallel() ? text.layers.size()
@@ -1802,11 +1901,16 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         const std::size_t graph_share   = static_cast<std::size_t>(
             (static_cast<std::uint64_t>(impl->graph_allowance_bytes) * layers_here) /
             std::max<std::size_t>(text.layers.size(), 1));
+        const std::size_t rank_staging = rank < impl->kv_staging_bytes_by_rank.size()
+                                             ? impl->kv_staging_bytes_by_rank[rank]
+                                             : std::size_t{0};
         impl->extra_rank_reservation_bytes.push_back(checked_add(
-            checked_add(checked_add(impl->persistent.extra_rank_bytes[rank - 1],
-                                    impl->workspace.general_capacity, "further device memory plan"),
-                        exchange_bytes, "tensor-parallel exchange"),
-            graph_share, "further device graph allowance"));
+            checked_add(
+                checked_add(checked_add(impl->persistent.extra_rank_bytes[rank - 1],
+                                        impl->workspace.general_capacity, "further device memory plan"),
+                            exchange_bytes, "tensor-parallel exchange"),
+                graph_share, "further device graph allowance"),
+            rank_staging, "paged KV staging buffer"));
     }
     return impl;
 }
@@ -1989,7 +2093,33 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .peer_access                = device.peer_access(),
         .steering_adapters          = static_cast<std::uint32_t>(options.lora_adapters.size()),
         .steering_vectors           = !options.control_vectors.empty(),
+        .kv_stream                  = options.kv_stream,
+        .kv_home_rank               = resolve_kv_home_rank(device, options),
     };
+    if (inputs.kv_stream && parameters.model.config().text.attention) {
+        const auto& attn     = *parameters.model.config().text.attention;
+        const auto& text_cfg = parameters.model.config().text;
+        const std::size_t required_staging = execution::paged_kv_stream_staging_bytes(
+            options.kv_cache, dimension(attn.head_dim), dimension(attn.num_key_value_heads),
+            page_count(inputs.capacity));
+        inputs.kv_staging_bytes_by_rank.assign(parameters.text.rank_count, 0);
+        if (inputs.kv_home_rank.has_value()) {
+            if (text_cfg.full_attention_layers != 0) {
+                inputs.kv_staging_bytes_by_rank[*inputs.kv_home_rank] = required_staging;
+            }
+        } else {
+            for (std::size_t rank = 0; rank < parameters.text.rank_count; ++rank) {
+                const std::uint32_t begin = parameters.text.stage_begin[rank];
+                const std::uint32_t end   = parameters.text.stage_end(rank);
+                for (std::uint32_t layer = begin; layer < end; ++layer) {
+                    if (text_cfg.layer_types[layer] == MixerKind::FullAttention) {
+                        inputs.kv_staging_bytes_by_rank[rank] = required_staging;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     // Injected graft prefixes hold their Main pages for good, on top of what requests use.
     const std::uint64_t minimum_pages64 =
@@ -2014,6 +2144,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
           .minimum_device_reservation_bytes     = planner->minimum->device_reservation_bytes,
           .bytes_per_additional_main_page_group = 0,
           .resident_main_pages                  = resident_main_pages,
+          .host_backed_kv                       = inputs.kv_stream,
     };
     for (const std::size_t bytes : planner->minimum->extra_rank_reservation_bytes) {
         planner->curve.extra_ranks.push_back({.minimum_device_reservation_bytes = bytes});
@@ -2062,7 +2193,9 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     }
     if (minimum_pages < maximum_pages) {
         auto adjacent = build_sequence_candidate(inputs, minimum_pages + 1U);
-        if (adjacent->device_reservation_bytes <= planner->minimum->device_reservation_bytes) {
+        if (adjacent->device_reservation_bytes < planner->minimum->device_reservation_bytes ||
+            (!inputs.kv_stream &&
+             adjacent->device_reservation_bytes == planner->minimum->device_reservation_bytes)) {
             throw std::logic_error("Qwen3.5 sequence layout has a nonpositive KV capacity stride");
         }
         planner->curve.bytes_per_additional_main_page_group =
@@ -2071,8 +2204,11 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         // no KV.
         for (std::size_t rank = 0; rank < planner->curve.extra_ranks.size(); ++rank) {
             planner->curve.extra_ranks[rank].bytes_per_additional_main_page_group =
-                adjacent->extra_rank_reservation_bytes[rank] -
-                planner->minimum->extra_rank_reservation_bytes[rank];
+                adjacent->extra_rank_reservation_bytes[rank] >=
+                        planner->minimum->extra_rank_reservation_bytes[rank]
+                    ? adjacent->extra_rank_reservation_bytes[rank] -
+                          planner->minimum->extra_rank_reservation_bytes[rank]
+                    : std::size_t{0};
         }
     }
     return planner;

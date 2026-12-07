@@ -416,6 +416,10 @@ struct SequenceCapacityCurve {
     bool state_slots_automatic         = false;
     std::size_t bytes_per_state_slot   = 0;
     const char* state_slot_option      = nullptr;
+    // True when the model's KV lives in pinned host memory behind a small staging buffer rather
+    // than in device arenas: the device curve then has no page axis, capacity must be asked for
+    // explicitly, and a zero-stride rank does not constrain it.
+    bool host_backed_kv = false;
 
     [[nodiscard]] std::size_t reservation_bytes(std::uint32_t main_page_groups) const;
     // Bytes further device `extra_rank` (0-based, so device 1 is index 0) must hold.

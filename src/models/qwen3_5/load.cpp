@@ -315,11 +315,13 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
         }
         if (text.layer_types[layer] == MixerKind::FullAttention && text.attention) {
             // One page group of this layer: every plane of a page, for every KV head, as stored.
-            const PagedKVStorageLayout storage = paged_kv_storage_layout(
-                sizing.kv_storage, static_cast<std::int32_t>(text.attention->head_dim));
-            cost.kv_bytes_per_page_group = static_cast<std::uint64_t>(kPagedKVPageSize) *
-                                           text.attention->num_key_value_heads *
-                                           storage.physical_bytes_per_token_head();
+            if (!sizing.host_backed_kv) {
+                const PagedKVStorageLayout storage = paged_kv_storage_layout(
+                    sizing.kv_storage, static_cast<std::int32_t>(text.attention->head_dim));
+                cost.kv_bytes_per_page_group = static_cast<std::uint64_t>(kPagedKVPageSize) *
+                                               text.attention->num_key_value_heads *
+                                               storage.physical_bytes_per_token_head();
+            }
         } else if (text.gdn) {
             // The convolution window and the recurrent matrix of every state slot.
             const auto& gdn = *text.gdn;
@@ -337,16 +339,21 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
     // The head stage keeps the embedding, the head, the final norm and what drafts and Vision add,
     // and MTP's KV for every page group. Automatic KV capacity keeps headroom free on every device.
     const std::uint64_t head_bytes = head_stage_bytes(reader, bindings, config, weights, options);
-    const std::uint64_t mtp_kv     = static_cast<std::uint64_t>(kPagedKVPageSize) *
-                                     mtp_kv_bytes_per_token(config, sizing.kv_storage);
-    const std::uint64_t headroom   = sizing.automatic_kv ? sizing.kv_headroom_bytes : 0;
+    const std::uint64_t mtp_kv = sizing.host_backed_kv
+                                     ? 0
+                                     : static_cast<std::uint64_t>(kPagedKVPageSize) *
+                                           mtp_kv_bytes_per_token(config, sizing.kv_storage);
+    const std::uint64_t headroom = sizing.automatic_kv ? sizing.kv_headroom_bytes : 0;
 
     std::vector<StageBudget> budgets;
     budgets.reserve(free_bytes.size());
     for (std::size_t stage = 0; stage < free_bytes.size(); ++stage) {
+        const bool stage_holds_kv_staging =
+            sizing.host_backed_kv && (!sizing.kv_home_rank.has_value() || *sizing.kv_home_rank == stage);
         budgets.push_back(
             {.available_bytes = free_bytes[stage] > headroom ? free_bytes[stage] - headroom : 0,
-             .fixed_bytes = kStageFixedBytes + (stage == 0 ? kHeadStageFixedBytes + head_bytes : 0),
+             .fixed_bytes = kStageFixedBytes + (stage == 0 ? kHeadStageFixedBytes + head_bytes : 0) +
+                            (stage_holds_kv_staging ? sizing.kv_staging_bytes : 0),
              .kv_bytes_per_page_group = stage == 0 ? mtp_kv : 0});
     }
     // The estimates above are rough. When they say nothing fits, deal the layers out evenly and let

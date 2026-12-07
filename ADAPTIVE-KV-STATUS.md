@@ -1,6 +1,6 @@
 # Adaptive KV in NInfer (Inkling 2 Mini): status
 
-Last change 2026-11-24, 23:00 (presets installed: see the project handoff). Not committed, not pushed. Base: NInfer-all `60b1ae1a` (release 2026-11-23.2).
+Last change 2026-11-24, 23:00 (presets installed: see the project handoff). Committed locally 2026-11-25 (9f5cfe2d), not pushed. Base: NInfer-all `60b1ae1a` (release 2026-11-23.2).
 
 ## Where things are
 - Source, build tree input: `Z:\AI Runtimes\AdaptiveKV\src\ninfer-adaptivekv` (branch `adaptivekv/00-port`), same changes in `...\ninfer-adaptivekv-dev`. Pristine: `Z:\AI Runtimes\InklingBakeoff\engines\ninfer-src`.
@@ -59,3 +59,7 @@ All queued runs are done. Not committed, not pushed.
 - Quality: Q4 in-place merge NLL 1.608634 (+0.18% vs Q4 base); question set 29/30 (a weak spot of Q4, shown by 12-seed repeats on the stock release and llama.cpp).
 - Staged, not installed: `launchers\inkling` in the project (adapter, three profiles, preset snippet, README). IQ3 128K uses the bake-off layout without streaming.
 - Superseded files the user may delete: `models\Inkling-2-Mini-Uncensored-merged.ninfer`, `...-by-use.ninfer`, the Q5_0down GGUF; `downloads\permuted\iq3m-by-use.gguf` is an unused intermediate.
+
+## 2026-11-27: checkpoint at the start of a long last message
+
+`NINFER_CHECKPOINT_AT_MESSAGE_START=1` (`src/runtime/engine/context_image_store.h`, `MessageCheckpoint::at`) puts the message checkpoint at the start of a long last message instead of 512 tokens before its end. Use it for clients that rebuild the end of the last message each turn; Agent Zero does this with its `[EXTRAS]` block. Measured on Q4 200K: a 142K-token Agent Zero-shaped turn reused 118,754 tokens (long anchor) and gave its first token in 98 s; before the change it reused none and took 5 min. Packaged runtime: `runtime/ninfer-adaptivekv-21249163`. Uncommitted.

@@ -71,6 +71,10 @@ struct DeviceKVPlaneLayout {
     // Which rank's device memory holds the plane, and so which backing `storage` is a region of.
     std::size_t rank = 0;
     TensorRegion storage;
+    // True when the plane lives in pinned host memory rather than a device backing: `rank` then
+    // only names the plane's logical home, and the pool binds it to a host plane backing instead.
+    // A host plane takes no part in lending, page ranges, or a suspend's free-extent copy.
+    bool host_backed = false;
 };
 
 // Consecutive physical pages of one pool. The free list is kept sorted and coalesced, so a run
@@ -91,6 +95,12 @@ struct DeviceKVPagePoolLayout {
     std::vector<DeviceKVPlaneLayout> planes;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept;
+    // True when any plane lives in pinned host memory.
+    [[nodiscard]] bool has_host_backed_planes() const noexcept;
+    // Bytes the host-backed planes occupy, so a layout's device payload is `payload_bytes()` minus
+    // this: a caller reserving device memory subtracts it, and a caller reserving host memory adds
+    // it.
+    [[nodiscard]] std::size_t host_payload_bytes() const noexcept;
 };
 
 struct KVExecutionTableLayout {
@@ -110,6 +120,13 @@ struct KVExecutionTableLayout {
 [[nodiscard]] DeviceKVPagePoolLayout
 plan_device_kv_page_pool(std::span<LayoutBuilder* const> builders,
                          std::span<const std::size_t> plane_rank, const DeviceKVPagePoolSpec& spec);
+
+// Plans the same pool in pinned host memory: every plane is laid out in its own fresh builder and
+// the layout marks it host-backed. `plane_rank[i]` names plane `i`'s logical home rank, which the
+// layers above use only to route copies; no device memory is reserved by this plan.
+[[nodiscard]] DeviceKVPagePoolLayout
+plan_host_backed_kv_page_pool(std::span<const std::size_t> plane_rank,
+                              const DeviceKVPagePoolSpec& spec);
 
 // `rank` says whose backing `builder` lays out. A pool spanning several ranks plans one table per
 // rank that runs attention, since a kernel cannot read another device's copy.
@@ -210,6 +227,12 @@ class DeviceKVPagePool {
 public:
     // `backings[r]` is rank r's device memory; a plane bound to rank r is a region of it.
     DeviceKVPagePool(std::span<const DeviceSpan> backings, const DeviceKVPagePoolLayout& layout);
+    // The same pool with the host-backed planes bound to pinned host memory instead: a host-backed
+    // plane `i` binds `host_plane_backings[i]`, one pinned span per plane. Either every plane or
+    // none is host-backed here, so an empty `host_plane_backings` means a fully device-resident
+    // pool.
+    DeviceKVPagePool(std::span<const DeviceSpan> backings, const DeviceKVPagePoolLayout& layout,
+                     std::span<const DeviceSpan> host_plane_backings);
     // Every plane on rank 0.
     DeviceKVPagePool(DeviceSpan backing, const DeviceKVPagePoolLayout& layout);
 
@@ -233,6 +256,9 @@ public:
     // Ranks the planes span (the highest plane rank plus one) and the rank holding plane `index`.
     [[nodiscard]] std::size_t rank_count() const noexcept { return rank_count_; }
     [[nodiscard]] std::size_t plane_rank(std::size_t index) const;
+    // Whether any plane lives in pinned host memory, and whether one specific plane does.
+    [[nodiscard]] bool has_host_backed_planes() const noexcept { return has_host_backed_; }
+    [[nodiscard]] bool plane_host_backed(std::size_t index) const;
     [[nodiscard]] std::span<const KVPageRun> free_runs() const noexcept;
     // Device bytes one plane devotes to a run of consecutive pages. Page-major geometry only:
     // a run is one contiguous block there, which is what makes a run lendable. Lending exists for a
@@ -365,8 +391,12 @@ private:
     std::vector<Tensor> planes_;
     std::vector<std::size_t> plane_ranks_;
     // The device holding each plane: its copies and memsets run with that device current
-    // (HoldingDeviceBinding).
+    // (HoldingDeviceBinding). A host-backed plane holds -1, which makes that binding a no-op.
     std::vector<int> plane_devices_;
+    // One flag per plane, in plane order: 1 when the plane lives in pinned host memory. A plain
+    // byte vector rather than std::vector<bool> so the flag reads like the inventories beside it.
+    std::vector<std::uint8_t> plane_host_backed_;
+    bool has_host_backed_ = false;
     std::size_t rank_count_ = 1;
     std::vector<KVPageRun> free_page_runs_;
     std::vector<std::uint32_t> page_generations_;
@@ -476,6 +506,10 @@ public:
     // The row and matrix as rank `rank` sees them. Throws if that rank holds no copy.
     [[nodiscard]] Tensor row(KVExecutionRowHandle handle, std::size_t rank = 0) const;
     [[nodiscard]] const Tensor& matrix(std::size_t rank = 0) const;
+    // One row of the single host shadow, read directly: the CPU-side source of truth over the whole
+    // logical capacity. A staging path publishes a prefix by reading this rather than a device row,
+    // and a reader must not outrun the copy it is published from, so the caller fences.
+    [[nodiscard]] std::span<const std::int32_t> shadow_row(std::int32_t row_index) const;
     // Ranks that hold a copy, in the order the layouts were given.
     [[nodiscard]] std::span<const std::size_t> replica_ranks() const noexcept {
         return replica_ranks_;

@@ -1330,6 +1330,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                               [&] { return require_value(arg.c_str()); })) {
             continue;
         }
+        if (product::parse_kv_stream_option(arg, options,
+                                            [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
         if (arg == "--stage-layers") {
             options.stage_layers = parse_stage_layers(require_value("--stage-layers"));
             continue;
@@ -1869,6 +1873,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         hybrid_cache_selected || (!original_cache_selected && catalog_option == nullptr)
             ? ContextCacheMode::Hybrid
             : ContextCacheMode::Legacy;
+    if (options.kv_stream && !kv_capacity_explicit) {
+        throw std::invalid_argument("--kv-stream requires explicit --kv-capacity");
+    }
     if (!kv_capacity_explicit) {
         // The hybrid cache turns every Device page no active request holds into block cache, so
         // it sizes the KV pool to free VRAM unless a capacity is given.
@@ -2059,7 +2066,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             {"unconstrained-response-format", "structured-output"},
             "--unconstrained-response-format conflicts with --structured-output");
     }
-    product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
+    if (!options.kv_stream) {
+        product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
+    }
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     product::validate_speculative_cli_options(options.speculative);

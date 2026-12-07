@@ -101,6 +101,8 @@ struct ServeOptions {
     NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
     std::uint64_t kv_staging_bytes = 0; // Inkling 2 (kv_resident_options.h)
+    bool kv_stream      = false; // Qwen3.5: --kv-stream (kv_resident_options.h)
+    std::optional<std::uint32_t> kv_home_device; // Qwen3.5 --kv-stream: --kv-home-device
     std::uint32_t draft_window = 0, cold_experts = 0;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)

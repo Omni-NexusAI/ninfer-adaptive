@@ -202,6 +202,28 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
         runtime->forward.emplace_back(device, stage, stage + 1, residual);
     }
     runtime->back.emplace(device, stages - 1, 0, residual);
+    if (plan.kv_stream && plan.kv_home_rank.has_value() && stages > 1 &&
+        parameters.model.config().text.attention) {
+        const auto& attn        = *parameters.model.config().text.attention;
+        const std::size_t qkv_w = attn.query_width() + 2U * attn.key_width();
+        const StageLinkOptions to_home_opts{
+            .slot_bytes   = columns * qkv_w * sizeof(std::uint16_t),
+            .slots        = 2,
+            .force_staged = force_staged};
+        const StageLinkOptions from_home_opts{
+            .slot_bytes   = columns * attn.query_width() * sizeof(std::uint16_t),
+            .slots        = 2,
+            .force_staged = force_staged};
+        auto& ra     = runtime->remote_attention.emplace();
+        ra.home_rank = *plan.kv_home_rank;
+        ra.to_home.resize(stages);
+        ra.from_home.resize(stages);
+        for (std::size_t stage = 0; stage < stages; ++stage) {
+            if (stage == ra.home_rank) { continue; }
+            ra.to_home[stage].emplace(device, stage, ra.home_rank, to_home_opts);
+            ra.from_home[stage].emplace(device, ra.home_rank, stage, from_home_opts);
+        }
+    }
     // A masked drafter reads target features from layers that may sit on later stages; such a stage
     // sends each tapped layer's output to rank 0 as soon as the layer has run, on a stream of its
     // own, so the transfer overlaps the stage's later layers.
@@ -282,8 +304,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       gumbel_sampling(plan.gumbel_sampling),
       kv_payload_bytes(plan.persistent.kv_payload_bytes),
       graph_allowance_bytes(plan.graph_allowance_bytes), workspace_plan(plan.workspace),
-      kv_arena(make_kv_arena(device_in, parameters_in, plan,
-                             expert_runtime && expert_runtime->elastic() && device_in.size() == 1)),
+      kv_arena(plan.kv_stream
+                   ? nullptr
+                   : make_kv_arena(device_in, parameters_in, plan,
+                                   expert_runtime && expert_runtime->elastic() &&
+                                       device_in.size() == 1)),
       suspendable(make_suspendable_storage(device_in, parameters_in, plan, kv_arena != nullptr)),
       persistent(kv_arena                 ? DeviceArena(kv_arena->arena())
                  : suspendable.persistent ? DeviceArena(suspendable.persistent->span())
@@ -388,7 +413,42 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         return static_cast<std::uint32_t>(total);
     };
 
-    decoder = std::make_unique<qwen3_5::DecoderState>(backings, plan.persistent.decoder);
+    if (plan.kv_stream) {
+        std::vector<int> verify_device_ids;
+        verify_device_ids.reserve(device.size());
+        for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            verify_device_ids.push_back(device.rank(rank).device);
+        }
+        text_kv_host_pool.emplace(qwen3_5::host_plane_requests(plan.persistent.decoder.text_kv),
+                                  kv_stream::kDefaultMaxPinnedChunkBytes, verify_device_ids);
+        if (plan.persistent.decoder.mtp_kv) {
+            mtp_kv_host_pool.emplace(
+                qwen3_5::host_plane_requests(*plan.persistent.decoder.mtp_kv),
+                kv_stream::kDefaultMaxPinnedChunkBytes, verify_device_ids);
+        }
+        decoder = std::make_unique<qwen3_5::DecoderState>(
+            backings, plan.persistent.decoder, text_kv_host_pool->plane_spans(),
+            mtp_kv_host_pool ? mtp_kv_host_pool->plane_spans() : std::span<const DeviceSpan>{});
+        const auto& attn            = *parameters.model.config().text.attention;
+        const std::int32_t head_dim = execution::dimension(attn.head_dim);
+        const std::int32_t kv_heads = execution::dimension(attn.num_key_value_heads);
+        const std::uint32_t logical_pages =
+            decoder->text_kv.execution_tables().logical_page_capacity();
+        paged_kv_streams.reserve(device.size());
+        paged_kv_stream_ptrs.reserve(device.size());
+        for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            if (rank < plan.kv_staging_bytes_by_rank.size() &&
+                plan.kv_staging_bytes_by_rank[rank] != 0) {
+                paged_kv_streams.push_back(std::make_unique<execution::PagedKvStream>(
+                    device.rank(rank).device, plan.kv_storage, head_dim, kv_heads, logical_pages));
+            } else {
+                paged_kv_streams.push_back(nullptr);
+            }
+            paged_kv_stream_ptrs.push_back(paged_kv_streams.back().get());
+        }
+    } else {
+        decoder = std::make_unique<qwen3_5::DecoderState>(backings, plan.persistent.decoder);
+    }
     text_host_kv_page_stride =
         plan_host_kv_page_layout(decoder->text_kv.page_pool().geometry()).page_stride;
     text_kv_pages = std::make_unique<LogicalKVPageStore>(
@@ -1055,7 +1115,7 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
             execution::PrefillContext schedule_state{
                 {device, parameters, work, state_images->linear(0), nullptr, io, prefill_hidden,
                  prefill_chunk, proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-                 mtp_attention_window, experts.get(), steering.get()},
+                 mtp_attention_window, experts.get(), steering.get(), paged_kv_stream_ptrs},
                 decoder->text_kv.execution_view(text_kv_addresses->execution_row(*address)),
                 {},
                 decoder->text_kv,

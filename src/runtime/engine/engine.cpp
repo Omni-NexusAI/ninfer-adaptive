@@ -159,6 +159,49 @@ EngineOptions with_family_attention(EngineOptions options) {
             "--tensor-parallel-prompt-partials applies to Qwen3_5ForCausalLM, "
             "Qwen3_5MoeForCausalLM and Qwen4ExpForCausalLM artifacts");
     }
+    if ((options.kv_stream || options.kv_home_device.has_value()) &&
+        own_family_artifact(options.artifact_path)) {
+        throw std::invalid_argument(
+            "--kv-stream and --kv-home-device apply to Qwen3_5ForCausalLM and "
+            "Qwen3_5MoeForCausalLM artifacts");
+    }
+    if (options.kv_home_device.has_value()) {
+        if (!options.kv_stream) {
+            throw std::invalid_argument("--kv-home-device requires --kv-stream");
+        }
+        const std::uint32_t home_id = *options.kv_home_device;
+        const bool found = options.devices.empty()
+                               ? (options.device >= 0 &&
+                                  static_cast<std::uint32_t>(options.device) == home_id)
+                               : std::any_of(options.devices.begin(), options.devices.end(),
+                                             [home_id](int d) {
+                                                 return d >= 0 &&
+                                                        static_cast<std::uint32_t>(d) == home_id;
+                                             });
+        if (!found) {
+            throw std::invalid_argument(
+                "--kv-home-device must name one of the active --devices");
+        }
+    }
+    if (!own_family_artifact(options.artifact_path)) {
+        if (options.kv_resident_positions.has_value()) {
+            throw std::invalid_argument(
+                "--kv-resident applies to Qwen3.8-Flash-Next and Inkling 2 artifacts, not to a "
+                "Qwen3.5 hybrid artifact; use --kv-stream");
+        }
+        if (options.draft_window != 0) {
+            throw std::invalid_argument(
+                "--draft-window applies to Inkling 2 artifacts, not to a Qwen3.5 hybrid artifact");
+        }
+        if (options.cold_experts != 0) {
+            throw std::invalid_argument(
+                "--cold-experts applies to Inkling 2 artifacts, not to a Qwen3.5 hybrid artifact");
+        }
+        if (options.kv_staging_bytes != 0 && !options.kv_stream) {
+            throw std::invalid_argument(
+                "--kv-staging-mib applies with --kv-stream on a Qwen3.5 hybrid artifact");
+        }
+    }
     return options;
 }
 
