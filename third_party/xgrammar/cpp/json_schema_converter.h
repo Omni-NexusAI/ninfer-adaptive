@@ -203,12 +203,14 @@ enum class JSONFormat : int {
   kKimiK3XML = 6,
   kMiniMaxM3XML = 7,
   kDeepSeekV41XML = 8,
+  // NInfer: Muse Glimmer's ATEM parameters.
+  kMuseAtemXML = 9,
 };
 
 /*!
  * \brief Convert a format name to JSONFormat.
  * \param format One of "json", "qwen_xml", "minimax_xml", "minimax_m3_xml", "deepseek_xml",
- * "glm_xml", "cohere_xml", "kimi_k3_xml", or "deepseek_v4_1_xml".
+ * "glm_xml", "cohere_xml", "kimi_k3_xml", "deepseek_v4_1_xml", or "muse_atem_xml".
  * \return The corresponding JSONFormat, or std::nullopt if the name is not recognized.
  */
 std::optional<JSONFormat> JSONFormatFromString(const std::string& format);
@@ -317,6 +319,8 @@ class JSONSchemaConverter {
   virtual int32_t GenerateConst(const ConstSpec& spec, const std::string& rule_name);
   virtual int32_t GenerateEnum(const EnumSpec& spec, const std::string& rule_name);
   virtual int32_t GenerateRef(const RefSpec& spec, const std::string& rule_name);
+  // NInfer: references at different levels do not share a rule.
+  virtual int ReferenceLevel() const { return 0; }
   virtual int32_t GenerateAnyOf(const AnyOfSpec& spec, const std::string& rule_name);
   virtual int32_t GenerateOneOf(const OneOfSpec& spec, const std::string& rule_name);
   virtual int32_t GenerateAllOf(const AllOfSpec& spec, const std::string& rule_name);
@@ -485,7 +489,9 @@ class JSONSchemaConverter {
  private:
   void AddHelperRules();
 
-  std::unordered_map<std::string, int32_t> uri_to_rule_id_;  // For circular reference handling
+  // For circular reference handling. NInfer: a format that writes one schema in different ways by
+  // its nesting level (ReferenceLevel) has a rule of each.
+  std::map<std::pair<std::string, int>, int32_t> uri_to_rule_id_;
   RefResolver ref_resolver_;  // Resolves $ref URI to SchemaSpecPtr at generate time
 
   // Trie over property names, for key patterns that exclude specific properties

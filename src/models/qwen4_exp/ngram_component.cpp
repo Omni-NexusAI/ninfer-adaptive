@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/ngram_component.h"
 
+#include "artifact/formats.h"
 #include "models/qwen4_exp/ngram_hash.h"
 
 #include <stdexcept>
@@ -31,13 +32,16 @@ void require_equal(const std::filesystem::path& artifact, std::uint64_t actual,
     }
 }
 
-ops::NgramRowFormat row_format(const std::filesystem::path& artifact, const std::string& format) {
-    if (format == "gguf_iq4_nl") { return ops::NgramRowFormat::Iq4Nl; }
-    if (format == "gguf_q8_0") { return ops::NgramRowFormat::Q8_0; }
-    if (format == "bf16") { return ops::NgramRowFormat::Bf16; }
-    if (format == "fp8_e4m3fn_row_fp16") { return ops::NgramRowFormat::Fp8E4M3RowScale; }
-    throw ArtifactError(artifact.string() + ": the n-gram table is stored as " + format +
-                        "; the runtime decodes gguf_iq4_nl, gguf_q8_0, bf16 and fp8_e4m3fn_row_fp16 rows");
+QType row_format(const std::filesystem::path& artifact, const std::string& format,
+                 std::uint64_t width) {
+    const QType type = artifact::parse_format(format);
+    if (!ops::ngram_row_supported(type, width)) {
+        throw ArtifactError(artifact.string() + ": the n-gram table is stored as " + format +
+                            "; the runtime decodes rows of " + std::to_string(width) +
+                            " values in bf16, fp8_e4m3fn_row_fp16, nf4_g16_e4m3fn or GGUF blocks "
+                            "that fill them");
+    }
+    return type;
 }
 
 // What a `ngram` component says about its table, checked against the model's text config.
@@ -111,25 +115,42 @@ NgramTableSource stored_rows(const artifact::Reader& reader, const std::filesyst
     }
     const auto& part   = found->second.parts.front();
     const auto& tensor = directory.tensor(part.object);
-    if (tensor.format != d.format) {
+    const bool nf4     = d.format == "nf4_g16_e4m3fn";
+    if (tensor.format != (nf4 ? "uint16" : d.format)) {
         throw ArtifactError(artifact.string() + ": the n-gram table is stored as " +
                             tensor.format + " but described as " + d.format);
     }
     NgramTableSource out;
     out.table_format                = d.format;
     out.table_digest                = d.digest;
-    out.format                      = row_format(artifact, tensor.format);
+    out.format = nf4 ? QType::BF16 : row_format(artifact, tensor.format, d.width);
     out.layout.row_bytes =
         ops::ngram_row_bytes(out.format, static_cast<std::uint32_t>(d.width));
     out.layout.rows                 = d.rows;
+    if (nf4) {
+        const auto lut = directory.bindings.find("ngram/nf4_lut");
+        if (lut == directory.bindings.end() || !lut->second.whole_object) {
+            throw ArtifactError("NF4 table needs one lookup table object");
+        }
+        const auto handle  = lut->second.parts.front().object;
+        const auto& values = directory.tensor(handle);
+        if (values.format != "bf16" || values.shape.size() != 3 || values.shape[1] != 127 ||
+            values.shape[2] != 16 || d.rows % values.shape[0]) {
+            throw ArtifactError("invalid NF4 lookup table");
+        }
+        out.layout.nf4_lut   = reader.read_object(handle);
+        out.layout.row_bytes = static_cast<std::uint32_t>(d.width / 16 * 9);
+    }
     const std::uint64_t table_bytes = out.layout.rows * out.layout.row_bytes;
-    if (tensor.shape != artifact::Shape{d.rows, d.width} || part.begin != 0 ||
+    if (tensor.shape != artifact::Shape{d.rows, nf4 ? out.layout.row_bytes / 2 : d.width} ||
+        part.begin != 0 || part.end != tensor.shape[0] * tensor.shape[1] ||
         tensor.bytes != table_bytes) {
         throw ArtifactError(artifact.string() + ": the n-gram table has an unexpected geometry");
     }
     // Validate the format/layout pair as well as byte count before treating the object as rows.
     (void)reader.geometry(part.object);
-    for (const auto& segment : reader.segments(tensor.offset, table_bytes)) {
+    for (const auto& segment : reader.row_segments(tensor.offset, table_bytes, out.layout.row_bytes,
+                                                   out.layout.page_bytes)) {
         const auto& record = directory.files.at(segment.file_index);
         const std::filesystem::path file =
             segment.file_index == 0 ? artifact : artifact.parent_path() / record.path.value();

@@ -233,6 +233,7 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
             mtp_controller.has_value() || masked_controller.has_value() ? draft_window : 0U, 0),
     };
     request.mtp_signal.reset();
+    request.serial = ++request_serials;
     if (masked_controller) { request.masked_signal = masked_controller->pooled(); }
     const bool penalties = request.sampling_host.presence_penalty != 0.0F ||
                            request.sampling_host.frequency_penalty != 0.0F;
@@ -441,6 +442,21 @@ NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
         }
     }
     match = NgramProposer::finish_round(std::move(match), maximum, draft_window);
+    // A table's next rows, whose numbers count on, where they are more than the neural drafts: a
+    // copy of the row above has its old numbers. A copy that goes on for as long keeps the round if
+    // it has followed its source through a whole row, the same table then.
+    if (request.digits) {
+        std::vector<TokenId> rows(maximum);
+        std::size_t length = 0;
+        rows.resize(runtime::SeriesDraft::propose(
+            ledger, *request.digits, std::max(runtime::kSeriesLeast, draft_window + 1U), maximum,
+            rows.data(), &length));
+        const bool same_table = match.matched >= std::min(length, kNgramMatchHistoryTokens);
+        if (!rows.empty() && (rows.size() > match.tokens.size() || !same_table)) {
+            match        = {};
+            match.tokens = std::move(rows);
+        }
+    }
     // A cursor is only a candidate. Next round rechecks it against committed ledger
     // tokens, including correction/bonus/control tokens, before skipping lookup.
     request.ngram_copy_source = !match.tokens.empty() && match.archived ? match.source : 0;
@@ -1373,11 +1389,21 @@ ProgramImpl::decode_raw(std::span<const std::uint32_t> lanes,
     }
     if (speculative_backend == SpeculativeBackend::Mtp) {
         // A speculative round holds at most kMaximumSpeculativeRows rows; wider rounds are
-        // ordinary rounds that keep the MTP KV aligned.
+        // ordinary rounds that keep the MTP KV aligned, and so are the rounds of a row count whose
+        // ordinary rounds the batch gate has measured committing tokens faster.
         if (lanes.size() > kMaximumSpeculativeRows) {
             return decode_ordinary_batch(lanes, budgets, failed_timing);
         }
-        return decode_mtp_batch(lanes, budgets, failed_timing);
+        if (lanes.size() == 1) { batch_gate.lone(requests[lanes[0]].serial); }
+        runtime::BatchedGeneratedRound round =
+            batch_gate.speculates(lanes.size()) ? decode_mtp_batch(lanes, budgets, failed_timing)
+                                                : decode_ordinary_batch(lanes, budgets, failed_timing);
+        std::uint32_t tokens = 0;
+        for (const std::int32_t count : round.row_counts) {
+            tokens += static_cast<std::uint32_t>(std::max(count, 0));
+        }
+        batch_gate.observe(lanes.size(), tokens, static_cast<double>(round.timing.elapsed_ns()) * 1e-9);
+        return round;
     }
     return decode_dflash_batch(lanes, budgets, failed_timing);
 }

@@ -54,6 +54,9 @@ const TypeCase kCases[] = {
     {QType::GGUF_Q4_0, gguf::GgmlType::Q4_0, "q4_0", {0}},
     {QType::GGUF_Q5_0, gguf::GgmlType::Q5_0, "q5_0", {0}},
     {QType::GGUF_Q2_0, gguf::GgmlType::Q2_0, "q2_0", {0}},
+    {QType::GGUF_Q1_0, gguf::GgmlType::Q1_0, "q1_0", {0}},
+    {QType::GGUF_Q4_1, gguf::GgmlType::Q4_1, "q4_1", {0, 2}},
+    {QType::GGUF_Q5_1, gguf::GgmlType::Q5_1, "q5_1", {0, 2}},
     {QType::GGUF_PTQ1_0, gguf::GgmlType::PTQ1_0, "ptq1_0", {26}},
 };
 
@@ -114,7 +117,7 @@ int rows_for_fixup(const TypeCase& c, int columns, bool wanted) {
     const int sm_count = gguf::multiprocessor_count();
     const int max_rows = 128 * sm_count * 4;
     for (int rows = 128; rows <= max_rows; rows += 128) {
-        const bool has_fixup = gguf::matrix_fixup_bytes(c.type, rows, columns) != 0;
+        const bool has_fixup = gguf::matrix_fixup_bytes(c.type, rows, columns, 512) != 0;
         if (has_fixup == wanted) {
             return rows;
         }
@@ -143,11 +146,11 @@ void check_rejected_geometry(const TypeCase& c) {
         throw std::runtime_error("GGUF MMQ accepted unsupported geometry");
     };
     for (const int value : {0, -128}) {
-        reject([&] { (void)gguf::matrix_fixup_bytes(c.type, value, 16); }, "nonpositive geometry");
-        reject([&] { (void)gguf::matrix_fixup_bytes(c.type, 128, value); }, "nonpositive geometry");
+        reject([&] { (void)gguf::matrix_fixup_bytes(c.type, value, 16, 512); }, "nonpositive geometry");
+        reject([&] { (void)gguf::matrix_fixup_bytes(c.type, 128, value, 512); }, "nonpositive geometry");
     }
-    reject([&] { (void)gguf::matrix_fixup_bytes(c.type, INT_MAX, INT_MAX); }, "index range exceeded");
-    (void)gguf::matrix_fixup_bytes(c.type, 128, INT_MAX);
+    reject([&] { (void)gguf::matrix_fixup_bytes(c.type, INT_MAX, INT_MAX, 512); }, "index range exceeded");
+    (void)gguf::matrix_fixup_bytes(c.type, 128, INT_MAX, 512);
     const auto block = gguf::block_shape(c.type);
     const int k = INT_MAX - 255;
     const std::int64_t row_bytes = std::int64_t(k / block.elements) * block.bytes;
@@ -200,7 +203,7 @@ void run_direct_case(const TypeCase& c, int k, int columns, int rows, int paddin
     if (rows % 128 != 0 || k % block.elements != 0) {
         throw std::runtime_error(std::string(c.name) + " has invalid test geometry");
     }
-    const std::size_t fixup_bytes = gguf::matrix_fixup_bytes(c.type, rows, columns);
+    const std::size_t fixup_bytes = gguf::matrix_fixup_bytes(c.type, rows, columns, k);
     if ((fixup_bytes != 0) != require_fixup) {
         throw std::runtime_error(std::string(c.name) + " did not select the requested fixup geometry");
     }
@@ -297,7 +300,7 @@ void run_public_gather_case(const TypeCase& c, bool accumulate) {
 
     DeviceBuffer native_plane(std::size_t(rows) * columns * sizeof(float));
     DeviceBuffer fixup(std::max<std::size_t>(
-        gguf::matrix_fixup_bytes(c.type, rows, columns), 1));
+        gguf::matrix_fixup_bytes(c.type, rows, columns, k), 1));
     DeviceBuffer native_output(initial.size() * sizeof(__nv_bfloat16));
     DeviceBuffer public_output(initial.size() * sizeof(__nv_bfloat16));
     native_output.copy_from_host(initial.data(), native_output.bytes);
@@ -349,40 +352,43 @@ int dense_async_offered(int rows, int columns, std::int64_t row_bytes) {
         .async;
 }
 template <ggml_type T>
-int moe_async_offered(int rows, int k, int columns, std::int64_t row_bytes) {
+gguf::detail::MatrixLaunch moe_launch(int rows, int k, int columns, std::int64_t row_bytes) {
     return gguf::detail::select_moe_launch<T>(rows, k, columns, true,
-                                              gguf::detail::async_copy_width<T>(row_bytes, 0))
-        .async;
+                                              gguf::detail::async_copy_width<T>(row_bytes, 0));
 }
 struct AsyncCase {
     gguf::GgmlType type;
     const char* dense_key;
     const char* moe_key;
     int (*dense)(int, int, std::int64_t);
-    int (*moe)(int, int, int, std::int64_t);
+    gguf::detail::MatrixLaunch (*moe)(int, int, int, std::int64_t);
 };
 const AsyncCase kAsyncCases[] = {
     {gguf::GgmlType::Q4_K, "gguf_matrix/q4_k", "gguf_moe_matrix/q4_k",
-     dense_async_offered<GGML_TYPE_Q4_K>, moe_async_offered<GGML_TYPE_Q4_K>},
+     dense_async_offered<GGML_TYPE_Q4_K>, moe_launch<GGML_TYPE_Q4_K>},
     {gguf::GgmlType::Q5_K, "gguf_matrix/q5_k", "gguf_moe_matrix/q5_k",
-     dense_async_offered<GGML_TYPE_Q5_K>, moe_async_offered<GGML_TYPE_Q5_K>},
+     dense_async_offered<GGML_TYPE_Q5_K>, moe_launch<GGML_TYPE_Q5_K>},
     {gguf::GgmlType::Q4_0, "gguf_matrix/q4_0", "gguf_moe_matrix/q4_0",
-     dense_async_offered<GGML_TYPE_Q4_0>, moe_async_offered<GGML_TYPE_Q4_0>},
+     dense_async_offered<GGML_TYPE_Q4_0>, moe_launch<GGML_TYPE_Q4_0>},
     {gguf::GgmlType::Q5_0, "gguf_matrix/q5_0", "gguf_moe_matrix/q5_0",
-     dense_async_offered<GGML_TYPE_Q5_0>, moe_async_offered<GGML_TYPE_Q5_0>},
+     dense_async_offered<GGML_TYPE_Q5_0>, moe_launch<GGML_TYPE_Q5_0>},
+    {gguf::GgmlType::Q4_1, "gguf_matrix/q4_1", "gguf_moe_matrix/q4_1",
+     dense_async_offered<GGML_TYPE_Q4_1>, moe_launch<GGML_TYPE_Q4_1>},
+    {gguf::GgmlType::Q5_1, "gguf_matrix/q5_1", "gguf_moe_matrix/q5_1",
+     dense_async_offered<GGML_TYPE_Q5_1>, moe_launch<GGML_TYPE_Q5_1>},
     {gguf::GgmlType::Q8_0, "gguf_matrix/q8_0", "gguf_moe_matrix/q8_0",
-     dense_async_offered<GGML_TYPE_Q8_0>, moe_async_offered<GGML_TYPE_Q8_0>},
+     dense_async_offered<GGML_TYPE_Q8_0>, moe_launch<GGML_TYPE_Q8_0>},
     {gguf::GgmlType::IQ4_NL, "gguf_matrix/iq4_nl", "gguf_moe_matrix/iq4_nl",
-     dense_async_offered<GGML_TYPE_IQ4_NL>, moe_async_offered<GGML_TYPE_IQ4_NL>},
+     dense_async_offered<GGML_TYPE_IQ4_NL>, moe_launch<GGML_TYPE_IQ4_NL>},
     // Steps of whole 8-byte words: staged in 8-byte copies.
     {gguf::GgmlType::Q2_0, "gguf_matrix/q2_0", "gguf_moe_matrix/q2_0",
-     dense_async_offered<GGML_TYPE_Q2_0>, moe_async_offered<GGML_TYPE_Q2_0>},
+     dense_async_offered<GGML_TYPE_Q2_0>, moe_launch<GGML_TYPE_Q2_0>},
     {gguf::GgmlType::IQ4_XS, "gguf_matrix/iq4_xs", "gguf_moe_matrix/iq4_xs",
-     dense_async_offered<GGML_TYPE_IQ4_XS>, moe_async_offered<GGML_TYPE_IQ4_XS>},
+     dense_async_offered<GGML_TYPE_IQ4_XS>, moe_launch<GGML_TYPE_IQ4_XS>},
     {gguf::GgmlType::IQ1_M, nullptr, "gguf_moe_matrix/iq1_m", nullptr,
-     moe_async_offered<GGML_TYPE_IQ1_M>},
+     moe_launch<GGML_TYPE_IQ1_M>},
     {gguf::GgmlType::NVFP4, "gguf_matrix/nvfp4", "gguf_moe_matrix/nvfp4",
-     dense_async_offered<GGML_TYPE_NVFP4>, moe_async_offered<GGML_TYPE_NVFP4>},
+     dense_async_offered<GGML_TYPE_NVFP4>, moe_launch<GGML_TYPE_NVFP4>},
     // Dense products only: two 28-byte blocks a step, staged in 8-byte copies.
     {gguf::GgmlType::PTQ1_0, "gguf_matrix/ptq1_0", nullptr, dense_async_offered<GGML_TYPE_PTQ1_0>,
      nullptr},
@@ -410,7 +416,7 @@ RouteRun run_route(const char* schedule, const TypeCase& c, const AsyncCase& a, 
                    const std::vector<__nv_bfloat16>& initial, bool tail) {
     const ninfer::ops::DeviceRouteForce force(a.dense_key, schedule);
     RouteRun run;
-    run.fixup_bytes = gguf::matrix_fixup_bytes(c.type, rows, columns);
+    run.fixup_bytes = gguf::matrix_fixup_bytes(c.type, rows, columns, k);
     const std::int64_t row_bytes = row_bytes_of(c, k);
     run.async = a.dense(rows, columns, row_bytes);
     const std::size_t plane_bytes = std::size_t(rows) * columns * sizeof(float);
@@ -492,7 +498,7 @@ void compare_moe_routes(const TypeCase& c, const AsyncCase& a, int pairs, int ex
     int index = 0;
     for (const char* schedule : {"", "async"}) {
         const ninfer::ops::DeviceRouteForce force(a.moe_key, schedule);
-        offered[index] = a.moe(rows, k, pairs / experts, row_bytes);
+        offered[index] = a.moe(rows, k, pairs / experts, row_bytes).async;
         DeviceBuffer plane(plane_bytes);
         check(cudaMemset(plane.p, 0xA5, plane_bytes), "moe route plane");
         const gguf::MoeTable table{reinterpret_cast<const void* const*>(table_storage.p), row_bytes,
@@ -551,16 +557,26 @@ void compare_moe_widths(const TypeCase& c, const AsyncCase& a) {
         return;
     }
     const auto offered =
-        offered_tiles(c, a.moe_key, [&](int columns) { return a.moe(640, 2560, columns, 0); });
+        offered_tiles(c, a.moe_key, [&](int columns) { return a.moe(640, 2560, columns, 0).async; });
+    {
+        // Forty pairs an expert: two tiles of 32 on Ampere and Ada, one of 64 elsewhere.
+        const ninfer::ops::DeviceRouteForce force(a.moe_key, "");
+        const int tile = gguf::detail::device_facts().cc / 100 == 8 ? 32 : 64;
+        if (a.moe(640, 2560, 40, 0).J != tile) {
+            throw std::runtime_error(std::string(c.name) + ": unexpected tile for 40 pairs an expert");
+        }
+    }
     for (const int pairs : {64, 128, 192, 256, 384, 512, 1024, 4096, 8192}) {
         compare_moe_routes(c, a, pairs, offered.at(column_tile(pairs / 8)));
     }
     // Rows of 704 values (Gemma 4's expert down projections) are whole 32-value blocks but not
-    // whole 256-value steps: for the 32-value formats they start on 4 bytes only, and the async
-    // loop copies 4 bytes at a time.
+    // whole 256-value steps: for the 32-value formats but Q5_1 they start on 4 bytes only, and the
+    // async loop copies 4 bytes at a time.
     if (gguf::block_shape(c.type).elements == 32) {
         for (const int pairs : {128, 512, 1024}) {
-            compare_moe_routes(c, a, pairs, offered.at(column_tile(pairs / 8)) != 0 ? 4 : 0, 704);
+            const int word = offered.at(column_tile(pairs / 8));
+            const int copy = word == 0 || row_bytes_of(c, 704) % word == 0 ? word : 4;
+            compare_moe_routes(c, a, pairs, copy, 704);
         }
     }
 }
@@ -654,19 +670,26 @@ int main() {
                       << (split_rows != 0) << '\n';
         }
 
+        const auto& q8 = kCases[0];
+        for (const char* tile : {"16", "32", "64", "128"}) {
+            const std::string key = "gguf_matrix_tile/" + std::to_string(int(q8.type)) + "/2048x512";
+            const ops::DeviceRouteForce force(key, tile);
+            const bool fixup = gguf::matrix_fixup_bytes(q8.type, 2048, 33, 512) != 0;
+            run_direct_case(q8, 512, 33, 2048, 7, false, fixup);
+        }
         const TypeCase& q4 = kCases[3];
         const TypeCase& q6 = kCases[5];
-        const bool q6_t16_fixup = gguf::matrix_fixup_bytes(q6.type, 5120, 16) != 0;
+        const bool q6_t16_fixup = gguf::matrix_fixup_bytes(q6.type, 5120, 16, 17408) != 0;
         for (const bool accumulate : {false, true}) {
             run_direct_case(q6, 17408, 16, 5120, 7, accumulate, q6_t16_fixup);
         }
         for (const TypeCase* c : {&q4, &q6}) {
-            if (gguf::matrix_fixup_bytes(c->type, 128, 9) == 0) {
+            if (gguf::matrix_fixup_bytes(c->type, 128, 9, 5120) == 0) {
                 throw std::runtime_error(std::string(c->name) + " has no multi-contributor fixup geometry");
             }
             for (const int columns : {9, 17, 65, 128, 129, 512, 1024}) {
                 const int rows = 128;
-                const bool fixup = gguf::matrix_fixup_bytes(c->type, rows, columns) != 0;
+                const bool fixup = gguf::matrix_fixup_bytes(c->type, rows, columns, 5120) != 0;
                 if (columns == 9 && !fixup) {
                     throw std::runtime_error(std::string(c->name) + " lost the stream-K fixup route");
                 }
@@ -712,20 +735,22 @@ int main() {
                     q4k ? std::vector<int>{9, 16, 17, 32, 33, 48, 64, 65, 128, 129, 256, 1280, 4096}
                         : std::vector<int>{9, 24, 48, 64, 65, 129, 1280};
                 for (const int columns : widths) {
-                    const bool fixup = gguf::matrix_fixup_bytes(c.type, rows, columns) != 0;
+                    const bool fixup = gguf::matrix_fixup_bytes(c.type, rows, columns, k) != 0;
                     fixup_seen |= fixup;
                     plain_seen |= !fixup;
                     compare_routes(c, a, host_weight, rows, k, columns,
                                    offered.at(column_tile(columns)));
                 }
             }
-            // Gemma 4's 704- and 2112-wide inputs: 32-value formats' rows start on 4 bytes only.
+            // Gemma 4's 704- and 2112-wide inputs: 32-value formats' rows start on 4 bytes only,
+            // but for Q5_1's 24-byte blocks, whose even counts keep 16.
             if (gguf::block_shape(c.type).elements == 32) {
                 for (const int k : {704, 2112}) {
                     const auto host_weight = make_weight(c, 256, k, 0x3B07u + unsigned(k));
                     for (const int columns : {9, 64, 129}) {
-                        compare_routes(c, a, host_weight, 256, k, columns,
-                                       offered.at(column_tile(columns)) != 0 ? 4 : 0, true);
+                        const int word = offered.at(column_tile(columns));
+                        const int copy = word == 0 || row_bytes_of(c, k) % word == 0 ? word : 4;
+                        compare_routes(c, a, host_weight, 256, k, columns, copy, true);
                     }
                 }
             }

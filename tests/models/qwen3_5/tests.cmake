@@ -38,6 +38,10 @@ ninfer_add_test(ninfer_qwen3_5_loading_real_test
 ninfer_add_test(ninfer_qwen3_5_loading_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loading.cpp"
   LIBRARIES ninfer_model_loading)
+# Check the advertised architectures independently of the loader's feature macros.
+if("89" IN_LIST NINFER_ARCHITECTURES)
+  target_compile_definitions(ninfer_qwen3_5_loading_test PRIVATE NINFER_TEST_EXPECT_ADA=1)
+endif()
 
 set_tests_properties(
   ninfer_qwen3_5_loading_real_test
@@ -48,8 +52,17 @@ ninfer_add_test(ninfer_qwen3_5_frontend_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
 
+ninfer_add_test(ninfer_sampled_tokens_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sampled_tokens.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+
 ninfer_add_test(ninfer_gemma4_output_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma_output.cpp"
+  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+
+ninfer_add_test(ninfer_unclosed_calls_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_unclosed_calls.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
 
 # NINFER_BAD_WORDS_TOKENIZER: a release's tokenizer directory; skipped without one.

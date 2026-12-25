@@ -13,7 +13,8 @@ namespace ninfer::artifact {
 // at once.
 class InputFile {
 public:
-    explicit InputFile(std::filesystem::path path);
+    enum class Access { Normal, Random };
+    explicit InputFile(std::filesystem::path path, Access access = Access::Normal);
     ~InputFile();
     InputFile(const InputFile&)            = delete;
     InputFile& operator=(const InputFile&) = delete;
@@ -21,6 +22,9 @@ public:
     [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
 
     void read_exact(std::uint64_t offset, std::span<std::byte> destination) const;
+    // Device uploads can reuse a fully resident block. Host staging stays on direct I/O.
+    [[nodiscard]] std::size_t read_upload(std::uint64_t offset,
+                                          std::span<std::byte> destination) const;
     [[nodiscard]] std::size_t read_direct(std::uint64_t offset,
                                           std::span<std::byte> destination) const;
 
@@ -32,6 +36,9 @@ private:
     void* file_                = nullptr;
     mutable void* direct_file_ = nullptr;
 #else
+#    ifdef __linux__
+    bool can_probe_ = false;
+#    endif
     int fd_                = -1;
     mutable int direct_fd_ = -1;
 #endif

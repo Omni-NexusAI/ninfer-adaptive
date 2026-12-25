@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-import threading
 import time
 
 import hf_client
@@ -51,7 +50,7 @@ def archive(api, manifest, revision, run_id, ref):
     files = [(manifest, manifest.name), (metadata, "BUILD-INFO.json")]
     for line in manifest.read_text().splitlines():
         expected, filename = line.split("  ", 1)
-        if not re.fullmatch(re.escape(name) + r"\.tar\.gz\.[0-9]{3}", filename):
+        if not re.fullmatch(re.escape(name) + r"\.tar\.zst\.[0-9]{3}", filename):
             raise ValueError("Unexpected Linux archive volume")
         path = manifest.parent / filename
         if digest(path) != expected:
@@ -76,9 +75,10 @@ def archive(api, manifest, revision, run_id, ref):
     receipt.write_text(json.dumps({"schema": 2, "run_id": run_id, "ref": ref, "bucket": BUCKET,
                                   "prefix": base, "verified_at": time.time(), "files": records}, indent=2) + "\n")
     api.batch_bucket_files(BUCKET, add=[(receipt, f"{base}/COMPLETE.json")])
-    print(json.dumps({"state": "verified", "prefix": base}), flush=True)
+    print(json.dumps({"state": "verified", "artifact": name, "files": len(records),
+                      "bytes": sum(item["bytes"] for item in records)}), flush=True)
     try:
-        print(json.dumps({"state": "retired", "files": len(retire_older(api, kind))}), flush=True)
+        retire_older(api, kind)
     except Exception as error:
         # The next complete backup of this kind retires these too.
         print(f"::warning::Older Linux artifact backups remain ({type(error).__name__})", flush=True)
@@ -105,7 +105,9 @@ def main():
     workflow = os.environ.get("GITHUB_WORKFLOW_REF", "").split("@", 1)
     allowed = ("iamwavecut/ninfer-all/.github/workflows/native-release.yml",
                "iamwavecut/ninfer-all/.github/workflows/linux-cache-bootstrap.yml")
-    if (len(workflow) != 2 or workflow[0] not in allowed or not workflow[1].startswith("refs/heads/")
+    master_push = (workflow == ["iamwavecut/ninfer-all/.github/workflows/master.yml", "refs/heads/master"]
+                   and os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") == "refs/heads/master")
+    if (len(workflow) != 2 or (workflow[0] not in allowed and not master_push) or not workflow[1].startswith("refs/heads/")
             or os.environ.get("GITHUB_JOB") not in ("linux", "universal-linux")):
         raise ValueError("Only a native Linux artifact job may archive release volumes")
     api = hf_client.open_api()
@@ -115,17 +117,9 @@ def main():
     archive(api, manifest, os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_REF"])
 
 
-if __name__ == "__main__":
-    hf_client.throttle_progress()
-    done = threading.Event()
-    def heartbeat():
-        while not done.wait(60):
-            print("Linux artifact upload or checksum verification is still running.", flush=True)
-    threading.Thread(target=heartbeat, daemon=True).start()
+if __name__ == '__main__':
     try:
         main()
     except Exception as error:
         print(f"::error::Linux artifact backup failed ({failure(error)})", flush=True)
         sys.exit(1)
-    finally:
-        done.set()

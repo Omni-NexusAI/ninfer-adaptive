@@ -1,6 +1,8 @@
 #include "core/decode_graph.h"
 
+#include "core/device_buffer.h"
 #include "core/device_launch.h"
+#include "core/graph_branch.h"
 #include "core/device_wait.h"
 #include "core/nvtx.h"
 
@@ -81,6 +83,38 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
     graph_ = graph;
 }
 
+void DecodeGraphDefinition::append_if(
+    cudaStream_t stream,
+    const std::function<void(cudaGraphConditionalHandle)>& set_condition) const {
+    cudaStreamCaptureStatus status;
+    cudaGraph_t parent = nullptr;
+    CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, nullptr, &parent));
+    if (status != cudaStreamCaptureStatusActive || !ready()) {
+        throw std::logic_error("conditional CUDA graph requires a body and an active capture");
+    }
+    cudaGraphConditionalHandle handle;
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&handle, parent));
+    set_condition(handle);
+    const auto dependencies = capture_dependencies(stream);
+    cudaGraphNodeParams params{};
+    params.type               = cudaGraphNodeTypeConditional;
+    params.conditional.handle = handle;
+    params.conditional.type   = cudaGraphCondTypeIf;
+    params.conditional.size   = 1;
+    cudaGraphNode_t node, child;
+#if CUDART_VERSION >= 13000
+    CUDA_CHECK(cudaGraphAddNode(&node, parent, dependencies.nodes.data(),
+                                dependencies.edges.empty() ? nullptr : dependencies.edges.data(),
+                                dependencies.nodes.size(), &params));
+#else
+    CUDA_CHECK(cudaGraphAddNode(&node, parent, dependencies.nodes.data(), dependencies.nodes.size(),
+                                &params));
+#endif
+    CUDA_CHECK(
+        cudaGraphAddChildGraphNode(&child, params.conditional.phGraph_out[0], nullptr, 0, graph_));
+    set_capture_dependencies(stream, {{node}, {}});
+}
+
 bool DecodeGraphDefinition::ready() const noexcept { return graph_ != nullptr; }
 
 void DecodeGraphDefinition::reset() noexcept { destroy_graph(graph_); }
@@ -112,6 +146,11 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
     const cudaError_t err = cudaGraphInstantiate(&exec, definition.graph_, 0);
     if (err != cudaSuccess) {
         destroy_graph_exec(exec);
+        if (err == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            throw DeviceMemoryExhausted(std::string("cudaGraphInstantiate failed: ") +
+                                        cudaGetErrorString(err));
+        }
         CUDA_CHECK(err);
     }
     exec_ = exec;

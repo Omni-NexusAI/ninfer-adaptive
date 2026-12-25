@@ -124,7 +124,7 @@ public:
 
     [[nodiscard]] Inspection inspect(Program& program, const PreparedPrompt& prompt,
                                      const RequestBasePlan& base, std::uint64_t publication_order,
-                                     PlanningAllowance /*allowance*/ = {}) {
+                                     PlanningAllowance allowance = {}) {
         if (open_lane_ || program.has_context_transaction()) {
             return {.readiness = Readiness::TemporarilyBlocked};
         }
@@ -142,7 +142,7 @@ public:
             }
         }
         if (!destination) { return {.readiness = Readiness::TemporarilyBlocked}; }
-        Quote quote = program.hybrid_quote(prompt, base, *destination);
+        Quote quote = program.hybrid_quote(prompt, base, *destination, !allowance.behind_head);
         if (quote.readiness != Readiness::Ready) { return {.readiness = quote.readiness}; }
         return {.readiness = Readiness::Ready, .choice = Choice(std::move(quote))};
     }
@@ -361,6 +361,7 @@ public:
         out.hybrid_endpoints_created       = hybrid.endpoints_created;
         out.hybrid_host_image_writes       = hybrid.host_image_writes;
         out.hybrid_host_block_writes       = hybrid.host_block_writes;
+        out.hybrid_host_copies_refused     = hybrid.host_copies_refused;
         out.hybrid_host_image_restores     = hybrid.host_image_restores;
         out.hybrid_host_block_restores     = hybrid.host_block_restores;
         out.hybrid_host_write_bytes        = hybrid.host_write_bytes;

@@ -332,11 +332,30 @@ void test_backed_before_unbacked() {
     index.acquire_path(match.path);
     const std::uint32_t id = backend.allocate();
     index.begin_device_fill(match.path[0], id);
-    require(index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()))
-                    .candidates[0]
-                    .filling_blocks == 1,
+    const MatchCandidate filling =
+        index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size())).candidates[0];
+    require(filling.filling_blocks == 1 && filling.filling() && !filling.tail_filling,
             "a filling block must be reported");
+    // Waiting for the copy costs no more than making it: the prediction stays what it was when
+    // both blocks were on the Host only.
+    const auto prompt_tokens = static_cast<std::uint32_t>(prompt.size());
+    require(index.choose(index.match(prompt, hashes, {}, prompt_tokens), prompt_tokens)
+                    .predicted_seconds == index.choose(match, prompt_tokens).predicted_seconds,
+            "a filling block must count as one to copy");
+    // The copies ahead of that block on the restore stream delay it: past the time to compute the
+    // prompt, the root is faster.
+    MatchResult delayed = index.match(prompt, hashes, {}, prompt_tokens);
+    require(delayed.candidates[0].landing_bytes == index.config().block_bytes &&
+                index.choose(delayed, prompt_tokens).candidate.has_value(),
+            "a filling block alone is worth the wait");
+    delayed.candidates[0].landing_bytes = std::uint64_t{1} << 40U;
+    require(!index.choose(delayed, prompt_tokens).candidate.has_value(),
+            "a restore longer than the prompt's prefill must not be waited for");
     index.complete_device_fill(match.path[0]);
+    require(!index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()))
+                 .candidates[0]
+                 .filling(),
+            "a landed block must not be reported as filling");
     index.release_path(match.path);
     index.check_invariants();
 }
@@ -585,7 +604,23 @@ void test_tail_device_fill() {
     require(backend.live.count(first) == 0, "an aborted tail fill must return its page");
     const std::uint32_t second = backend.allocate();
     index.begin_tail_device_fill(endpoint.snapshot, second);
+    // Another request that would resume here sees the copy under way: it can neither read the
+    // tail nor start a second copy of it.
+    const auto candidate = [&] {
+        return index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()))
+            .candidates.at(0);
+    };
+    const std::uint64_t others = candidate().host_only_blocks * index.config().block_bytes +
+                                 (candidate().image_on_device ? 0U : index.config().image_bytes);
+    require(candidate().tail_filling && candidate().filling() && !candidate().tail_on_device &&
+                candidate().landing_bytes == index.config().block_bytes &&
+                candidate().restore_bytes == others,
+            "a filling tail must be reported, and counted once");
+    require_throws([&] { index.begin_tail_device_fill(endpoint.snapshot, second); },
+                   "a second fill of a filling tail");
     index.complete_tail_device_fill(endpoint.snapshot);
+    require(!candidate().filling() && candidate().tail_on_device,
+            "a landed tail must be resumable");
     index.unpin_snapshot(endpoint.snapshot);
     index.check_invariants();
     const SnapshotView restored = index.snapshot(endpoint.snapshot);
@@ -1203,6 +1238,44 @@ void test_slot_snapshot_keeps_tail() {
     index.check_invariants();
 }
 
+// A full-pool admission can reclaim the last pages from slot images. Its own pinned source
+// stays intact. A Host image alone cannot restore a tail if the Host stores no blocks.
+void test_admission_reclaims_slot_tails() {
+    for (bool host_blocks : {false, true}) {
+        RecordingBackend backend;
+        auto config        = small_config(32, 3);
+        config.host_blocks = host_blocks;
+        PrefixCacheIndex index(config, backend);
+        const auto chat = make_tokens(64 + 12, 91);
+        const auto path = insert_sequence(index, backend, chat);
+        const auto tap  = publish_tap(index, path[0]);
+        const auto sole = publish_at(index, backend, path, chat, 69, SnapshotKind::Endpoint);
+        const auto copy = publish_at(index, backend, path, chat, 76, SnapshotKind::Endpoint);
+        backup_snapshot(index, copy);
+        index.release_path(path);
+        require(index.device_evictable_blocks() == 1 && index.admission_reclaimable_blocks() == 3,
+                "admission counts one path block and both protected tails");
+        index.pin_snapshot(sole);
+        require(index.admission_reclaimable_blocks() == 1 && index.evict_device_blocks(1) == 0,
+                "only the other tail is available to admission");
+        index.pin_snapshot(copy);
+        require(index.admission_reclaimable_blocks() == 0 && !index.evict_slot_tail(),
+                "pinned sources and a slot without a tail cannot supply a page");
+        index.unpin_snapshot(copy);
+        require(index.evict_slot_tail() && backend.live.size() == 2 && index.valid(sole) &&
+                    index.valid(tap) && index.valid(copy) == host_blocks,
+                "the image survives exactly when its tail can be restored");
+        index.check_invariants();
+        index.pin_node(path[0]);
+        index.unpin_snapshot(sole);
+        require(index.admission_reclaimable_blocks() == 1 && index.evict_slot_tail() &&
+                    !index.valid(sole) && backend.live.size() == 1 && index.valid(tap),
+                "a Device-only image yields its page but a whole-block tap keeps its slot");
+        index.unpin_node(path[0]);
+        index.check_invariants();
+    }
+}
+
 // A lane's blocks serve the snapshots it published: their write-through displaces no retained
 // snapshot worth more than the most valuable of those.
 void test_write_through_claim() {
@@ -1782,6 +1855,7 @@ int main() {
         test_restore_plan();
         test_image_only_host_tier();
         test_slot_snapshot_keeps_tail();
+        test_admission_reclaims_slot_tails();
         test_write_through_claim();
         test_image_write_keeps_superseded_tap();
         test_random_stress();

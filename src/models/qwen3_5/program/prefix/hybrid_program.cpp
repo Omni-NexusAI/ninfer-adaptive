@@ -4,6 +4,7 @@
 // hybrid_cache.{h,cpp}.
 
 #include "core/device_wait.h"
+#include "core/host_copy.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/context_work.h"
@@ -41,9 +42,13 @@ namespace {
 
 constexpr std::uint32_t kBlock = pc::kBlockTokens;
 
-// Blocks one prefetch batch copies (§6.6): about 20 ms of PCIe for 27B INT8, the longest a quote
-// may wait for blocks it is about to resume over.
+// Blocks one prefetch batch copies (§6.6): about 20 ms of PCIe for 27B INT8, which a quote may
+// wait for before it resumes over them.
 constexpr std::uint32_t kPrefetchBatchBlocks = 256;
+
+// How long requests resume without the Host tier's copies after the driver refused one: what
+// filled the memory rarely goes sooner, and each refusal waits for the restore stream.
+constexpr std::chrono::seconds kRefusedRestorePause{30};
 
 std::uint64_t all_vision_key(std::span<const VisionTokenRange> ranges,
                              std::uint64_t seed) noexcept {
@@ -62,7 +67,38 @@ bool root_snapshot_allowed(const std::array<std::uint64_t, 2>& lora_key,
     return anchor_blocks != 0 || lora_key == std::array<std::uint64_t, 2>{};
 }
 
-// Where no snapshot of a prompt with these media items may resume or be taken (pc::media_exclusion).
+// What a prompt is matched by. A branched read may resume at its whole prompt, since its branches
+// follow the frontier: its lookup reads one branch token past the prompt.
+class PromptLookup {
+public:
+    PromptLookup(const PreparedPromptData& prompt, const std::vector<runtime::ReadBranch>* branches)
+        : prompt_(prompt), tokens_(prompt.token_ids) {
+        if (branches == nullptr) { return; }
+        branched_.reserve(prompt.token_ids.size() + 1U);
+        branched_.assign(prompt.token_ids.begin(), prompt.token_ids.end());
+        branched_.push_back(branches->front().tokens.front());
+        tokens_ = branched_;
+    }
+
+    PromptLookup(const PromptLookup&)            = delete;
+    PromptLookup& operator=(const PromptLookup&) = delete;
+
+    [[nodiscard]] std::uint32_t tokens() const noexcept {
+        return static_cast<std::uint32_t>(tokens_.size());
+    }
+
+    [[nodiscard]] pc::MatchResult match(const pc::PrefixCacheIndex& index) const {
+        return index.match(tokens_, prompt_.block_hashes, prompt_.block_extras, tokens());
+    }
+
+private:
+    const PreparedPromptData& prompt_;
+    std::vector<TokenId> branched_;
+    std::span<const TokenId> tokens_;
+};
+
+// Where no snapshot of a prompt with these media items may resume or be taken
+// (pc::media_exclusion).
 std::vector<pc::TapExclusion> media_exclusions(std::span<const VisionTokenRange> ranges) {
     std::vector<pc::TapExclusion> exclusions;
     exclusions.reserve(ranges.size());
@@ -131,8 +167,8 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
                                .index     = text.compact_layer_indices[layer]});
     }
     hybrid_ = std::make_unique<HybridPrefixCache>(
-        config, taps, *text_kv_pages, backend_kv_pages.get(), *state_store, *state_images, host,
-        std::move(layers), phase ? &*phase : nullptr);
+        device, config, taps, *text_kv_pages, backend_kv_pages.get(), *state_store, *state_images,
+        host, std::move(layers), phase ? &*phase : nullptr);
     if (phase) { phase->complete(host_bytes, host_bytes); }
 }
 
@@ -212,7 +248,7 @@ std::uint32_t ProgramImpl::hybrid_backend_frontier(std::uint32_t frontier) const
 
 HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
                                                const RequestBasePlan& base,
-                                               runtime::LaneId destination) {
+                                               runtime::LaneId destination, bool may_wait) {
     if (!hybrid_ || base.impl_ == nullptr) {
         throw std::logic_error("hybrid admission requires the hybrid prefix cache");
     }
@@ -231,6 +267,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
     quote->sampling                    = plan.sampling;
     quote->grammar                     = plan.grammar;
     quote->logprobs                    = plan.logprobs;
+    quote->prompt_logprobs             = plan.prompt_logprobs;
     quote->readout_tokens              = plan.readout_tokens;
     quote->penalized_prompt_tokens     = plan.penalized_prompt_tokens;
     quote->branches                    = plan.branches;
@@ -265,7 +302,12 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             index.snapshot(candidate->snapshot).pins == 0) {
             ++evictable_on_path;
         }
-        const std::uint64_t evictable = index.device_evictable_blocks() - evictable_on_path;
+        // Count after any prefetch has landed, against the same residency the path just saw.
+        const std::uint32_t reclaimable = index.admission_reclaimable_blocks();
+        if (evictable_on_path > reclaimable) {
+            throw std::logic_error("hybrid admission counted more path pages than cache pages");
+        }
+        const std::uint64_t evictable = reclaimable - evictable_on_path;
         const std::uint64_t text_need = static_cast<std::uint64_t>(plan.text_kv_page_entitlement) -
                                         frontier / kBlock + restored;
         if (text_need > text_kv_pages->physical_pool().available_pages() + evictable) {
@@ -282,47 +324,64 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         return true;
     };
 
+    HybridAdmissionQuote out;
+    out.destination    = destination;
+    const auto blocked = [&] {
+        out.readiness = runtime::Readiness::TemporarilyBlocked;
+        out.summary   = quote->summary;
+        return std::move(out);
+    };
     std::optional<pc::MatchCandidate> selected;
     if (plan.allow_prefix_reuse && prompt.identity.reusable) {
         // Preparation computed the lookup keys once; every quote of this prompt reads them.
         if (prompt.block_hashes.size() != prompt.token_ids.size() / kBlock) {
             throw std::logic_error("prepared prompt carries no hybrid block keys");
         }
-        // A branched read resumes at its whole prompt too: its branches follow the frontier, so
-        // the lookup reads one branch token past it.
-        std::vector<TokenId> branched_tokens;
-        std::span<const TokenId> lookup(prompt.token_ids);
-        std::uint32_t lookup_tokens = n;
-        if (plan.branches != nullptr) {
-            branched_tokens.reserve(n + 1U);
-            branched_tokens.assign(prompt.token_ids.begin(), prompt.token_ids.end());
-            branched_tokens.push_back(plan.branches->front().tokens.front());
-            lookup        = branched_tokens;
-            lookup_tokens = n + 1U;
-        }
-        pc::MatchResult match =
-            index.match(lookup, prompt.block_hashes, prompt.block_extras, lookup_tokens);
-        const auto filling = [](const pc::MatchResult& result) {
-            return std::any_of(
-                result.candidates.begin(), result.candidates.end(),
-                [](const pc::MatchCandidate& candidate) { return candidate.filling_blocks != 0; });
-        };
-        if (hybrid_->prefetch_landing() && filling(match)) {
-            // A prefetch (§6.6) is copying blocks this prompt resumes over: they land within a
-            // batch's copy time, and skipping them would pick a shallower source.
-            hybrid_->settle_prefetch();
-            match = index.match(lookup, prompt.block_hashes, prompt.block_extras, lookup_tokens);
-        }
-        quote->cached_prefix_tokens = static_cast<std::uint32_t>(match.path.size()) * kBlock;
+        const PromptLookup lookup(prompt, plan.branches.get());
         const std::vector<pc::TapExclusion> exclusions =
             prompt.vision_items.empty() ? std::vector<pc::TapExclusion>{}
                                         : media_exclusions(vision_ranges(prompt));
-        std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
-            return candidate.filling_blocks != 0 ||
-                   pc::inside_exclusion(candidate.frontier, exclusions) ||
-                   !root_snapshot_allowed(prompt.lora_key, candidate.path_blocks);
-        });
-        const pc::AdmissionChoice choice = index.choose(match, lookup_tokens);
+        const auto usable_match = [&] {
+            pc::MatchResult result = lookup.match(index);
+            std::erase_if(result.candidates, [&](const pc::MatchCandidate& candidate) {
+                return (candidate.restore_bytes != 0 && hybrid_restores_paused()) ||
+                       pc::inside_exclusion(candidate.frontier, exclusions) ||
+                       !root_snapshot_allowed(prompt.lora_key, candidate.path_blocks);
+            });
+            // One stream runs every restore: a candidate's own copies queue behind all of them.
+            for (pc::MatchCandidate& candidate : result.candidates) {
+                if (candidate.restore_bytes != 0) {
+                    candidate.landing_bytes = hybrid_->landing_bytes();
+                } else if (candidate.filling()) {
+                    candidate.landing_bytes = hybrid_->landing_bytes(
+                        std::span(result.path).first(candidate.path_blocks), candidate.snapshot);
+                }
+            }
+            return result;
+        };
+        pc::MatchResult match      = usable_match();
+        pc::AdmissionChoice choice = index.choose(match, lookup.tokens());
+        if (choice.candidate && match.candidates[*choice.candidate].filling()) {
+            // Another admission or a prefetch (§6.6) is copying what this prompt resumes from.
+            const pc::MatchCandidate source = match.candidates[*choice.candidate];
+            const std::span<const pc::NodeRef> path =
+                std::span<const pc::NodeRef>(match.path).first(source.path_blocks);
+            // A lane that computes more of this prompt serves it better, and its next pass need
+            // not wait for the copies. A request behind the blocked head cannot start in any
+            // case.
+            if (((fits(&source, path) || fits(nullptr, {})) &&
+                 hybrid_await_sibling(prompt, source.frontier, destination.value)) ||
+                !may_wait) {
+                return blocked();
+            }
+            // The choice counted the copies this waits for: a shallower source takes longer.
+            hybrid_->settle_restores(path, source.snapshot);
+            match = usable_match();
+        }
+        quote->cached_prefix_tokens = static_cast<std::uint32_t>(match.path.size()) * kBlock;
+        std::erase_if(match.candidates,
+                      [](const pc::MatchCandidate& candidate) { return candidate.filling(); });
+        choice = index.choose(match, lookup.tokens());
         std::vector<std::size_t> order;
         if (choice.candidate) { order.push_back(*choice.candidate); }
         for (std::size_t i = 0; i < match.candidates.size(); ++i) {
@@ -338,14 +397,10 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         }
     }
 
-    HybridAdmissionQuote out;
-    out.destination = destination;
     // Coalescing only defers a quote that could otherwise be admitted now.
     if (plan.allow_prefix_reuse && prompt.identity.reusable && (selected || fits(nullptr, {})) &&
         hybrid_await_sibling(prompt, selected ? selected->frontier : 0U, destination.value)) {
-        out.readiness = runtime::Readiness::TemporarilyBlocked;
-        out.summary   = quote->summary;
-        return out;
+        return blocked();
     }
     if (selected) {
         quote->snapshot                       = selected->snapshot;
@@ -355,14 +410,12 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
     } else if (fits(nullptr, {})) {
         quote->summary.reusable_prompt_tokens = 0;
         quote->summary.prefix_reuse_path      = PrefixReusePath::Root;
-    } else if (hybrid_->transfers_pending()) {
+    } else if (may_wait && hybrid_->transfers_pending()) {
         // Blocks pinned only by their in-flight Host writes become evictable once those land.
         hybrid_->drain();
-        return hybrid_quote(prompt, base, destination);
+        return hybrid_quote(prompt, base, destination, may_wait);
     } else {
-        out.readiness = runtime::Readiness::TemporarilyBlocked;
-        out.summary   = quote->summary;
-        return out;
+        return blocked();
     }
 
     // Scheduler service units: one per nominal prefill chunk, one per Vision item use (which may
@@ -394,27 +447,28 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const PreparedPromptDa
         return 0U;
     }
     if (has_context_transaction() || hybrid_->restore_open()) { return std::nullopt; }
+    if (hybrid_restores_paused()) { return 0U; }
     hybrid_->poll();
     if (hybrid_->prefetch_landing()) { return std::nullopt; }
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
     if (n == 0 || prompt.block_hashes.size() != prompt.token_ids.size() / kBlock) { return 0U; }
 
-    // The source the admission would choose now, as in hybrid_quote.
+    // The source an admission would choose, restores in flight counted by their blocks alone.
     pc::PrefixCacheIndex& index = hybrid_->index();
-    pc::MatchResult match =
-        index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
+    const PromptLookup lookup(prompt, base.impl_->branches.get());
+    pc::MatchResult match = lookup.match(index);
     const std::vector<pc::TapExclusion> exclusions =
         prompt.vision_items.empty() ? std::vector<pc::TapExclusion>{}
                                     : media_exclusions(vision_ranges(prompt));
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
-        return candidate.filling_blocks != 0 ||
-               pc::inside_exclusion(candidate.frontier, exclusions) ||
+        return pc::inside_exclusion(candidate.frontier, exclusions) ||
                !root_snapshot_allowed(prompt.lora_key, candidate.path_blocks);
     });
-    const pc::AdmissionChoice choice = index.choose(match, n);
-    if (!choice.candidate || match.candidates[*choice.candidate].host_only_blocks == 0) {
-        return 0U;
-    }
+    const pc::AdmissionChoice choice = index.choose(match, lookup.tokens());
+    if (!choice.candidate) { return 0U; }
+    // Another admission's restore holds part of it: once that has landed, the rest may follow.
+    if (match.candidates[*choice.candidate].filling()) { return std::nullopt; }
+    if (match.candidates[*choice.candidate].host_only_blocks == 0) { return 0U; }
     const std::span<const pc::NodeRef> path(match.path.data(),
                                             match.candidates[*choice.candidate].path_blocks);
 
@@ -442,7 +496,7 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const PreparedPromptDa
             if (backend_pool != nullptr) { backend_pages = backend_pool->reserve(wanted); }
         }
         if (text_pages && (backend_pool == nullptr || backend_pages)) {
-            hybrid_->open_restore(device.stream);
+            hybrid_->open_restore(compute_streams);
             for (const pc::NodeRef node : path) {
                 if (started == wanted) { break; }
                 if (index.node(node).device != pc::CopyState::Absent) { continue; }
@@ -458,6 +512,11 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const PreparedPromptDa
             hybrid_->submit_restore();
             hybrid_->detach_prefetch();
         }
+    } catch (const HostCopyRefused&) {
+        hybrid_->abort_restore();
+        index.release_path(path);
+        pause_hybrid_restores();
+        return 0U;
     } catch (...) {
         hybrid_->abort_restore();
         index.release_path(path);
@@ -466,6 +525,15 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const PreparedPromptDa
     index.release_path(path);
     if (started != 0) { advance_resource_revision(); }
     return started;
+}
+
+void ProgramImpl::pause_hybrid_restores() noexcept {
+    hybrid_restores_resume_ = Clock::now() + kRefusedRestorePause;
+    hybrid_->count_refused_restore();
+}
+
+bool ProgramImpl::hybrid_restores_paused() const noexcept {
+    return Clock::now() < hybrid_restores_resume_;
 }
 
 std::uint32_t ProgramImpl::hybrid_prefetch_room() const noexcept {
@@ -608,6 +676,9 @@ ProgramImpl::hybrid_reserve_materialization(HybridAdmissionQuote&& quote,
     bool staged       = false;
     try {
         staged = hybrid_stage(transaction, prompt);
+    } catch (const HostCopyRefused&) {
+        // The Engine plans the request again, from what the Device holds.
+        pause_hybrid_restores();
     } catch (...) {
         hybrid_abort_materialization(transaction);
         throw;
@@ -649,7 +720,7 @@ ProgramImpl::progress_hybrid_materialization(runtime::CancellationFlagView cance
         // queues behind the copies, activation behind the restore's prelude and each layer of
         // its first prefill pass behind that layer's copies (§6.5).
         if (hybrid_->restore_pending()) {
-            transaction.restore_ticket = hybrid_->land_restore(device.stream);
+            transaction.restore_ticket = hybrid_->land_restore(compute_streams);
         }
         out.diagnostics.cached_prefix_tokens = transaction.quote->cached_prefix_tokens;
         out.diagnostics.restored_host_bytes  = transaction.restore_bytes;
@@ -658,7 +729,7 @@ ProgramImpl::progress_hybrid_materialization(runtime::CancellationFlagView cance
         // The abort returns the state slot a landing restore may still be writing.
         if (transaction.restore_ticket != 0) {
             try {
-                hybrid_->order_after_restore(transaction.restore_ticket, device.stream);
+                hybrid_->order_after_restore(transaction.restore_ticket, compute_streams);
             } catch (...) {}
         }
         hybrid_abort_materialization(transaction);
@@ -670,13 +741,15 @@ ProgramImpl::progress_hybrid_materialization(runtime::CancellationFlagView cance
     return out;
 }
 
-bool ProgramImpl::hybrid_make_room(std::uint32_t text_pages, std::uint32_t backend_pages) {
+bool ProgramImpl::hybrid_make_room(std::uint32_t text_pages, std::uint32_t backend_pages,
+                                   bool admission) {
     const DeviceKVPagePool& text_pool = text_kv_pages->physical_pool();
     const DeviceKVPagePool* backend_pool =
         backend_kv_pages ? &backend_kv_pages->physical_pool() : nullptr;
     while (text_pool.available_pages() < text_pages ||
            (backend_pool != nullptr && backend_pool->available_pages() < backend_pages)) {
         if (hybrid_->index().evict_device_blocks(1) != 0) { continue; }
+        if (admission && hybrid_->index().evict_slot_tail()) { continue; }
         if (!hybrid_->transfers_pending()) { return false; }
         hybrid_->drain();
     }
@@ -712,8 +785,7 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
     if (reuse != 0) {
         if (!index.valid(quote.snapshot)) { return false; }
         snapshot = index.snapshot(quote.snapshot);
-        const pc::MatchResult match =
-            index.match(prompt.token_ids, transaction.hashes, transaction.extras, n);
+        const pc::MatchResult match = PromptLookup(prompt, quote.branches.get()).match(index);
         if (snapshot.frontier != reuse || match.path.size() < full ||
             (full != 0 ? !(snapshot.anchor == match.path[full - 1U]) : snapshot.anchor.valid())) {
             return false;
@@ -737,7 +809,8 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
             return false;
         }
     }
-    const bool tail_restore  = tail != 0 && snapshot.tail_device_copy != pc::CopyState::Resident;
+    if (tail != 0 && snapshot.tail_device_copy == pc::CopyState::Filling) { return false; }
+    const bool tail_restore  = tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent;
     const bool image_restore = reuse != 0 && snapshot.device_slot == pc::kNoId;
     const bool backend_pool  = backend_kv_pages != nullptr;
     const auto restored = static_cast<std::uint32_t>(host_only.size()) + (tail_restore ? 1U : 0U);
@@ -748,7 +821,7 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
             : 0U;
     // The quote counted these pages; failing here means it went stale, and the Engine plans the
     // request again instead of failing it.
-    if (!hybrid_make_room(text_need, backend_need)) { return false; }
+    if (!hybrid_make_room(text_need, backend_need, true)) { return false; }
     transaction.text_pages = text_kv_pages->physical_pool().reserve(text_need);
     if (!transaction.text_pages) { return false; }
     if (backend_pool) {
@@ -765,7 +838,7 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
     transaction.restore_bytes =
         static_cast<std::uint64_t>(restored) * block_bytes +
         (image_restore ? static_cast<std::uint64_t>(hybrid_->host_layout().image_bytes) : 0U);
-    hybrid_->open_restore(device.stream);
+    hybrid_->open_restore(compute_streams);
     const auto destination = [&](std::uint32_t columns) {
         HybridBlockPages pages{.text = text_kv_pages->materialize_transfer_destination(
                                    *transaction.text_pages, columns)};
@@ -952,6 +1025,9 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         ensure_sequence_kv_mapped(sequence, n, backend_materialized);
         request.grammar  = quote.grammar;
         request.logprobs = quote.logprobs;
+        request.prompt_logprobs = quote.prompt_logprobs;
+        request.prompt_records.clear();
+        request.prompt_scored = 0;
         request.readout_tokens = quote.readout_tokens;
         request.branches       = quote.branches;
         install_sampling(
@@ -978,6 +1054,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                        .backend_kv_pages = backend_pool ? quote.backend_kv_page_entitlement : 0U}};
         request.optional_resources = {};
 
+        request.digits = prompt.digits;
         if (ngram_draft_window != 0) { take_ngram_index(request, prompt); }
 
         std::optional<VisionPrefillPlan> vision;
@@ -1100,6 +1177,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     DeviceSpan{static_cast<std::byte*>(workspace_storage.base()) +
                                    workspace_plan.vision_bridge_offset,
                                workspace_plan.vision_bridge_bytes});
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
                 // The first item starts encoding on CPU threads while other lanes decode.
                 request.prefill->vision->submit_next_item();
             } else if (vision_broker) {
@@ -1110,6 +1188,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     DeviceSpan{static_cast<std::byte*>(workspace_storage.base()) +
                                    workspace_plan.vision_bridge_offset,
                                workspace_plan.vision_bridge_bytes});
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
                 request.prefill->vision->submit_next_item();
             } else {
                 request.prefill->vision = std::make_unique<execution::VisionPrefillSession>(
@@ -1117,6 +1196,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     DeviceSpan{workspace_storage.base(), workspace_storage.capacity()},
                     *workspace_plan.vision, request.prefill->prompt, *request.prefill->vision_plan,
                     vision_handoff_peak_bytes);
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
             }
         }
 
@@ -1207,7 +1287,7 @@ void ProgramImpl::hybrid_publish_blocks(SequenceState& sequence) {
 std::optional<std::uint32_t> ProgramImpl::hybrid_copy_tail(const HybridBlockPages& source,
                                                            std::uint32_t columns) {
     const bool backend_pool = backend_kv_pages != nullptr;
-    if (!hybrid_make_room(1U, backend_pool ? 1U : 0U)) { return std::nullopt; }
+    if (!hybrid_make_room(1U, backend_pool ? 1U : 0U, false)) { return std::nullopt; }
     std::optional<DeviceKVPageReservation> text_reservation =
         text_kv_pages->physical_pool().reserve(1U);
     std::optional<DeviceKVPageReservation> backend_reservation;
@@ -1247,22 +1327,22 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
         const std::uint32_t full    = tap.frontier / kBlock;
         const std::uint32_t tail    = tap.frontier % kBlock;
         const bool anchored         = lane.path.size() >= full;
-        const bool tail_block_ready = tail == 0 || lane.path.size() > full;
+        // The lane's own page holds the tail once its block is published, and a finishing lane's
+        // partial page as soon as its tokens are; it is copied before the lane releases it. The
+        // published block may name another page: one that a restore is still filling with what
+        // this lane computed again.
+        const bool tail_written =
+            lane.path.size() > full ||
+            (finishing && sequence.kv && sequence.text_kv_valid >= tap.frontier &&
+             (!sequence.kv->backend ||
+              backend_kv_valid(sequence) >= hybrid_backend_frontier(tap.frontier)));
         std::optional<HybridBlockPages> tail_source;
-        if (anchored && tail != 0) {
-            if (tail_block_ready) {
-                tail_source = hybrid_->block(index.node(lane.path[full]).device_id);
-            } else if (finishing && sequence.kv && sequence.text_kv_valid >= tap.frontier &&
-                       (!sequence.kv->backend ||
-                        backend_kv_valid(sequence) >= hybrid_backend_frontier(tap.frontier))) {
-                // The finishing lane's own partial page holds the tail; it is copied before the
-                // lane releases it.
-                HybridBlockPages own{.text =
-                                         text_kv_addresses->logical_page(sequence.kv->text, full)};
-                if (sequence.kv->backend) {
-                    own.backend = backend_kv_addresses->logical_page(*sequence.kv->backend, full);
-                }
-                tail_source = own;
+        if (anchored && tail != 0 && tail_written && sequence.kv) {
+            tail_source.emplace(
+                HybridBlockPages{.text = text_kv_addresses->logical_page(sequence.kv->text, full)});
+            if (sequence.kv->backend) {
+                tail_source->backend =
+                    backend_kv_addresses->logical_page(*sequence.kv->backend, full);
             }
         }
         if (!anchored || (tail != 0 && !tail_source)) {
@@ -1321,7 +1401,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             lane.tap_frontier = tap.frontier;
         }
         (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
-                                                 device.stream, device.transfer_stream);
+                                                 compute_streams, device.transfer_stream);
     }
 }
 
@@ -1505,6 +1585,7 @@ void ProgramImpl::stop_hold_rewind(std::uint32_t lane) {
                             state_store->physical_slot(sequence.state.write), compute_streams);
     // The token that began the match stays the ledger's last one, sampled and not read, as after
     // any round.
+    requests[sequence.lane].lookup_index.reset();
     sequence.ledger.resize(frontier + 1U);
     sequence.prefix_identity.truncate(frontier + 1U);
     sequence.prefix_digests.truncate(frontier + 1U);
@@ -1643,7 +1724,7 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
         // end before its first prefill pass waits for the copies), so later Device work waits
         // for whatever of the restore is still landing.
         if (state.restore_ticket != 0) {
-            hybrid_->order_after_restore(state.restore_ticket, device.stream);
+            hybrid_->order_after_restore(state.restore_ticket, compute_streams);
         }
         pc::PrefixCacheIndex& index = hybrid_->index();
         for (const HybridPendingTap& tap : state.pending) {
@@ -1658,7 +1739,7 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
             try {
                 hybrid_->start_block_host_writes(state.path, state.superseded_tap,
                                                  index.retained_priority(state.published),
-                                                 device.stream, device.transfer_stream);
+                                                 compute_streams, device.transfer_stream);
             } catch (...) {}
             index.release_path(state.path);
         }
@@ -1760,7 +1841,7 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                         hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot,
                                                 pc::Supersession::Endpoint);
                         (void)hybrid_->start_snapshot_host_write(
-                            published.snapshot, lane_state.superseded_tap, device.stream,
+                            published.snapshot, lane_state.superseded_tap, compute_streams,
                             device.transfer_stream);
                     } else {
                         state_store->thaw(image);
@@ -1836,6 +1917,7 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.endpoints_created               = counters.endpoints_created;
     out.host_image_writes               = counters.host_image_writes;
     out.host_block_writes               = counters.host_block_writes;
+    out.host_copies_refused             = counters.host_copies_refused;
     out.host_image_restores             = counters.host_image_restores;
     out.host_block_restores             = counters.host_block_restores;
     out.host_tail_restores              = counters.host_tail_restores;

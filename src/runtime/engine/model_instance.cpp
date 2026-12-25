@@ -8,6 +8,7 @@
 #include "calibration/route_catalog.h"
 #include "core/arena.h"
 #include "ops/common/device_route.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/device_profile.h"
@@ -28,6 +29,7 @@
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
+#include "runtime/engine/weight_values.h"
 #include "runtime/contract/rope_scaling.h"
 
 #include <algorithm>
@@ -116,6 +118,9 @@ void validate_options(const EngineOptions& options) {
     }
     if (options.decode_rounds_per_prefill > kMaximumDecodeRoundsPerPrefill) {
         throw std::invalid_argument("Engine decode_rounds_per_prefill must be in [0,4096]");
+    }
+    if (options.peer_prefill_span_chunks > 8) {
+        throw std::invalid_argument("Engine peer_prefill_span_chunks must be in [0,8]");
     }
     if (options.prefill_stall_budget_ms > runtime::kMaximumPrefillStallBudgetMs) {
         throw std::invalid_argument("Engine prefill_stall_budget_ms must be in [0,60000]");
@@ -252,7 +257,12 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
                (options.loop_depth.cd_omega ? std::to_string(*options.loop_depth.cd_omega)
                                             : std::string("auto")) +
                "," + std::to_string(static_cast<int>(options.loop_depth.cd_reference)) + "," +
-               std::to_string(static_cast<int>(options.loop_depth.cd_mode));
+               std::to_string(static_cast<int>(options.loop_depth.cd_mode)) + "," +
+               (options.loop_depth.halt_threshold
+                    ? std::to_string(*options.loop_depth.halt_threshold)
+                    : std::string("auto")) +
+               (options.loop_depth.early_exit ? ",exit" : "") +
+               (options.loop_depth.scope == LoopScope::Thinking ? ",think" : "");
     }
     return out;
 }
@@ -283,7 +293,7 @@ std::size_t kernel_reserve(const EngineOptions& options) {
 // floor: all of it but the resident weights.
 std::vector<std::size_t> free_bytes_by_rank(const DeviceContext& device, std::size_t reserve,
                                             bool evictable_budget      = false,
-                                            std::size_t resident_bytes = 0) {
+                                            std::span<const std::uint64_t> resident_bytes_by_rank = {}) {
     std::vector<std::size_t> out;
     for (std::size_t rank = 0; rank < device.size(); ++rank) {
         std::size_t sharing        = 0;
@@ -612,6 +622,7 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
       frontend(models::qwen3_5::make_frontend(
           model->resources(),
           {.chat_template_path       = options.chat_template_path,
+           .diagnostics              = &options.diagnostic_observer,
            .architecture             = model->config().text.architecture,
            .vision_enabled           = options.enable_vision,
            .max_context              = options.max_context,
@@ -664,8 +675,8 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
     const std::filesystem::path path = options.device_profile_path.empty()
                                            ? default_device_profile_path()
                                            : options.device_profile_path;
-    const std::string& route_catalog =
-        calibration::calibration_route_catalog_digest(ops::device_tier(device));
+    const std::string& route_catalog = calibration::calibration_route_catalog_digest(
+        ops::device_tier(device), props.major * 10 + props.minor);
     std::optional<ops::DeviceRouteProfile> profile;
     if (!calibrate) {
         try {
@@ -708,6 +719,14 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                        "device profile %s: %zu routed keys (%s)", hardware_class.c_str(),
                        profile->routes.size(), profile->origin.c_str());
+    const calibration::RouteCoverage coverage = calibration::route_coverage(
+        *profile, ops::device_tier(device), props.major * 10 + props.minor);
+    if (coverage.lacking != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "device profile lacks %zu of the %zu route keys that ninfer-calibrate "
+                           "measures; they keep the compiled routes",
+                           coverage.lacking, coverage.measured);
+    }
     ops::install_device_route_profile(
         device, std::make_shared<const ops::DeviceRouteProfile>(std::move(*profile)));
 }
@@ -715,11 +734,19 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
 } // namespace
 
 void install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device) {
+    // A calibration below times and saves the routes of the default kernels.
+    ops::gguf::set_matrix_shared_scales(false);
     std::vector<int> installed;
     for (const int id : device.device_ids()) {
         if (std::find(installed.begin(), installed.end(), id) != installed.end()) { continue; }
         install_device_route_profile_on(options, id);
         installed.push_back(id);
+    }
+    if (options.gguf_shared_scales) {
+        ops::gguf::set_matrix_shared_scales(true);
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "dense matrix products of GGUF weights take one activation scale per 128 "
+                           "values on Turing and newer cards (--gguf-shared-scales, lossy)");
     }
 }
 
@@ -844,7 +871,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const auto retained_reader =
-        std::make_shared<artifact::Reader>(options.artifact_path, overlays);
+        std::make_shared<artifact::Reader>(options.artifact_path, overlays, weight_values(options));
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it
@@ -893,9 +920,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     models::qwen3_5::StageSizing split_sizing;
     if (automatic_split) {
         const std::vector<std::size_t> free_now =
-            free_bytes_by_rank(device, kernel_reserve(options),
-                               options.wddm_evictable_budget,
-                               instance->model->storage_stats().device_capacity_bytes);
+            free_bytes_by_rank(device, kernel_reserve(options));
         const std::vector<std::uint64_t> free_bytes(free_now.begin(), free_now.end());
         split_sizing = models::qwen3_5::StageSizing{
             .kv_storage = options.kv_cache,
@@ -912,9 +937,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     }
     if (options.devices.size() > 1 && options.stage_layers.empty() && !options.tensor_parallel) {
         const std::vector<std::size_t> free_now =
-            free_bytes_by_rank(device, kernel_reserve(options),
-                               options.wddm_evictable_budget,
-                               instance->model->storage_stats().device_capacity_bytes);
+            free_bytes_by_rank(device, kernel_reserve(options));
         const std::vector<std::uint64_t> free_bytes(free_now.begin(), free_now.end());
         models::qwen3_5::StageSizing sizing{
             .kv_storage = options.kv_cache,
@@ -971,14 +994,17 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
         auto plan = models::qwen3_5::plan_load(reader, models::load_options(options),
                                                options.artifact_path,
-                                               models::qwen3_5::rank_tiers(device));
+                                               models::qwen3_5::rank_tiers(device),
+                                               models::qwen3_5::rank_compute_capabilities(device));
         binding.complete();
         auto model = models::qwen3_5::materialize_model(
-            std::move(plan), device, &options.startup_observer,
+            std::move(plan), device, &options.startup_observer, &options.diagnostic_observer,
             artifact::MaterializeOptions{
                 .suspendable       = options.suspend.enabled,
                 .retained_reader   = options.suspend.enabled ? retained_reader : nullptr,
-                .files_after_bytes = options.hybrid_experts.host_bytes});
+                .files_after_bytes  = options.hybrid_experts.host_bytes,
+                .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
+                .locked_after_bytes = options.hybrid_experts.locked_bytes});
         device.synchronize();
         // An automatic Host budget is sized now that the weights are in place, from what the host
         // still has; the media caches grow after startup, so they are reserved too.
@@ -1023,10 +1049,15 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 graft_main_pages += (graft.n_slots + page_tokens - 1U) / page_tokens;
             }
         }
+std::vector<std::size_t> resident_bytes_by_rank(device.size(), 0);
+        for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            resident_bytes_by_rank[rank] =
+                instance->model->storage_stats().device_capacity_bytes;
+        }
         plan_sequences();
         free_by_rank = free_bytes_by_rank(device, kernel_reserve(options),
                                           options.wddm_evictable_budget,
-                                          instance->model->storage_stats().device_capacity_bytes);
+                                          resident_bytes_by_rank);
         if (!automatic_split || refits == 2) { break; }
         const auto& curve = planner->capacity_curve();
         const std::uint32_t context_pages =
@@ -1065,7 +1096,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                               free_by_rank.front(), extra_free);
         auto refit = models::qwen3_5::refit_tensor_split(
             reader, models::load_options(options), split_sizing, spare, split_speed,
-            options.artifact_path, models::qwen3_5::rank_tiers(device));
+            options.artifact_path, models::qwen3_5::rank_tiers(device),
+            models::qwen3_5::rank_compute_capabilities(device));
         if (!refit) {
             if (std::ranges::any_of(spare, [](std::int64_t bytes) { return bytes < 0; })) {
                 publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -1244,11 +1276,15 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         if (options.kv_host_tier.automatic) {
             // Pinned host memory left once the hybrid cache's Host tier and the media caches
             // have theirs, less the headroom every pinned allocation keeps.
-            const std::optional<std::uint64_t> available = available_host_memory_bytes();
+            std::optional<std::uint64_t> available = available_host_memory_bytes();
             if (!available) {
                 throw std::runtime_error(
                     "--kv-host-mib auto needs the host's available memory, which this platform "
                     "does not report; give the tier in MiB");
+            }
+            // Windows and WSL2 charge the tier to every GPU's shared memory segment.
+            if (const auto pinnable = pinnable_host_memory_bytes(device)) {
+                available = std::min(*available, *pinnable);
             }
             std::uint64_t taken = artifact::kPinnedHeadroomBytes +
                                   options.context_cache.host_cache_budget_bytes.value_or(0) +
@@ -1316,14 +1352,11 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         // The routing profile given, else the one recorded on this family's release.
         models::qwen3_5::execution::NativeExpertProfile profile;
         const auto widths = models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
-        if (!options.hybrid_experts.routing_profile.empty()) {
-            profile.counts = models::read_expert_profile(options.hybrid_experts.routing_profile,
-                                                         instance->model->info().artifact_id, widths);
-        } else {
-            profile.counts = models::builtin_expert_profile("qwen3.5-moe", widths);
-        }
+        profile.counts = models::expert_profile(options.hybrid_experts.routing_profile,
+                                                instance->model->info().base_artifact_id, "qwen3.5-moe",
+                                                widths, instance->model->info().expert_counts);
         profile.record   = options.hybrid_experts.record_profile;
-        profile.artifact = instance->model->info().artifact_id;
+        profile.artifact = instance->model->info().base_artifact_id;
         experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
             *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
             models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
@@ -1338,9 +1371,14 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                                cpu.c_str(), options.hybrid_experts.dma_share ? "fixed share"
                                                                              : "by measured speeds");
         }
+        std::vector<std::size_t> resident_bytes_by_rank(device.size(), 0);
+        for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            resident_bytes_by_rank[rank] =
+                instance->model->storage_stats().device_capacity_bytes;
+        }
         free_by_rank = free_bytes_by_rank(device, kernel_reserve(options),
                                           options.wddm_evictable_budget,
-                                          instance->model->storage_stats().device_capacity_bytes);
+                                          resident_bytes_by_rank);
         resolution = resolve_capacity();
     }
     auto sequence = std::move(*planner).finalize(resolution.main_page_groups, kv_host_pages);
@@ -1364,7 +1402,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     instance->program = models::qwen3_5::create_program(
         instance->parameters, std::move(sequence), device, options.startup_observer,
-        std::move(experts), instance->steering.get());
+        std::move(experts), instance->steering.get(),
+        {instance->frontend.vision_embedding_cache(), options});
     if (const std::string routes = instance->program->tensor_parallel_routes(); !routes.empty()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s",
                            routes.c_str());
@@ -1406,8 +1445,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     const auto& stats = instance->model->storage_stats();
     if (stats.files_bytes > 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "host experts: %.0f MiB pinned, %.0f MiB read from the artifact's files%s",
-                           double(stats.pinned_bytes) / 1048576, double(stats.files_bytes) / 1048576,
+                           "host experts: %.0f MiB pinned, %.0f MiB outside the pinned block%s",
+                           double(stats.pinned_or_files_bytes) / 1048576, double(stats.files_bytes) / 1048576,
                            pinned_block_end_note(stats).c_str());
     }
     LoadSummary summary;

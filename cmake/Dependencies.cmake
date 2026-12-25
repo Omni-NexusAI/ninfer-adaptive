@@ -10,13 +10,13 @@ if(NINFER_STATIC_CUDA_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NINFER
   # A cuBLAS kernel without an image of a card's own architecture runs an older one of its major
   # version, so those stay too.
   set(_ninfer_cublas_code "")
-  foreach(_ninfer_architecture IN ITEMS 70 75 80 86 89 120)
+  foreach(_ninfer_architecture IN ITEMS 60 61 70 75 80 86 89 120)
     string(REGEX REPLACE ".$" "" _ninfer_major ${_ninfer_architecture})
     foreach(_ninfer_listed IN LISTS NINFER_ARCHITECTURES)
       string(REGEX REPLACE "a$" "" _ninfer_listed ${_ninfer_listed})
       if(_ninfer_listed MATCHES "^${_ninfer_major}.$" AND
          _ninfer_architecture LESS_EQUAL _ninfer_listed AND
-         NOT (_ninfer_architecture EQUAL 70 AND
+         NOT (_ninfer_architecture LESS_EQUAL 70 AND
               CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13))
         list(APPEND _ninfer_cublas_code
           --generate-code "arch=compute_${_ninfer_architecture},code=sm_${_ninfer_architecture}")
@@ -57,7 +57,7 @@ if(NINFER_STATIC_CUDA_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NINFER
   set(NINFER_CUBLAS_TARGET ninfer_cublas)
 elseif(NINFER_STATIC_CUDA_LIBS)
   set(NINFER_CUDART_TARGET CUDA::cudart_static)
-  set(NINFER_CUBLAS_TARGET CUDA::cublas_static)
+  set(NINFER_CUBLAS_TARGET CUDA::cublas_static CUDA::cublasLt_static)
 else()
   if(WIN32)
     set(NINFER_CUDART_TARGET CUDA::cudart_static)
@@ -65,7 +65,7 @@ else()
     set(NINFER_CUDART_TARGET CUDA::cudart)
   endif()
 
-  set(NINFER_CUBLAS_TARGET CUDA::cublas)
+  set(NINFER_CUBLAS_TARGET CUDA::cublas CUDA::cublasLt)
 endif()
 
 # The Windows build takes FFmpeg from vcpkg's CMake packages. Linux builds FFmpeg from its pinned
@@ -124,5 +124,12 @@ if(NINFER_BUILD_PRODUCT_SUPPORT)
     ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
   target_compile_definitions(ninfer::httplib INTERFACE CPPHTTPLIB_MBEDTLS_SUPPORT)
   target_link_libraries(ninfer::httplib INTERFACE ${NINFER_MBEDTLS_TARGET})
+  find_package(ZLIB REQUIRED)
+  find_package(zstd 1.4 CONFIG REQUIRED)
+  if(TARGET zstd::libzstd_static)
+    set(NINFER_SYSTEMONE_ZSTD_TARGET zstd::libzstd_static)
+  else()
+    set(NINFER_SYSTEMONE_ZSTD_TARGET zstd::libzstd_shared)
+  endif()
   add_subdirectory(third_party/spdlog)
 endif()

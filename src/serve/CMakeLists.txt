@@ -14,7 +14,11 @@ add_library(ninfer_serve STATIC
   text_completion.cpp
   rerank.cpp
   systemone.cpp
+  systemone_transport.cpp
   decisions_http.cpp
+  decide_http.cpp
+  dexter_protocol.cpp
+  dexter_server.cpp
   llamacpp_http.cpp
   openai_common.cpp
   openai_responses_request.cpp
@@ -40,11 +44,13 @@ add_library(ninfer_serve STATIC
   serve_options.cpp
   stop_control.cpp
   model_registry.cpp
+  conversation_homes.cpp
 )
 ninfer_internal_includes(ninfer_serve)
 target_link_libraries(ninfer_serve
   PUBLIC ninfer_engine ninfer_model_catalog Threads::Threads ninfer::json ninfer::httplib
   PRIVATE ninfer_media_acquire ninfer_product_logging ninfer_product_prompt_input
+          ZLIB::ZLIB ${NINFER_SYSTEMONE_ZSTD_TARGET}
           ${NINFER_CUDART_TARGET})
 
 # A WebUI is compiled in only from a local directory, never downloaded at configure time, so offline

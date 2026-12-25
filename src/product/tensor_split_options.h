@@ -13,8 +13,8 @@
 
 namespace ninfer::product {
 
-// "3,2": the relative size of each tensor-parallel device's share, one positive weight per device in
-// --devices. Whether there is one per device is checked against the parsed --devices.
+// One relative weight per device. DeepSeek-V4.1 expert parallelism permits an empty root.
+// Other models still require all shares to be positive when planning the split.
 inline std::vector<double> parse_tensor_split(std::string_view text) {
     std::vector<double> weights;
     std::size_t start = 0;
@@ -26,8 +26,10 @@ inline std::vector<double> parse_tensor_split(std::string_view text) {
         double value            = 0.0;
         const auto [end, error] = std::from_chars(piece.data(), piece.data() + piece.size(), value);
         if (piece.empty() || error != std::errc{} || end != piece.data() + piece.size() ||
-            !std::isfinite(value) || value <= 0.0) {
-            throw std::invalid_argument("--tensor-split entries must be positive numbers");
+            !std::isfinite(value) || value < 0.0 ||
+            (value == 0.0 && (!weights.empty() || comma == std::string_view::npos))) {
+            throw std::invalid_argument(
+                "--tensor-split requires positive weights except for an optional zero root");
         }
         weights.push_back(value);
         if (comma == std::string_view::npos) { break; }
@@ -58,13 +60,14 @@ inline ExpertPlacement parse_expert_placement(std::string_view text) {
 }
 
 inline constexpr std::string_view kExpertPlacementHelp =
-    "  --expert-placement contiguous|hot  with --tensor-parallel over Gemma 4, Flint\n"
-    "                                or Inkling 2 device experts, which experts each\n"
-    "                                device holds: a run of consecutive experts\n"
+    "  --expert-placement contiguous|hot  with --tensor-parallel over Gemma 4, Flint,\n"
+    "                                Hy4-Flash, Inkling 2 or Mistral 5 device\n"
+    "                                experts, which experts each device holds: a run\n"
+    "                                of consecutive experts\n"
     "                                (default), or each layer's most routed on the\n"
     "                                first device, the next on the next, by\n"
-    "                                --expert-profile or the built-in profile; each\n"
-    "                                device holds as many either way\n";
+    "                                --expert-profile, embedded v4 counts or the family\n"
+    "                                profile. Each device holds as many either way\n";
 
 // "auto", "host", "peer-read" or "peer-write" (--tensor-parallel-transport).
 inline TensorParallelTransport parse_tensor_parallel_transport(std::string_view text) {
@@ -94,12 +97,13 @@ inline TensorParallelPartials parse_tensor_parallel_partials(std::string_view te
 
 inline constexpr std::string_view kTensorParallelPartialsHelp =
     "  --tensor-parallel-prompt-partials fp32|bf16|int8\n"
-    "                                with --tensor-parallel on a Qwen3.5-core model or\n"
-    "                                Qwen3.8-Flash-Next, how a prompt chunk's partial\n"
-    "                                sums cross between the GPUs: bf16 moves half\n"
-    "                                their bytes and int8 (blocks of 32 values with a\n"
-    "                                scale) 9/32, but each rounds every device's\n"
-    "                                partial, so prompt outputs differ (default: fp32)\n";
+    "                                with --tensor-parallel on a Qwen3.5-core model,\n"
+    "                                Qwen3.8-Flash-Next or Muse Glimmer, how a prompt\n"
+    "                                chunk's partial sums cross between the GPUs: bf16\n"
+    "                                moves half their bytes and int8 (blocks of 32\n"
+    "                                values with a scale) 9/32, but each rounds every\n"
+    "                                device's partial, so prompt outputs differ\n"
+    "                                (default: fp32)\n";
 
 inline constexpr std::string_view kInvariantAttentionHelp =
     "  --invariant-attention         attention outputs independent of decode width,\n"

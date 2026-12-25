@@ -1,4 +1,5 @@
 #include "models/qwen3_5/config.h"
+#include "models/expert_routing.h"
 
 #include "artifact/schema.h"
 #include "models/qwen3_5/draft_config.h"
@@ -16,12 +17,6 @@ namespace {
 using artifact::ArtifactError;
 using artifact::Json;
 using artifact::require_members;
-
-// The official Qwen3.5/3.8 vocabulary's rows. A condensed one (a GGUF pruned to fewer tokens and
-// numbered anew) has fewer: its drafts come from MTP or context lookup, because the DFlash, DFlash2
-// and DSpine drafters predict the official ids (DFlash2's candidate codebooks and DSpine's sender
-// table have these rows, and their sparse acceptance takes the official 248077 tokens).
-constexpr std::uint32_t kOfficialVocabularyRows = 248320;
 
 std::uint32_t integer(const Json& value, std::string_view label, bool positive = true) {
     const auto n = artifact::require_u64(value, label, positive);
@@ -536,6 +531,15 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
+        if (auto* moe = std::get_if<MoeConfig>(&out.text.ffn)) {
+            if (options.expert_token_alpha && moe->num_experts_per_tok != 8) {
+                throw ArtifactError("--expert-token-alpha requires eight trained routes on Qwen3.5 MoE");
+            }
+            override_experts_per_token(moe->num_experts_per_tok, moe->num_experts,
+                                       options.experts_per_token);
+        } else if (options.experts_per_token) {
+            throw ArtifactError("--experts-per-token requires a model with routed experts");
+        }
         if (directory.components.contains("loop")) {
             apply_loop(out.text, companion(directory, "loop").config, options.loop_depth);
         } else if (!options.loop_depth.defaulted()) {

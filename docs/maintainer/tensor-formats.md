@@ -2,13 +2,13 @@
 
 This reference defines the persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
-applicable, and conformance boundaries. [Container framing](artifact-container.md),
-[physical layouts](storage-layouts.md), weight recipes and runtime-state codecs are defined
+applicable, and conformance boundaries. [Container framing](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html),
+[physical layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html), weight recipes and runtime-state codecs are defined
 separately.
 
 ## 1. Registered formats
 
-NInfer's closed registry has the following persistent numeric formats in five categories.
+NInfer's closed registry has the following persistent numeric formats in six categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -19,6 +19,14 @@ Direct scalar formats preserve one logical scalar word per tensor element:
 | `int32` | direct signed integer | 32 | 32-bit two's-complement integer |
 | `fp16` | direct floating point | 16 | IEEE-754 binary16 |
 | `uint16` | direct unsigned integer | 16 | 16-bit unsigned word |
+
+Coded BF16 formats hold the same BF16 words in 12 bits each, in blocks along K ([3.7](#37-coded-bf16)):
+
+| Canonical name | Block | Stored bits/weight |
+|---|---:|---:|
+| `bf16_c12_g256` | 256 | 12.5 |
+| `bf16_c12_g320` | 320 | 12.4 |
+| `fractional_q4_g256`, `fractional_q4_g256_mma` | 256 | 4.125 |
 
 Grouped quantized-weight formats preserve signed codes plus one scale per logical group:
 
@@ -58,7 +66,10 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 |---|---:|---:|---:|---:|
 | `gguf_q8_0` | 8 | 32 | 34 | 8.50 |
 | `gguf_q4_0` | 2 | 32 | 18 | 4.50 |
+| `gguf_q4_1` | 3 | 32 | 20 | 5.00 |
 | `gguf_q5_0` | 6 | 32 | 22 | 5.50 |
+| `gguf_q5_1` | 7 | 32 | 24 | 6.00 |
+| `gguf_q1_0` | 41 | 128 | 18 | 1.125 |
 | `gguf_q2_0` | 42 | 64 | 18 | 2.25 |
 | `gguf_q2_k` | 10 | 256 | 84 | 2.625 |
 | `gguf_q3_k` | 11 | 256 | 110 | 3.4375 |
@@ -77,6 +88,23 @@ binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggm
 | `gguf_mxfp4` | 39 | 32 | 17 | 4.25 |
 | `gguf_nvfp4` | 40 | 64 | 36 | 4.50 |
 | `gguf_ptq1_0` | 143 | 128 | 28 | 1.75 |
+| `gguf_tq2_t` | 144 | 128 | 34 | 2.125 |
+| `gguf_tqk6` | 145 | 128 | 26 | 1.625 |
+| `gguf_tqk7` | 146 | 128 | 30 | 1.875 |
+| `gguf_tqp5` | 147 | 128 | 42 | 2.625 |
+| `gguf_tqp6` | 148 | 128 | 50 | 3.125 |
+| `gguf_tqp7` | 149 | 128 | 58 | 3.625 |
+
+`gguf_q1_0` values are the scale or its negative; `gguf_q4_1` and `gguf_q5_1` values are an unsigned
+code times the first binary16 word plus the second.
+
+The last six are the trellis blocks of [Agention's llama.cpp](https://gitlab.com/agentionai-group/llama.cpp),
+stored for routed experts only: a binary16 scale `d`, then a circular bit stream of 32 steps of four
+values (`tq2_t`, `tqk6`, `tqk7`) or 64 of two. A step's state is 15 bits of the stream, its own and
+those of the steps before it; the high bits of the state times `0x9e3779b1` pick one of 2,048 points,
+two values each, and the next bits the step's second point. A value is `d` times an int8 coordinate
+times `3.984375 / 127`: Agention's CUDA kernels multiply by the same int8 codebook, which is its
+binary16 codebook rounded to one scale (relative RMS difference 0.0085).
 
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
@@ -144,7 +172,7 @@ bits; the conversion method decides how an FP32 source becomes those bits.
 
 A **weight recipe** selects the format and conversion method for each logical parameter or
 region. Parameter meaning and shape come from the architecture. Source selection, grouping and
-per-input activation permissions are described in the [conversion guide](../weight-conversion.md).
+per-input activation permissions are described in the [conversion guide](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html).
 
 ### 2.6 Storage layout
 
@@ -159,10 +187,12 @@ among other things:
 
 One format may have more than one deliberately supported layout, but every layout must decode to
 exactly the same direct words or logical codes and scales. The currently registered layouts are
-`contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped signed-integer formats, and
-`block_scale_k16_m128x4_v1` for `nvfp4`, and `row_scale_v1` for
-`fp8_e4m3fn_row_bf16`. Their byte order, plane packing, padding, swizzle, divisor placement, and
-alignment rules belong to the layout registry, not to these nine numeric formats.
+`contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped integer formats and `mxfp8`,
+`block_scale_k16_m128x4_v1` for `nvfp4`, `row_scale_v1` for `fp8_e4m3fn_row_bf16`,
+`row_interleaved_v1` for `fp8_e4m3fn_row_fp16`, `gguf_blocks_v1` for the `gguf_*` formats,
+`row_blocks_v1` for `bf16_c12_*` and `fractional_q4_*`, and `column_tiles_m64_v1` for `gguf_mxfp4`.
+Their byte order, plane packing, padding, swizzle, divisor placement, and
+alignment rules belong to the layout registry, not to these numeric formats.
 
 ### 2.7 Compute profile and kernel support
 
@@ -383,9 +413,13 @@ code word `c[n,k]` and scale byte `s[n, floor(k / 32)]`:
 w_hat[n,k] = exact_e4m3fn_to_binary32(c[n,k]) * 2^(s[n, floor(k / 32)] - 127)
 ```
 
-The product is exact. Converters write `mxfp8` only where a BF16 source's every value is such a
-product (Inkling 2's BF16 expert banks), so the weights equal the source's bit for bit; there is no
-grouped quantization into it. The supported layout is `row_split_k128_v1` with one-byte scales.
+The product is exact. Converters write `mxfp8` where a BF16 source's every value is such a product
+(Inkling 2's BF16 expert banks), so the weights equal the source's bit for bit, and where the
+source declares the format and stores its scales: Mistral 5 Nano's BF16 matrices with a
+power-of-two `qscale_weight` for each 32 values, which Mistral's inference quantizes at load. Each
+code is then the E4M3FN value nearest to the weight divided by its scale, after a clamp to ±448,
+ties to the even code, as that inference computes it. The supported layout is `row_split_k128_v1`
+with one-byte scales.
 
 ### 3.6 GGUF block formats
 
@@ -400,6 +434,37 @@ copies whole rows; nothing in a block is renormalized.
 The format fixes the stored weight, not the arithmetic of a product. NInfer's products quantize the
 activation to ggml's `q8_1` numbers (one binary16 scale and one sum per 32 values) as llama.cpp
 does, and accumulate in FP32 (see `src/ops/linear/gguf/`).
+
+### 3.7 Coded BF16
+
+`bf16_c12_g256` and `bf16_c12_g320` store BF16 words bit for bit. Let `U` be the upper seven bits of
+a word's eight-bit exponent, so that a word is its sign, `U` and the eight bits below them (the
+exponent's lowest bit and the mantissa). A block of 256 or 320 consecutive words of a row stores:
+
+- the eight low bits of every word;
+- a base `B = max(max(U) - 7, 0)` over the block;
+- for every word a 4-bit code, its sign above `U - B` in three bits;
+- for a word whose `U` is below `B`, which those three bits cannot hold, the code's three bits zero
+  and an exception: the word's index in the block (bits 0-8) and its `U` (bits 9-15).
+
+Decoding takes `U = B + (code & 7)`, or the exception's `U`. A block holds at most seven exceptions;
+a matrix with a block that needs more has no coded form and stays `bf16`. The codes span a factor of
+2^16 below the block's largest value. Of the 1,386,752 blocks of Qwen4-35B-A3B's hyper-connection
+matrices 4% need an exception and none more than six; one matrix of Qwen3.8-Flash-Next has a block
+with ten. [Storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1)
+gives the bytes; [`coded_bf16.py`](../../tools/convert/coded_bf16.py) writes and reads them, and the
+consumer is the hyper-connection Op.
+
+### 3.8 Fractional Q4
+
+`fractional_q4_g256` and `fractional_q4_g256_mma` represent 256 BF16 weights per group and differ
+only in the order of a group's code bytes. For each unsigned 4-bit code `q`,
+add the group's FP16 offset in FP32, multiply the sum by the FP16 scale in FP32, then round
+once to BF16, nearest with ties to even. The offset can be fractional. Preserve the two finite
+FP16 words and every code on import. With INT8 activations (`--int4-w4a8`) a group's product is
+`scale * (sum(q a) + offset * sum(a)) * s`, both sums exact in INT32, for a token's activations
+`a = clamp(rtne(x / s), -127, 127)` and scale `s = fp16(max(max|x| / 127, 2^-24))`. The placement is
+[`row_blocks_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1).
 
 ## 4. Grouped signed-integer tensor model
 

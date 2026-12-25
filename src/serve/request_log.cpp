@@ -159,6 +159,12 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) {
         return "k8v4";
     case ninfer::KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case ninfer::KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case ninfer::KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case ninfer::KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     }
     return "unknown";
 }
@@ -281,6 +287,7 @@ Json preparation_json(const RequestLogContext& context) {
                 {"media_preprocess", stats.media_preprocess_seconds},
                 {"media_preprocess_work", stats.media_preprocess_work_seconds},
                 {"tokenize", stats.tokenize_seconds},
+                {"sampled_tokens", stats.sampled_tokens},
                 {"media_items", stats.media_items},
                 {"media_bytes", stats.media_bytes},
                 {"raw_patches", stats.raw_patches},
@@ -334,6 +341,8 @@ const char* vision_residency_name(ninfer::VisionResidency residency) {
         return "overlay";
     case ninfer::VisionResidency::Cpu:
         return "cpu";
+    case ninfer::VisionResidency::Auto:
+        return "auto";
     }
     return "unknown";
 }
@@ -652,10 +661,12 @@ std::string format_request_done(const RequestLogContext& context,
             << "us/round";
     }
     out << " speculative=" << speculative_str(metrics);
-    if (outcome.thinking.requested_budget) {
-        out << " thinking_budget=" << *outcome.thinking.requested_budget;
+    if (outcome.thinking.requested_budget || outcome.thinking.effective_budget) {
+        if (outcome.thinking.requested_budget) {
+            out << " thinking_budget=" << *outcome.thinking.requested_budget;
+        }
         if (outcome.thinking.effective_budget &&
-            *outcome.thinking.effective_budget != *outcome.thinking.requested_budget) {
+            outcome.thinking.effective_budget != outcome.thinking.requested_budget) {
             out << " effective_thinking_budget=" << *outcome.thinking.effective_budget;
         }
         out << " model_thinking=" << outcome.thinking.model_thinking_tokens
@@ -762,6 +773,7 @@ std::string format_server_start_json(
         {"lenient_image_detail", options.lenient_image_detail},
         {"max_request_bytes", options.max_request_bytes},
         {"media_cache_bytes", options.media_cache_bytes},
+        {"vision_embedding_cache", options.vision_embedding_cache},
         {"media_url_max_bytes", options.media_url_max_bytes},
         {"media_live_bytes", options.media_live_bytes},
         {"media_preprocess_threads", options.media_preprocess_threads},
@@ -773,6 +785,7 @@ std::string format_server_start_json(
         {"default_thinking",
          options.enable_thinking ? Json(*options.enable_thinking) : Json(nullptr)},
         {"default_thinking_budget", std::move(default_thinking_budget)},
+        {"thinking_answer_reserve", options.thinking_answer_reserve},
         {"reasoning_loop", product::reasoning_loop_name(options.reasoning_loop)},
         {"default_reasoning_effort", std::move(default_reasoning_effort)},
         {"default_preserve_thinking",
@@ -833,28 +846,35 @@ std::string format_server_start_json(
         {"recover_invariant_failures", engine_options.recover_invariant_failures},
         {"wddm_evictable_budget", engine_options.wddm_evictable_budget},
         {"model_suspend", engine_options.suspend.enabled},
-        {"suspend_snapshot",
-         engine_options.suspend.snapshot_memory == SuspendSnapshotMemory::Pinned ? "pinned"
-                                                                                  : "pageable"},
+        {"suspend_snapshot", engine_options.suspend.snapshot_memory == SuspendSnapshotMemory::Pinned
+                                 ? "pinned"
+                                 : "pageable"},
         {"suspend_weights",
          engine_options.suspend.weights == SuspendWeightSource::Host ? "host" : "artifact"},
         {"auto_resume", engine_options.suspend.auto_resume},
         {"mlp_a8_decode", engine_options.mlp_a8_decode},
         {"prefill_a8", engine_options.prefill_a8},
+        {"fp8_fuse_rmsnorm", engine_options.fp8_fuse_rmsnorm},
+        {"fp8_fuse_gated_norm", engine_options.fp8_fuse_gated_norm},
+        {"ada_fp8", engine_options.ada_fp8},
         {"nvfp4_w4a8_int", engine_options.nvfp4_w4a8_int},
         {"nvfp4_w4a16", engine_options.nvfp4_w4a16},
+        {"int4_w4a8", engine_options.int4_w4a8},
+        {"fast_prefill", engine_options.fast_prefill},
+        {"gguf_shared_scales", engine_options.gguf_shared_scales},
         {"prefix_reuse", options.allow_prefix_reuse},
         {"speculative_backend",
          product::speculative_backend_name(engine_options.speculative.backend)},
         {"speculative_draft_window", engine_options.speculative.draft_tokens},
         {"mtp_policy",
          engine_options.speculative.mtp_policy == MtpDraftPolicy::Adaptive ? "adaptive" : "fixed"},
-        {"mtp_attention_window",
-         engine_options.speculative.mtp_attention_window
-             ? Json(*engine_options.speculative.mtp_attention_window)
-             : Json("auto")},
+        {"mtp_attention_window", engine_options.speculative.mtp_attention_window
+                                     ? Json(*engine_options.speculative.mtp_attention_window)
+                                     : Json("auto")},
         {"lookup_ngram", engine_options.speculative.lookup_ngram},
         {"lookup_draft_window", engine_options.speculative.lookup_draft_tokens},
+        {"draft_probes", engine_options.speculative.draft_probes},
+        {"draft_min_joint_p", engine_options.speculative.draft_min_joint_p.value_or(0.0F)},
         {"ngram_draft_window", engine_options.speculative.ngram_draft_tokens},
         {"ngram_min_match", engine_options.speculative.ngram_min_match},
         {"ngram_archive_bytes", engine_options.speculative.ngram_archive_bytes},
@@ -876,6 +896,7 @@ std::string format_server_start_json(
              {"host_state_slots", cache.host_state_slots},
              {"host_kv_capacity_bytes", cache.host_kv_capacity_bytes},
              {"host_cache_sharing", cache.host_cache_sharing.value_or(false)},
+             {"stable_prefill", cache.stable_prefill},
              {"max_private_continuations", cache.max_private_continuations.value()},
              {"max_shared_prefixes", cache.max_shared_prefixes.value()},
              {"max_long_anchors_per_continuation", cache.max_long_anchors_per_continuation.value()},
@@ -1255,6 +1276,7 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                  {"endpoints_created", delta(&RuntimeStats::hybrid_endpoints_created)},
                  {"host_image_writes", delta(&RuntimeStats::hybrid_host_image_writes)},
                  {"host_block_writes", delta(&RuntimeStats::hybrid_host_block_writes)},
+                 {"host_copies_refused", delta(&RuntimeStats::hybrid_host_copies_refused)},
                  {"host_image_restores", delta(&RuntimeStats::hybrid_host_image_restores)},
                  {"host_block_restores", delta(&RuntimeStats::hybrid_host_block_restores)},
                  {"host_write_bytes", delta(&RuntimeStats::hybrid_host_write_bytes)},
@@ -1307,6 +1329,19 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
             {"admitted", monotonic_delta(experts_then.admitted, experts_now.admitted)},
             {"transferred_bytes",
              monotonic_delta(experts_then.transferred_bytes, experts_now.transferred_bytes)},
+            {"miss_requests",
+             monotonic_delta(experts_then.miss_requests, experts_now.miss_requests)},
+            {"miss_service_ns",
+             monotonic_delta(experts_then.miss_service_ns, experts_now.miss_service_ns)},
+            {"miss_read_bytes",
+             monotonic_delta(experts_then.miss_read_bytes, experts_now.miss_read_bytes)},
+            {"miss_read_ns", monotonic_delta(experts_then.miss_read_ns, experts_now.miss_read_ns)},
+            {"cache_read_bytes",
+             monotonic_delta(experts_then.cache_read_bytes, experts_now.cache_read_bytes)},
+            {"cache_grown_bytes",
+             monotonic_delta(experts_then.cache_grown_bytes, experts_now.cache_grown_bytes)},
+            {"cache_released_bytes",
+             monotonic_delta(experts_then.cache_released_bytes, experts_now.cache_released_bytes)},
             {"slots", experts_now.slots}};
     }
     record["engine_recoveries"] =

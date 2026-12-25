@@ -156,6 +156,28 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.code_bytes_per_row = mul(k / block.elements, block.bytes);
         out.code_bytes         = mul(n, out.code_bytes_per_row);
         out.scale_offset       = out.code_bytes;
+    } else if (layout == QuantLayout::ColumnTiles) {
+        const auto block = gguf_block_shape(QType::GGUF_MXFP4);
+        if (format != QType::GGUF_MXFP4 || n % kColumnTileRows ||
+            k % std::uint64_t(block.elements)) {
+            throw std::invalid_argument(
+                "ColumnTiles requires MXFP4 blocks over whole tiles of 64 rows");
+        }
+        out.group_size         = block.elements;
+        out.code_bytes_per_row = mul(k / block.elements, block.bytes);
+        out.code_bytes         = mul(n, out.code_bytes_per_row);
+        out.scale_offset       = out.code_bytes;
+    } else if (layout == QuantLayout::RowBlocks) {
+        const auto block = is_fractional_q4(format) ? RowBlockShape{256, 132}
+                                                              : coded_bf16_block_shape(format);
+        if (block.elements == 0 || k % std::uint64_t(block.elements)) {
+            throw std::invalid_argument(
+                "RowBlocks requires a supported format over whole blocks");
+        }
+        out.group_size         = block.elements;
+        out.code_bytes_per_row = mul(k / block.elements, block.bytes);
+        out.code_bytes         = mul(n, out.code_bytes_per_row);
+        out.scale_offset       = out.code_bytes;
     } else if (layout == QuantLayout::RowScale) {
         if (format != QType::FP8_E4M3FN_ROW_BF16) {
             throw std::invalid_argument("RowScale requires row-scaled FP8");
@@ -263,6 +285,9 @@ WeightRowPlanes weight_row_planes(const WeightRegion& region) {
         region.end % g.shape[1]) {
         throw std::invalid_argument("row view requires resident complete logical rows");
     }
+    if (g.layout == QuantLayout::ColumnTiles) {
+        throw std::invalid_argument("a weight in column tiles has no stored rows to view");
+    }
     WeightRowPlanes out;
     out.row_begin       = region.begin / g.shape[1];
     out.row_count       = (region.end - region.begin) / g.shape[1];
@@ -306,7 +331,7 @@ Tensor weight_tensor(const WeightView& view, std::initializer_list<std::int32_t>
     return out;
 }
 
-Weight native_weight(const WeightView& view, float input_divisor) {
+Weight native_weight(const WeightView& view, float input_divisor, bool expert_bank) {
     const auto region = contiguous_weight_region(view);
     const auto& g     = region.parent->geometry;
     if (view.shape.size() != 2 || !region.parent->data) {
@@ -329,10 +354,21 @@ Weight native_weight(const WeightView& view, float input_divisor) {
         throw std::invalid_argument("quantized native Weight requires unchanged parent K");
     }
     const auto planes = weight_row_planes(region);
-    if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::BlockScaleK16M128x4) &&
-        !is_complete_weight(view)) {
+    // The complete-parent ABI: every consumer but the native MoE expert bank requires a complete
+    // quantized parent. A row-scaled FP8 binding may be a row-range slice of its fused parent only
+    // for an expert bank -- weight_row_planes computed the codes and scale pointers for that row
+    // range, and each row's scale sits at scale_offset + row_begin * scale_row_bytes, so the bank
+    // addresses its own rows and scales exactly. The dense FP8 consumer still addresses scales as a
+    // complete parent, so a slice of one is refused here. NVFP4 never accepts a slice: its 128-row-
+    // tile divisors and swizzled scales do not decompose over an arbitrary row range, so a slice of
+    // one would silently mix tiles.
+    if (g.layout == QuantLayout::RowScale && !expert_bank && !is_complete_weight(view)) {
         throw std::invalid_argument(
-            "this native Weight input requires a complete FP8/NVFP4 parent");
+            "this native Weight input requires a complete FP8 parent");
+    }
+    if (g.layout == QuantLayout::BlockScaleK16M128x4 && !is_complete_weight(view)) {
+        throw std::invalid_argument(
+            "this native Weight input requires a complete NVFP4 parent");
     }
     out.padded_shape[1]      = dimension(g.padded_columns);
     out.qdata                = planes.codes;

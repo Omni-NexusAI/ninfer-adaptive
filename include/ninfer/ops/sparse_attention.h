@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
@@ -45,13 +46,50 @@ struct AttentionGate {
  * its BF16 store. Native FP16 rows are read directly without a BF16 staging cast or Hadamard
  * transform, with FP32 accumulation. Up to eight queries keep partial softmaxes in FP32 workspace;
  * no state.
+ *
+ * A sealed cache (sk4v4, sk4v2, sk2v2; docs/maintainer/sealed-kv.md) is the layer kv_cache_append
+ * wrote with `cache.edges`: the query at position n reads its blocks in page 0 and in the pages
+ * from sealed_kv_window_page(n) on from the edge rows (the edge store in a call of at most
+ * kSealedKVStoreColumns tokens, the append's window in a wider one) and every other block from the
+ * sealed pages of the pool, 64 positions each. The oracle takes the decoded keys and values of
+ * either in place of the stored rows.
  */
-[[nodiscard]] std::size_t sparse_softmax_attention_workspace_bytes(std::int32_t tokens);
+[[nodiscard]] std::size_t
+sparse_softmax_attention_workspace_bytes(std::int32_t tokens,
+                                         KvCacheStorage storage = KvCacheStorage::BFloat16);
 
 void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, const Tensor& selected,
                               const Tensor& counts, const PagedKVLayerView& cache, float scale,
                               WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
                               const AttentionGate& gate = {});
+
+// A group of two to eight single-token sequences. Positions and page planes are per
+// sequence. The resident INT8 layers have two KV heads.
+struct SparseDecodeRows {
+    struct Pages {
+        const void* k;
+        const void* v;
+        const void* k_scale;
+        const void* v_scale;
+        const std::int32_t* table = nullptr;
+    };
+    Pages rows[8];
+};
+
+// Computes sparse_softmax_attention on n independent queries in the same BF16 [256,16,n]
+// layout. Position i is positions[i], with its own selected column, count and INT8 group-64
+// pages. Each row has two KV heads, 64 positions per page and an I32 mapping (table when the row omits it).
+// The workspace and FP64 reference are those of sparse_softmax_attention for n queries.
+void sparse_decode_rows(const Tensor& q, const Tensor& positions, const Tensor& selected,
+                        const Tensor& counts, const SparseDecodeRows& pages,
+                        const Tensor& table, float scale, WorkspaceArena& workspace,
+                        Tensor& out, cudaStream_t stream);
+
+// The same for sealed caches, with q and out [256, G K, n]: caches[i] is the layer of query i's
+// sequence, with its edge store, all of one storage and K KV heads.
+void sparse_decode_rows(const Tensor& q, const Tensor& positions, const Tensor& selected,
+                        const Tensor& counts, std::span<const PagedKVLayerView> caches, float scale,
+                        WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
 
 /**
  * What a call of up to eight consecutive positions of one sequence does before its attention:

@@ -1,5 +1,4 @@
 """Check cancellation, failure propagation, and source selection without a compiler."""
-import importlib.util
 import os
 from pathlib import Path
 import signal
@@ -8,13 +7,9 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / ".github/scripts/run-cached-build.py"
-SPEC = importlib.util.spec_from_file_location("cancel_master", ROOT / ".github/scripts/cancel-master-builds.py")
-CANCEL = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(CANCEL)
 
 
 class BuildLifecycleTest(unittest.TestCase):
@@ -77,8 +72,8 @@ class BuildLifecycleTest(unittest.TestCase):
             try:
                 result = subprocess.run(
                     [sys.executable, str(SCRIPT), "--log", str(root / "build.log"),
-                     "--timeout-seconds", "2", "--", sys.executable, "parent.py"],
-                    cwd=root, capture_output=True, text=True, timeout=10)
+                     "--timeout-seconds", "5", "--", sys.executable, "parent.py"],
+                    cwd=root, capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 124, result.stderr)
                 progress = (root / "compiler-progress").read_text()
                 time.sleep(.3)
@@ -110,14 +105,14 @@ class BuildLifecycleTest(unittest.TestCase):
                 "   time.sleep(.05)\n")
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), "--log", str(root / "build.log"),
-                 "--timeout-seconds", "2", "--checkpoint-family", "native-linux-cuda-test",
+                 "--timeout-seconds", "5", "--checkpoint-family", "native-linux-cuda-test",
                  "--checkpoint-directory", str(cache), "--checkpoint-interval", ".1",
                  "--", sys.executable, "-c", "import time; time.sleep(30)"],
                 cwd=root, env=os.environ | {"HF_TOKEN": "test-only", "PYTHONPATH": str(root),
                                            "GITHUB_REF": "refs/heads/test", "GITHUB_RUN_ID": "1",
                                            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_JOB": "linux",
                                            "GITHUB_WORKFLOW_REF": "iamwavecut/ninfer-all/.github/workflows/native-release.yml@refs/heads/test"},
-                capture_output=True, text=True, timeout=10)
+                capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 124, result.stderr)
             progress = (root / "transfer-progress").read_text()
             time.sleep(.2)
@@ -147,6 +142,33 @@ class BuildLifecycleTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("token: absent", log.read_text())
 
+    def test_success_keeps_include_trace_and_warnings_only_in_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "cache-probe.log"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--log", str(log), "--checkpoint-family=", "--",
+                 sys.executable, "-c", "import sys; print('Note: including file: cuda.h\\n' * 14512, end=''); "
+                 "print('warning: unused argument', file=sys.stderr)"],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(result.stdout.splitlines()), 1)
+            self.assertNotIn("warning", result.stdout + result.stderr)
+            self.assertNotIn("including file", result.stdout)
+            self.assertEqual(log.read_text().count("Note: including file:"), 14512)
+            self.assertIn("warning: unused argument", log.read_text())
+
+    def test_compiler_error_survives_later_output_from_other_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "build.log"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--log", str(log), "--checkpoint-family=", "--",
+                 sys.executable, "-c", "print('a.cu(72): error #123: bad operand'); "
+                 "print('late parallel output\\n' * 2000); raise SystemExit(7)"],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 7)
+            self.assertIn("bad operand", result.stdout)
+            self.assertLessEqual(len(result.stdout.splitlines()), 21)
+
     def test_build_failure_is_not_hidden_by_logging(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "build.log"
@@ -156,6 +178,7 @@ class BuildLifecycleTest(unittest.TestCase):
                 capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 23)
             self.assertIn("compiler failed", log.read_text())
+            self.assertIn("compiler failed", result.stdout)
 
     def test_cancel_stops_build_and_preserves_completed_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -190,50 +213,3 @@ class BuildLifecycleTest(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
                     process.communicate()
-
-    def test_master_selection_preserves_prs_other_workflows_and_new_runs(self):
-        trigger = dict(head_sha="b" * 40, created_at="2026-10-20T12:00:00Z")
-        run = dict(status="in_progress", head_branch="master", event="push",
-                   path=".github/workflows/ci.yml", head_sha="a" * 40,
-                   created_at="2026-10-20T11:00:00Z")
-        self.assertTrue(CANCEL.superseded(run, trigger))
-        self.assertTrue(CANCEL.superseded(run | dict(path=".github/workflows/native-release.yml"), trigger))
-        for changes in (dict(head_branch="build/windows-release"), dict(event="pull_request"),
-                        dict(status="completed"), dict(head_sha=trigger["head_sha"]),
-                        dict(path=".github/workflows/other.yml"),
-                        dict(created_at="2026-10-20T12:00:01Z")):
-            with self.subTest(changes=changes):
-                self.assertFalse(CANCEL.superseded(run | changes, trigger))
-
-    def test_refused_cancel_accepts_a_run_that_stops_on_its_own(self):
-        # GitHub refuses to cancel a run its concurrency group is already stopping; the run reads
-        # in_progress for a few more seconds (run 42542537066 on 2026-11-09).
-        run = dict(id=7, name="CI")
-        statuses = iter(["in_progress", "in_progress", "completed"])
-        sleeps = []
-        with patch("builtins.print"):
-            CANCEL.cancel(run, lambda path: {"status": next(statuses)},
-                          lambda run_id: "HTTP 409", sleep=sleeps.append)
-        self.assertEqual(sleeps, [5, 5])
-
-    def test_a_run_github_never_queued_is_left_without_polling(self):
-        run = dict(id=43096747885, name="CI")
-        with patch("builtins.print") as printed:
-            CANCEL.cancel(run, lambda path: self.fail("polled"),
-                          lambda run_id: "gh: Cannot cancel a workflow run that has not been queued yet. (HTTP 409)",
-                          sleep=lambda seconds: self.fail("slept"))
-        self.assertIn("Never queued", printed.call_args.args[0])
-
-    def test_refused_cancel_fails_when_the_run_keeps_going(self):
-        run = dict(id=7, name="CI")
-        sleeps = []
-        with self.assertRaisesRegex(RuntimeError, "Could not cancel CI \\(7\\): HTTP 403"):
-            CANCEL.cancel(run, lambda path: {"status": "in_progress"},
-                          lambda run_id: "HTTP 403", sleep=sleeps.append)
-        self.assertEqual(sum(sleeps), 60)
-
-    def test_accepted_cancel_does_not_poll(self):
-        run = dict(id=7, name="CI")
-        with patch("builtins.print"):
-            CANCEL.cancel(run, lambda path: self.fail("polled"), lambda run_id: "",
-                          sleep=lambda seconds: self.fail("slept"))

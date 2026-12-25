@@ -2,12 +2,12 @@
 
 NInfer runs dense Qwen4 (`Qwen4ForCausalLM`, the text component of
 `Qwen4ForConditionalGeneration`, text `model_type` `qwen4_text`): the blocks of
-[Qwen3.8-Flash-Next](qwen3-8-flash-next.md) (`Qwen4ExpForCausalLM`) with a SwiGLU MLP in every
+[Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html) (`Qwen4ExpForCausalLM`) with a SwiGLU MLP in every
 layer and in the MTP block in place of the MoE, and no PLE. It is a form of the Flash-Next family:
 the same load, executor, Engine core, frontend, context cache, MTP drafting and tensor parallelism.
 
 No dense Qwen4 checkpoint is public (checked 2026-12-04: Qwen's only Qwen4 releases are
-[Qwen4-35B-A3B](qwen4-35b-a3b.md) and its FP8 form). transformers implements the model since
+[Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html) and its FP8 form). transformers implements the model since
 its pull request 51678 (merged 2026-12-03; `Qwen4Config`, `Qwen4ForConditionalGeneration`):
 Flash-Next's blocks with a SwiGLU MLP and without PLE, the Gated DeltaNet output gated by
 `output_gate_type` or, where the config leaves it out, by `hidden_act` (SiLU). The converter takes
@@ -46,7 +46,7 @@ by name.
 | `layer_types`, `num_hidden_layers` | any number of `linear_attention` and `full_attention` (or `indexed_attention`, the name transformers saves) layers; without the list, every `full_attention_interval`-th layer is sparse attention |
 | `ple_layer_ids`, the PLE and n-gram fields, `seed` | refused unless absent, null or empty: transformers' Qwen4 has no PLE |
 | MoE fields, `mlp_layer_types` other than dense | refused |
-| A loop adapter (`loop` component, `--loop-adapter`) | refused: its updates target a router and a shared expert ([Looped Qwen](looped-qwen.md)) |
+| A loop adapter (`loop` component, `--loop-adapter`) | refused: its updates target a router and a shared expert ([Looped Qwen](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html)) |
 
 Without PLE the model has no n-gram table: the converter refuses `--components ngram` and the
 engine the n-gram table options (`--ngram-table`, `--ngram-residency` and the others) for it.
@@ -59,19 +59,19 @@ converter refuses `--source gguf` and `--source pack` for it.
 ```bash
 # Text and MTP block in one file.
 python3.11 -m tools.convert --model models/Qwen4-27B --recipe qwen4_dense \
-  --components text,mtp --out models/qwen4-27b-ninfer-v3.ninfer
+  --components text,mtp --out models/qwen4-27b-ninferall-v4.ninfer
 
 # With the Vision tower (`model.visual.*`) of a Qwen4ForConditionalGeneration checkpoint; the
 # folder also needs preprocessor_config.json and video_preprocessor_config.json.
 python3.11 -m tools.convert --model models/Qwen4-27B --recipe qwen4_dense \
-  --components text,mtp,vision --out models/qwen4-27b-vision-ninfer-v3.ninfer
+  --components text,mtp,vision --out models/qwen4-27b-vision-ninferall-v4.ninfer
 ```
 
 A checkpoint whose root has no `tokenizer.json` but a `tokenizer-compat` folder with one (the form
-of the [Qwen4-35B-A3B](qwen4-35b-a3b.md) release) gives the tokenizer, its
+of the [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html) release) gives the tokenizer, its
 config and its chat template from that folder. A template that writes the answer right after
 `</think>`, as the 35B's does, is read at startup the same way
-([chat template](qwen4-35b-a3b.md#chat-template)).
+([chat template](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#chat-template)).
 
 The `qwen4_dense` recipe sizes the 27B geometry for one 24 GB card:
 
@@ -98,27 +98,30 @@ for Flash-Next.
 
 ```bash
 # One GPU.
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --max-context 32768
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --max-context 32768
 
 # MTP drafting from the model's MTP block.
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --max-context 32768 \
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --max-context 32768 \
   --spec mtp --draft-tokens 3
 
-# Two GPUs as pipeline stages, or dividing every layer (Linux).
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --devices 0,1 --max-context 65536
-./build/apps/ninfer-serve models/qwen4-27b-ninfer-v3.ninfer --devices 0,1 --tensor-parallel \
+# Two GPUs as pipeline stages, or dividing every layer.
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --devices 0,1 --max-context 65536
+./build/apps/ninfer-serve models/qwen4-27b-ninferall-v4.ninfer --devices 0,1 --tensor-parallel \
   --max-context 65536
 ```
 
 `ninfer` and `ninfer-perplexity` take the same options. Everything the Flash-Next guide describes
 for its text path applies: one to 64 concurrent requests in prompt chunks, the context cache with
 host and disk images, a checkpoint inside a long last message, the prefix cache file and session
-slots ([Serving](serving.md#context-cache-of-the-other-families)), every Flash-Next `--kv-dtype`,
-structured output, [banned words](serving.md#banned-words), log probabilities, thinking budgets and
-MTP drafts for up to eight requests at once. A prompt call of more than eight tokens attends on
+slots ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)), every Flash-Next `--kv-dtype`,
+structured output, [banned words](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#banned-words), log probabilities, thinking budgets and
+MTP drafts for up to 32 requests at once on one GPU and four over several devices. A prompt call of
+more than eight tokens attends on
 tensor cores where they measured faster than the SIMT kernel: with two KV heads as in
-[Flash-Next](qwen3-8-flash-next.md#prompt-attention-on-tensor-cores), with four for a BF16 or FP16
-cache, `bf16p` too on Ampere and Ada, and on Turing every format but `bf16` and `bf16p`
+[Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#prompt-attention-on-tensor-cores), with four for a BF16 or FP16
+cache, `bf16p` too on Ampere and Ada, `int8` on Ampere, Ada and Blackwell through
+[a kernel of its own](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#prompt-attention-on-tensor-cores),
+and on Turing every format but `bf16` and `bf16p`
 ([measurements](#prompt-attention-on-tensor-cores)). Tensor parallelism divides the Gated DeltaNet
 key heads, the sparse-attention KV heads with their cache and the MLP rows in shares sized to each
 card (`--tensor-split`); the head and the MTP block stay on the first device. The
@@ -135,7 +138,7 @@ measured.
 `--vision` runs the artifact's `vision` component: the checkpoint's Qwen3.5 Vision tower, whose
 merger writes the text model's hidden width, resident on the device or streamed from pinned host
 memory (`--vision-residency overlay`) through the Flash-Next Vision path
-([Qwen3.8-Flash-Next](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache)), with images and
+([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#sequences-kv-and-the-context-cache)), with images and
 video in the context cache.
 
 ## Checks on a synthetic checkpoint
@@ -175,11 +178,11 @@ model without PLE.
 | two, `--tensor-parallel` | 1,150 tok/s | 45.4 tok/s |
 
 On one RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, CUDA 13.4.3, 2026-12-06) the
-64-layer checkpoint without PLE decoded [Qwen4-35B-A3B's two-turn chat](qwen4-35b-a3b.md#speed-on-an-rtx-5090)
+64-layer checkpoint without PLE decoded [Qwen4-35B-A3B's two-turn chat](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-an-rtx-5090)
 at 77.6 and 77.4 tok/s without drafts, against 74.1 and 74.0 before the Flash-Next executor's
 dependent launches, and at 57.3 and 57.2 against 55.2 and 55.2 with `--spec mtp --draft-tokens 2`
 (0 of 508 drafts accepted), the same tokens in each pair. A dense model reads no weights ahead
-([weight read-ahead](qwen4-35b-a3b.md#weight-read-ahead)): its MLP streams rows the whole layer
+([weight read-ahead](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#weight-read-ahead)): its MLP streams rows the whole layer
 long, and with the lanes this checkpoint decoded at 69.4 tok/s on the card against 76.8 without.
 
 Random weights do not check what a trained model does. The MTP block's drafts are not accepted (0
@@ -241,7 +244,9 @@ architectures):
 The engine runs the tensor-core kernel where the column is above 1: `bf16`, `fp16` and `bf16p` on
 Ampere and Ada (Ada follows the RTX 3090; no Ada card was measured), `bf16` and `fp16` on
 Blackwell, every format but `bf16` and `bf16p` on Turing, whose BF16 tiles it emulates. Volta keeps
-the SIMT kernel. `ninfer_sparse_attention_test` passes on the three cards with each kernel forced
+the SIMT kernel. For `int8`, whose row above decodes it to FP16 tiles, Ampere, Ada and Blackwell run
+[a kernel of its own](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#prompt-attention-on-tensor-cores)
+on s8 tensor cores. `ninfer_sparse_attention_test` passes on the three cards with each kernel forced
 for every call and with this choice, and `compute-sanitizer racecheck` on the RTX 3090 and the
 TITAN RTX reports no hazards in the tensor-core kernel's calls of six query heads. The end-to-end
 prefill speed of a model with four KV heads was not measured.

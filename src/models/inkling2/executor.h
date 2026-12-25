@@ -1,4 +1,5 @@
 #pragma once
+#include "models/direction.h"
 
 // The forward pass of Inkling 2 over a loaded Model: 48 visits of its 24 stored layers (the
 // prelude, the looped core three times, the coda), each visit with its own keys and values (with
@@ -30,12 +31,14 @@
 // its span's rows, and a prompt chunk's image rows take the place of their tokens' embeddings.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
 #include "models/expert_profile.h"
 #include "models/inkling2/kv_format.h"
 #include "models/inkling2/kv_stream.h"
 #include "models/inkling2/model.h"
+#include "models/score_rows.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/ops/sampling.h"
 
@@ -52,11 +55,12 @@
 namespace ninfer::models::inkling2 {
 
 // The device lacks the memory the options need; the message names the amounts.
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {
+    std::shared_ptr<const DirectionPlan> directions;
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of a state can share them (--host-cache-sharing).
     bool image_blocks = false;
@@ -67,6 +71,12 @@ struct ExecutorOptions {
     std::uint32_t max_context   = 32768;
     std::uint32_t prefill_chunk = 2048; // prompt tokens per forward()
     std::uint32_t sequences     = 1;
+    // A nonzero limit pools the full visits' quantized KV in groups of 64 positions.
+    std::uint64_t paged_kv_budget_bytes = 0;
+    // Beside an elastic expert cache, where the sequences' full-attention visits' caches cannot all
+    // reach max_context, they share the room the device has (Executor::shared_bytes) when it holds
+    // one whole context; otherwise such a run does not start.
+    bool share_context = false;
     bool cuda_graphs            = true;
     // The KV cache's storage (kv_format.h): F16 (bf16, the default, or fp16), or the quantized
     // full-attention visits of rk8v4 / rk4v4 — the windowed visits' rings stay F16 whatever this
@@ -138,6 +148,9 @@ struct ExecutorMemory {
     // bytes backed now, of kv_bytes at most.
     std::uint64_t kv_backed_bytes = 0;
     bool kv_grows                 = false;
+    // Shared pool capacity in 64-token groups. Zero for separate sequence buffers.
+    std::uint32_t kv_pages = 0;
+    std::uint64_t kv_peak_bytes = 0;
     // The short convolutions' histories (and their checkpoints), inside kv_bytes.
     std::uint64_t history_bytes   = 0;
     std::uint64_t workspace_bytes = 0;
@@ -165,6 +178,7 @@ struct SequenceSnapshot {
 // full-attention rows below `position` and a drafter's ring slots of the positions before it.
 struct SequenceImage {
     std::uint32_t position = 0;
+    std::array<std::uint64_t, 2> lora{};
 };
 
 // An image's rows in a prompt call: the call's rows from `row` on, as many as `embeddings` holds
@@ -191,14 +205,41 @@ public:
 
     Executor(const Model& model, DeviceContext& device, ExecutorOptions options);
     ~Executor();
+    void set_lora(unsigned slot, std::span<const float> scales, std::array<std::uint64_t, 2> key);
+
+    [[nodiscard]] std::array<std::uint64_t, 2> lora_key(unsigned slot) const {
+        return lora_keys_.at(slot);
+    }
     Executor(const Executor&)            = delete;
     Executor& operator=(const Executor&) = delete;
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    // Admission runs on the engine thread. Grant all the positions the request can
+    // write, including verification, before any work on the lane. A busy pool returns false.
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // Retain the live prefix and its checkpoint when a shorter request replaces a long one.
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // The device bytes the sequences' full-attention visits' caches share
+    // (ExecutorOptions::share_context): a request holds context_bytes() of its prompt and output in
+    // them while it runs (runtime/engine/shared_context.h). 0 where every sequence has room for
+    // max_context.
+    [[nodiscard]] std::uint64_t shared_bytes() const noexcept;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    [[nodiscard]] std::uint32_t shared_positions() const noexcept;
+    // The device bytes a sequence's full-attention visits' caches take backed to `positions`.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s full-attention visits' caches are backed to.
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t sequence) const;
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    // The pool's pages, and those a sequence's first `tokens` positions take
+    // (runtime/engine/kv_page_pool.h).
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
     // Logit rows of a column: the unpadded vocabulary.
     [[nodiscard]] std::uint32_t vocab() const noexcept;
-    void reset(std::uint32_t sequence);
+    void reset(std::uint32_t sequence, bool keep_pages = false);
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     // Loads the kernels every route reaches, and captures the decode graphs.
     void warm_up();
@@ -218,6 +259,12 @@ public:
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {},
                  std::uint32_t state_at = 0);
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
+    // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
+    // rows; else, and with LoopCD-Logits, in chunks of up to kMaxLogitRows.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Branches of a prompt in one pass, each continuing the sequence from its position: branch b
     // runs `lengths[b]` of `tokens` (in branch order) at the positions after the sequence's,
     // seeing the sequence's keys and its own. Leaves the logits of each branch's last token in
@@ -235,9 +282,6 @@ public:
     // follows the call's width, as in a decode step of several sequences. Leaves one logit column
     // per piece that wants it, in piece order.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Whether forward_pieces() runs: not with a DSpine or DFlash2 drafter, whose pass keeps one
-    // sequence's rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().
@@ -253,7 +297,9 @@ public:
     // draft's probability under it, sequence-major; returns once they are on the host. DSpark runs
     // one block per sequence. A block needs a committed token before it. With sampled_drafts and
     // `configs`, a DSpark row whose config samples draws its draft i among its candidates with
-    // that config at the key lengths[j] + i + 1 instead.
+    // that config at the key lengths[j] + i + 1 instead. With `configs`, a DFlash2 row whose config
+    // draws by Gumbel takes the drafter's own draws under the noise of the target's decode keys at
+    // the positions they fill; a DSpine drafter's drafts stay greedy.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
                std::span<const ops::SamplingConfig> configs = {},
@@ -266,8 +312,8 @@ public:
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
     // Takes the sequence back `tokens` positions: false, changing nothing, when its rings no
     // longer hold what the earlier position needs (not before its last prompt, checkpoint or
-    // image, and within the slots its rings keep past the window, the convolutions' taps and a
-    // round's drafts).
+    // image, and within the slots its rings keep past the window and the convolutions' taps, a
+    // round's rejected drafts among them).
     bool rewind(std::uint32_t sequence, std::uint32_t tokens);
     // How many positions past `position` (one the sequence has read, not before its last prompt,
     // checkpoint or image) it may read and still rewind() to it.
@@ -294,6 +340,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::array<std::array<std::uint64_t, 2>, kMaximumConcurrency> lora_keys_{};
 };
 
 } // namespace ninfer::models::inkling2

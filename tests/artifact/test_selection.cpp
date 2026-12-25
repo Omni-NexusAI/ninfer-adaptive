@@ -14,6 +14,7 @@
 #include <iostream>
 #include <span>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -136,6 +137,64 @@ void ggml_blocks() {
         (void)selected_runs(whole, {.rows = {{0, 1}}, .columns = {{16, 64}}});
     } catch (const ArtifactError&) { refused = true; }
     require(refused, "a column bound inside a block is refused");
+}
+
+// MXFP4 [256, 4096] in column tiles: a tile of 64 rows has the bytes and the place its rows have in
+// GgufBlocks, and an expert's rows are cut as whole tiles.
+void column_tiles() {
+    const auto whole = stored(QType::GGUF_MXFP4, QuantLayout::ColumnTiles, {256, 4096});
+    require(whole.bytes == 256 * 128 * 17, "tiles take the bytes of their rows");
+    const ObjectSelection tiles{.rows = {{0, 64}, {128, 256}}, .columns = {{0, 4096}}};
+    const auto runs = selected_runs(whole, tiles);
+    require(runs.size() == 2 && runs[0].source == 0 && runs[0].bytes == 64 * 2176 &&
+                runs[1].source == 128 * 2176 && runs[1].bytes == 128 * 2176 &&
+                runs[1].destination == 64 * 2176,
+            "whole tiles gather in one run a range");
+    const auto piece = selected_geometry(whole, tiles);
+    require(piece.shape == std::vector<std::uint64_t>({192, 4096}) &&
+                piece.layout == QuantLayout::ColumnTiles && piece.bytes == 192 * 2176,
+            "a piece of whole tiles is in column tiles");
+    const auto refused = [](const auto& call) {
+        try {
+            call();
+        } catch (const std::exception&) { return true; }
+        return false;
+    };
+    require(refused([&] {
+                (void)selected_runs(whole, {.rows = {{32, 128}}, .columns = {{0, 4096}}});
+            }),
+            "a row bound inside a tile is refused");
+    require(refused([] { (void)stored(QType::GGUF_MXFP4, QuantLayout::ColumnTiles, {96, 4096}); }),
+            "part of a tile is refused");
+    require(refused([] { (void)stored(QType::GGUF_Q8_0, QuantLayout::ColumnTiles, {64, 4096}); }),
+            "only MXFP4 has column tiles");
+    std::vector<std::byte> bytes(whole.bytes);
+    const WeightParent parent{whole, bytes.data()};
+    const WeightRegion region{&parent, 0, 256 * 4096};
+    require(refused([&] { (void)weight_row_planes(region); }), "a tile has no rows to view");
+}
+
+void coded_bf16_rows() {
+    // 12-bit BF16 [3, 2560]: ten blocks of 256 values in 400 bytes, or eight of 320 in 496.
+    const auto whole = stored(QType::BF16_C12_G256, QuantLayout::RowBlocks, {3, 2560});
+    require(whole.code_bytes_per_row == 4000 && whole.bytes == 12000, "a row is its blocks");
+    require(stored(QType::BF16_C12_G320, QuantLayout::RowBlocks, {3, 2560}).code_bytes_per_row ==
+                3968,
+            "blocks of 320 values");
+    const ObjectSelection blocks{.rows = {{1, 2}}, .columns = {{256, 768}}};
+    const auto runs = selected_runs(whole, blocks);
+    require(runs.size() == 1 && runs[0].source == 4000 + 400 && runs[0].bytes == 800,
+            "whole blocks of a row gather in one run");
+    for (const auto& [format, layout, columns] :
+         {std::tuple{QType::BF16_C12_G256, QuantLayout::RowBlocks, 320U},
+          std::tuple{QType::BF16, QuantLayout::RowBlocks, 256U},
+          std::tuple{QType::BF16_C12_G256, QuantLayout::GgufBlocks, 256U}}) {
+        bool refused = false;
+        try {
+            (void)stored(format, layout, {1, columns});
+        } catch (const std::invalid_argument&) { refused = true; }
+        require(refused, "a partial block or another layout's format is refused");
+    }
 }
 
 // A stored object whose every byte is a function of its offset, and the piece gathered from it.
@@ -378,6 +437,8 @@ int main() {
         contiguous_matrix();
         vector_object();
         ggml_blocks();
+        column_tiles();
+        coded_bf16_rows();
         row_split_layouts();
         fp8_layouts();
         nvfp4_layout();

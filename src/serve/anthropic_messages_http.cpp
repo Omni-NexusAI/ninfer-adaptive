@@ -23,7 +23,7 @@ void HttpServer::handle_count_tokens(const httplib::Request& req, httplib::Respo
         const ModelRegistry::Lease lease = lease_model(anthropic_model(request.model), req);
         const int input_tokens           = lease.service().count_prompt_tokens(
             request.generation, [&req] { return client_disconnected(req); });
-        res.set_content(make_anthropic_count_tokens_response(input_tokens), "application/json");
+        res.set_content(make_anthropic_count_tokens_response(input_tokens), kJsonType);
     } catch (const ApiException& exception) {
         write_anthropic_error(res, exception.error(), request_id);
     } catch (const std::exception& exception) {
@@ -63,7 +63,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
 
     ModelRegistry::Lease lease;
     try {
-        lease = lease_model(anthropic_model(request.model), req);
+        lease = lease_model(anthropic_model(request.model), req, &request.generation);
     } catch (const ApiException& exception) {
         write_anthropic_error(res, normalize_anthropic_error(exception.error()), request_id);
         return;
@@ -133,6 +133,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
             return;
         }
         try {
+            set_lora_header(res, service->options().steering, request.generation);
             set_ngram_generation_header(res, outcome.metrics.ngram_archive);
             set_owned_json_content(
                 res, make_anthropic_messages_response(identity, outcome, request.hide_thinking),
@@ -158,9 +159,10 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         auto encoder = std::make_shared<AnthropicMessagesStream>(identity, input_tokens,
                                                                  request.hide_thinking);
 
+        set_lora_header(res, service->options().steering, request.generation);
         prepare_sse_response(res);
         res.set_chunked_content_provider(
-            "text/event-stream",
+            kEventStreamType,
             [this, service, stream, encoder, lifecycle](std::size_t,
                                                         httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {

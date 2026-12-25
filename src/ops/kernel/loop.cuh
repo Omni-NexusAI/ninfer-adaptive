@@ -31,14 +31,18 @@ inline constexpr int kLowRankThreads = 256;
 inline constexpr int kLowRankRowColumns     = 8;
 inline constexpr int kLowRankNarrowColumns  = 64;
 // A wide product's columns a block, warps a block (each summing its own share of the inputs) and
-// inputs a warp stages at a time; the staging takes dynamic shared memory past the static 48 KiB.
-inline constexpr int kLowRankWideColumns = 32;
-inline constexpr int kLowRankWideWarps   = 16;
-inline constexpr int kLowRankChunk       = 16;
+// inputs a warp stages at a time; sixteen warps take 56 KiB of dynamic shared memory (past the
+// static 48 KiB), while Pascal's eight-warp specialization takes 28 KiB.
+inline constexpr int kLowRankWideColumns    = 32;
+inline constexpr int kLowRankWideWarps      = 16;
+inline constexpr int kLowRankWideWarpsSm60  = 8;
+inline constexpr int kLowRankChunk          = 16;
 inline constexpr int kLowRankWideWarpFloats =
     kLowRankChunk * ((kLowRankRows + 4) + (kLowRankWideColumns + 4));
 inline constexpr int kLowRankWideSharedBytes =
     kLowRankWideWarps * kLowRankWideWarpFloats * static_cast<int>(sizeof(float));
+inline constexpr int kLowRankWideSharedBytesSm60 =
+    kLowRankWideWarpsSm60 * kLowRankWideWarpFloats * static_cast<int>(sizeof(float));
 // A wide expansion's output rows and columns a block: a thread a row over eight columns.
 inline constexpr int kWideExpandRows    = 64;
 inline constexpr int kWideExpandColumns = 32;
@@ -163,11 +167,10 @@ struct LowRankDowns {
 // w + 16, w + 32, ... in its registers (input k ascending in a chunk, one FMA a product), staging
 // each chunk in its own shared memory while it reads the next; the block adds the sixteen warps'
 // partial tiles in warp order. A column's values do not depend on the other columns.
-template <class Input>
-__launch_bounds__(kLowRankWideWarps * kWarpSize) __global__
+template <class Input, int Warps = kLowRankWideWarps>
+__launch_bounds__(Warps * kWarpSize) __global__
     void lowrank_project_wide_kernel(Input input, LowRankDowns downs, std::int32_t inputs,
                                      std::int32_t columns, float* __restrict__ out) {
-    constexpr int Warps         = kLowRankWideWarps;
     constexpr int Threads       = Warps * kWarpSize;
     constexpr int Chunk         = kLowRankChunk;
     constexpr int APitch        = kLowRankRows + 4;        // [k][r], rows of 16-byte multiples
@@ -1395,6 +1398,56 @@ __launch_bounds__(kLoopColumnThreads) __global__ void loop_stack_cd_hidden_kerne
             m[column + i] = (v + omega * (v - reference[column + i])) * scale;
         }
     }
+}
+
+// ---- The halting head ---------------------------------------------------------------------------
+
+// One block per column: the streams collapsed by their weights, the logit of the collapsed values
+// over their RMS, and the column's depth.
+__launch_bounds__(kLoopColumnThreads) __global__ void loop_stack_halt_kernel(
+    const float* __restrict__ state, const float* __restrict__ weight,
+    const float* __restrict__ stream_weight, const float* __restrict__ bias, float threshold,
+    std::int32_t pass, bool starts, std::int32_t streams, std::int32_t hidden,
+    std::int32_t* __restrict__ depth) {
+    __shared__ float partial[kLoopColumnThreads / kWarpSize][2];
+    const int t         = static_cast<int>(blockIdx.x);
+    const float* column = state + static_cast<std::size_t>(t) * streams * hidden;
+    float sums[2]       = {0.0F, 0.0F};
+    for (int i = static_cast<int>(threadIdx.x); i < hidden; i += kLoopColumnThreads) {
+        float c = 0.0F;
+        for (std::int32_t s = 0; s < streams; ++s) {
+            c += stream_weight[s] * column[static_cast<std::size_t>(s) * hidden + i];
+        }
+        sums[0] += c * c;
+        sums[1] += c * weight[i];
+    }
+    loop_block_sums<2>(sums, partial);
+    if (threadIdx.x != 0) { return; }
+    const float rms       = sqrtf(sums[0] / static_cast<float>(hidden) + kLoopStackEps);
+    const float logit     = sums[1] / rms + bias[0];
+    const std::int32_t at = starts ? 0 : depth[t];
+    depth[t]              = at == 0 && logit >= threshold ? pass : at;
+}
+
+// One block per column: source's column, or zeros without a source, into a selected column.
+__launch_bounds__(kLoopColumnThreads) __global__ void loop_columns_kernel(
+    const float* __restrict__ source, const std::int32_t* __restrict__ depth, std::int32_t first,
+    std::int32_t last, std::int32_t rows, float* __restrict__ destination) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (depth[t] < first || depth[t] > last) { return; }
+    const std::size_t column = static_cast<std::size_t>(t) * rows;
+    for (int i = static_cast<int>(threadIdx.x); i < rows; i += kLoopColumnThreads) {
+        destination[column + i] = source != nullptr ? source[column + i] : 0.0F;
+    }
+}
+
+__launch_bounds__(kLoopColumnThreads) __global__ void loop_column_lanes_kernel(
+    const std::int32_t* __restrict__ lanes, std::int32_t row_width,
+    const std::int32_t* __restrict__ depth, std::int32_t first, std::int32_t last,
+    std::int32_t columns, std::int32_t* __restrict__ rows) {
+    const int t = static_cast<int>(blockIdx.x) * kLoopColumnThreads + static_cast<int>(threadIdx.x);
+    if (t >= columns) { return; }
+    rows[t] = depth[t] >= first && depth[t] <= last ? lanes[t / row_width] : -1;
 }
 
 // ---- LoopCD-Logits --------------------------------------------------------------------------

@@ -391,7 +391,7 @@ int attention_case(int q_heads, int kv_heads, int history, int width, std::vecto
             const auto attended = snapshot();
             restore(before);
             ops::causal_softmax_attention_append(tk, tv, tp, tvalid, trows, geometry,
-                                                 caches.view(packed), envelope, nullptr);
+                                                 caches.view(packed), envelope, workspace, nullptr);
             cuda_synchronize();
             if (snapshot() != attended) {
                 std::cerr << "FAIL " << label << (packed ? " bf16p" : " bf16")
@@ -429,8 +429,8 @@ int main() {
         failures += append_case(kv_heads, 37, 130, 21U + static_cast<std::uint32_t>(kv_heads));
         failures += append_case(kv_heads, 63, 1, 31U + static_cast<std::uint32_t>(kv_heads));
     }
-    // Attention over a packed cache needs sm_75 or newer; a Volta card checks the appends only.
-    if (ops::current_device_volta()) {
+    // Attention over a packed cache needs sm_75 or newer; pre-Turing cards check the appends only.
+    if (ops::current_device_pre_turing()) {
         std::cout << "SKIP attention: --kv-dtype bf16p needs sm_75 or newer\n";
         std::cout << (failures == 0 ? "PASS" : "FAIL") << " kv_bf16p failures=" << failures << '\n';
         return failures == 0 ? 0 : 1;

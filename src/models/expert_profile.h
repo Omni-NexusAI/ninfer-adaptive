@@ -3,7 +3,8 @@
 // Routing profiles of MoE models with host or disk experts: how often each layer's experts were
 // routed, which fills a device expert cache at startup and sizes each layer's share of its slots.
 // A recorded profile (--expert-profile-out) names its artifact and bank widths, so it cannot rank
-// another model's experts. The built-in profiles were recorded on a family's release and serve
+// another model's experts; the name is the base artifact's (Reader::base_artifact_id), so the
+// artifact takes it with and without a loop adapter's overlay. The built-in profiles were recorded on a family's release and serve
 // every artifact of the same family and bank geometry: a profile only seeds the cache, whose tier
 // then follows the conversation, so it never changes a result.
 
@@ -14,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models {
@@ -36,10 +38,24 @@ void write_expert_profile(const std::filesystem::path& path,
 std::optional<ExpertRouteCounts> builtin_expert_profile(std::string_view family,
                                                         std::span<const std::size_t> experts);
 
-// The counts an expert placement ranks each layer's experts by (ExpertPlacement::Hot): the profile
-// at `path` when one is given, else the built-in profile of `family`; throws when there is none.
+// Explicit counts take precedence over packaged counts, then family defaults.
+std::optional<ExpertRouteCounts> expert_profile(const std::filesystem::path& path,
+                                                const artifact::ArtifactId& artifact,
+                                                std::string_view family,
+                                                std::span<const std::size_t> experts,
+                                                const ExpertRouteCounts& embedded = {});
+
+// The same counts for an expert placement, which ranks each layer's experts by them
+// (ExpertPlacement::Hot): throws when there is no such profile.
 ExpertRouteCounts placement_profile(const std::filesystem::path& path,
                                     const artifact::ArtifactId& artifact, std::string_view family,
-                                    std::span<const std::size_t> experts);
+                                    std::span<const std::size_t> experts,
+                                    const ExpertRouteCounts& embedded = {});
+
+// The order in which a host that cannot pin every expert pins them, as (layer, expert) pairs: by
+// falling share of their layer's routes from rank `cached` on, since a device cache of that many
+// experts holds the ranks before it; then those, the rarest first.
+std::vector<std::pair<std::uint32_t, std::uint32_t>> pinning_order(const ExpertRouteCounts& counts,
+                                                                   std::size_t cached);
 
 } // namespace ninfer::models

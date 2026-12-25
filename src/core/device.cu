@@ -565,6 +565,19 @@ void DeviceContext::synchronize() const {
     CUDA_CHECK(cudaSetDevice(endpoints_[active_rank_].device));
 }
 
+cudaError_t DeviceContext::try_synchronize() const noexcept {
+    cudaError_t first = cudaSuccess;
+    const auto keep   = [&](cudaError_t error) {
+        if (first == cudaSuccess) { first = error; }
+    };
+    for (const RankContext& endpoint : endpoints_) {
+        keep(cudaSetDevice(endpoint.device));
+        keep(ninfer::wait_for_stream(endpoint.stream));
+    }
+    keep(cudaSetDevice(endpoints_[active_rank_].device));
+    return first;
+}
+
 void DeviceContext::flush() const {
     for (const RankContext& endpoint : endpoints_) {
         CUDA_CHECK(cudaSetDevice(endpoint.device));
@@ -724,6 +737,10 @@ void RankFenceSet::record(RankStreams streams) {
 
 void RankFenceSet::wait(RankStreams streams) const {
     for (std::size_t rank = 0; rank < events_.size(); ++rank) { events_[rank].wait(streams[rank]); }
+}
+
+void RankFenceSet::wait_all(cudaStream_t stream) const {
+    for (const CudaCompletionEvent& event : events_) { event.wait(stream); }
 }
 
 bool RankFenceSet::ready() const {

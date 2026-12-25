@@ -158,6 +158,12 @@ struct ThinkingControlOptions {
     // Effective thinking budget derived from capacity and control requirements.
     // When omitted, defaults to budget.
     std::optional<std::uint32_t> effective_budget;
+    // The output tokens kept for the answer, with a budget or without. Reasoning still open when
+    // only these (at most a third of the request's output, or 64) and the close control are left
+    // closes as a reached budget does. 0 keeps none.
+    std::uint32_t answer_reserve = 0;
+    // What ninfer-cli and ninfer-serve keep by default.
+    static constexpr std::uint32_t kDefaultAnswerReserve = 512;
     // Whether canonical early-close guidance and control tokens can be inserted.
     bool early_close_available = true;
     ReasoningLoopAction loop   = ReasoningLoopAction::Off;
@@ -198,6 +204,13 @@ struct ExecutionOptions {
     // token. Sampling masks every token that would complete a string, in every speculative
     // column. Requires an Engine started with structured_output, whose masks carry the bans.
     std::vector<std::string> bad_words;
+    // Unicode scripts whose letters the generated text never contains (Script property, Unicode
+    // 17): long names or four-letter codes in any case, `Katakana_Or_Hiragana`, or `CJK` for Han,
+    // Hiragana, Katakana, Hangul and Bopomofo; at most 32 entries, never Common, Inherited or
+    // Unknown. Sampling masks every token whose bytes hold a letter of a banned script or end
+    // inside a character that could be one, in every speculative column. Requires an Engine
+    // started with structured_output, whose masks carry the bans.
+    std::vector<std::string> banned_scripts;
     SamplingOverrides sampling;
     // Present on a thinking request: from the token after the model closes its reasoning block,
     // sampling switches to these values, omitted ones taken from the post-thinking preset and an
@@ -216,6 +229,15 @@ struct ExecutionOptions {
     // (TokenLogprob::readout). At most kMaximumReadoutTokens ids, each within the model's public
     // token domain. A core without the readout leaves TokenLogprob::readout empty.
     std::vector<TokenId> readout_tokens;
+    // Teacher-forced prompt scoring: for every prompt token, its log probability given the tokens
+    // before it and the kMaximumTokenLogprobs most likely tokens at its position, under the
+    // softmax of the head's logits over the public token domain at temperature 1, with no
+    // penalties and no mask (GenerationResult::prompt_logprobs). The whole prompt runs, in steps
+    // that keep each token's logits: none of it comes from the context cache, and the request
+    // leaves nothing there. requested_output_tokens may be 0, and the request then generates
+    // nothing. Text prompts only, and no branched read. Needs an Engine started with
+    // EngineOptions::prompt_logprobs (Engine::scores_prompts()).
+    bool prompt_logprobs = false;
     // False keeps the Engine's speculative drafter (--spec) off this request: a one-token request
     // drafts nothing, and the drafter's work over the prompt then stops at the deepest cache entry
     // the request publishes (its last explicit cache boundary), so the entries up to there still
@@ -338,7 +360,8 @@ struct ToolCallParseDiagnostics {
     ToolCallParseFallbackReason fallback_reason = ToolCallParseFallbackReason::None;
     bool recovered                              = false;
     // Calls the recovery pass kept although the strict pass would not: an undeclared name, a
-    // parameter closed by its function, a call missing only its outer tag.
+    // parameter closed by its function, a call missing only its outer tag, or closing tags or
+    // brackets behind a whole array or object.
     std::uint32_t recovered_call_count = 0;
     // A call the recovery pass could not read either was replaced by a call to the reserved error
     // tool, so the client answers with an error and the model gets a turn to retry.
@@ -371,6 +394,10 @@ struct MessagePart {
     MessagePartKind kind = MessagePartKind::Text;
     std::string text;
     OwnedMedia media;
+    // The text goes on where the previous part's text ended: in a message without media nothing
+    // comes between the two, also in a format that separates parts (DeepSeek-V4.1, by a blank
+    // line).
+    bool continues_previous = false;
 };
 
 struct ChatMessage {
@@ -416,9 +443,6 @@ enum class PromptContinuationMode : std::uint8_t {
     ContinueFinalAssistant,
 };
 
-// The most LoRA adapters one Engine loads (EngineOptions::lora_adapters).
-inline constexpr std::size_t kMaximumLoraAdapters = 8;
-
 // One loaded LoRA adapter's scale for a request: `id` indexes EngineOptions::lora_adapters.
 struct LoraScale {
     std::uint32_t id = 0;
@@ -439,10 +463,14 @@ struct PromptOptions {
     // Function the caller selected. Its call opener is appended to the generation prompt, so the
     // answer can only continue inside that call. Requires a new assistant turn with thinking off.
     std::string forced_tool_name;
+    // The answer's JSON format as the chat template sees it, OpenAI's `response_format`: None,
+    // JsonObject or JsonSchema. Mistral 5 writes it into its model settings as mistral-common
+    // does; templates without such a field ignore it. ExecutionOptions::structured_output still
+    // enforces the format.
+    StructuredOutputOptions response_format;
     // The generation prompt opens the answer itself, for a read of its first token (a typed
-    // decision, a rerank judgement): Inkling 2, whose model writes each block's header itself,
-    // gets its text block's header and opener. The other families' prompts already end where the
-    // answer starts when thinking is off. A new assistant turn without a forced call.
+    // decision or a rerank judgement). Inkling 2 gets a text block opener and Mistral 5 gets
+    // a closed empty thought. Requires a new assistant turn without a forced call.
     bool open_answer = false;
     // Name of an EngineOptions::grafts entry to place in front of the rendered prompt; empty for
     // none. The rendered prompt should carry no system turn of its own: the graft already holds one.
@@ -506,7 +534,7 @@ struct PromptCacheMarker {
     PromptCacheMarkerKind kind         = PromptCacheMarkerKind::SharedStablePrefix;
     SharedCandidateEvidence evidence   = SharedCandidateEvidence::ExplicitBoundary;
     PromptCacheMarkerLocation location = PromptCacheMarkerLocation::MessageBoundary;
-    // Byte count within the untrimmed leading System/Developer message.
+    // Byte count within the untrimmed text of the leading System/Developer message's parts.
     std::uint32_t leading_instruction_bytes = 0;
     std::uint32_t after_tool_count          = 0;
     // For MessagePartBoundary, after_message_count identifies the containing message using a
@@ -535,6 +563,11 @@ struct ContextCacheHints {
     // Advance the named session lineage when session_key is present. This does not require an
     // anonymous content-matched source to be retained.
     bool update_session_index = true;
+    // Keep the tokens the model sampled for this prompt's reply, and give earlier replies in the
+    // prompt theirs where the returned text is unchanged, so the prompt goes on matching the
+    // cache where the tokenizer would spell a reply in other tokens. The text is the same either
+    // way. Off: every token comes from the tokenizer.
+    bool keep_sampled_tokens = true;
 };
 
 struct PromptInput {
@@ -604,6 +637,9 @@ struct PromptPreparationStats {
     std::size_t media_singleflight_waits = 0;
     std::size_t built_patch_bytes        = 0;
     std::size_t reused_patch_bytes       = 0;
+    // Prompt tokens of earlier replies kept as the model sampled them, where the tokenizer
+    // spells their text in others (ContextCacheHints::keep_sampled_tokens).
+    std::size_t sampled_tokens           = 0;
 };
 
 enum class FinishReason : std::uint8_t {
@@ -721,6 +757,11 @@ struct GenerationResult {
     std::vector<TokenId> generated_token_ids;
     // One record per content token, in generation order, when the request enabled logprobs.
     std::vector<TokenLogprob> content_logprobs;
+    // One record per prompt token, in prompt order, when the request asked for prompt_logprobs.
+    // No position predicts the first token: its record holds its id and bytes, a NaN logprob and
+    // no alternatives (top ids -1). A token outside the public token domain, which the model
+    // cannot generate, has the logprob kLogprobSentinel.
+    std::vector<TokenLogprob> prompt_logprobs;
     std::string content;
     std::string reasoning;
     std::vector<GeneratedToolCall> tool_calls;

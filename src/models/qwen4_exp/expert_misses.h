@@ -27,6 +27,11 @@
 // the staging, each round's products running while the next round's copies cross the bus; of
 // host experts with few pairs, the CPU computes a share meanwhile, up to kCpuMissTokens tokens
 // (stage_wide). Every missing expert with more pairs reaches device memory.
+//
+// The slots a missing expert may enter at once are a per-layer expert cache's (ExpertCache) or,
+// for disk-resident experts, the expert stream's shared pool (ExpertStream), whose victim may be
+// another layer's expert: its entries in that layer's tables are patched to none with the
+// admission's.
 
 #include "core/device.h"
 #include "core/expert_disk.h"
@@ -50,11 +55,12 @@
 
 namespace ninfer::models::qwen4_exp {
 
+class ExpertStream;
+
 struct MissLayer {
     std::size_t rank   = 0;
     std::size_t experts = 0;
-    // The experts each token selects, its routes' rows: 10 (Qwen3.8-Flash-Next) or 8
-    // (Qwen4-35B-A3B). The hidden width is the down projection's rows.
+    // Routed experts per token. The hidden width is the down projection's rows.
     std::uint32_t top  = 0;
     struct Projection {
         QType format              = QType::GGUF_Q2_0;
@@ -70,6 +76,8 @@ struct MissLayer {
     };
     std::array<Projection, 3> projections;   // gate, up, down
     std::vector<float> expert_scales;        // optional FP32 [experts, 3], ordinary MoE products
+    // Rotated experts (ops::GgufMoeWeights::middle_signs), whose begin() is given the rotated input.
+    std::vector<float> middle_signs;
     const void* const* gate_table = nullptr; // the device table the cached stage reads
     // Device memory holding this layer's cached experts (ExpertCache::storage): a gate entry
     // inside any of its blocks is resident.
@@ -119,7 +127,7 @@ struct MissOptions {
     // halves, each the larger of a device half and a narrow call's every missing expert.
     std::uint64_t staging_bytes = 128ULL << 20;
     // 1..9: a call leaves out each missing expert that all its tokens rank past this many places
-    // of their top ten (lossy); 0 serves every miss.
+    // of their selected experts (lossy); 0 serves every miss.
     std::uint32_t tail_skip_rank = 0;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
@@ -148,15 +156,17 @@ struct MissStats {
     std::uint64_t admitted    = 0; // of the staged, copied straight into cache slots
     std::uint64_t cpu_pairs   = 0;
     std::uint64_t staged_bytes = 0;
+    std::uint64_t buffered_bytes = 0, buffered_read_ns = 0;
     double service_seconds     = 0; // host time from a request to its readiness, summed
 };
 
 class ExpertMisses {
 public:
-    // `cache` (may be null) holds the slots of the layers that admit; its layer indices are the
-    // misses' own.
+    // `cache` or `stream` (at most one; both may be null) holds the slots of the layers that
+    // admit; its layer indices are the misses' own.
     ExpertMisses(DeviceContext& device, std::vector<MissLayer> layers,
-                 std::vector<std::filesystem::path> files, MissOptions options, ExpertCache* cache);
+                 std::vector<std::filesystem::path> files, MissOptions options, ExpertCache* cache,
+                 ExpertStream* stream = nullptr);
     ~ExpertMisses();
     ExpertMisses(const ExpertMisses&)            = delete;
     ExpertMisses& operator=(const ExpertMisses&) = delete;
@@ -204,6 +214,10 @@ public:
     // GPU with its missing experts left out, so a pass checks this once it has completed, before
     // anything it computed is used.
     void raise_failure();
+    // Beside a disk stream: counts in the stream's shares the routes of the calls the device ran
+    // since the last count. The service counts them before each request's admissions and while
+    // it waits for one.
+    void count_routes();
     // The layer's cached blocks changed (the cache grew); the device copy the kernels read follows.
     void set_resident(std::size_t layer, const ExpertCache::Ranges& resident);
     // The route bias `bias` toward layer `layer`'s experts in its cached blocks (the gate table's

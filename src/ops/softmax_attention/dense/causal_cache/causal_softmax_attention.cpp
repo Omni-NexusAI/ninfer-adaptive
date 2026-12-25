@@ -17,9 +17,11 @@
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/prompt_fast_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/prompt_fast_plan.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
+#include "ops/softmax_attention/dense/causal_cache/sm60/prompt.h"
 #include "ops/softmax_attention/dense/causal_cache/sm70/prompt.h"
 #include "ops/softmax_attention/dense/causal_cache/route.h"
 #include "ops/softmax_attention/dense/causal_cache/small_t_launch.h"
+#include "ops/softmax_attention/dense/sealed/sealed_attention.h"
 
 #include <algorithm>
 #include <cmath>
@@ -138,9 +140,9 @@ std::uint32_t validate_cache(const PagedKVLayerView& cache, std::int32_t kv_head
     require_shape(cache.block_table, logical_pages, 1, 1, 1, op, "block table");
     require_contiguous_nonnull(cache.block_table, op, "block table");
 
-    if (cache.storage == KvCacheStorage::BFloat16) {
+    if (profile.scale_leading_extent == 0) {
         if (cache.k_scale_pages.data != nullptr || cache.v_scale_pages.data != nullptr) {
-            throw std::invalid_argument(std::string(op) + ": BF16 KV cache must not have scales");
+            throw std::invalid_argument(std::string(op) + ": the KV cache must not have scales");
         }
         return static_cast<std::uint32_t>(capacity);
     }
@@ -191,9 +193,9 @@ std::uint32_t validate_batch_cache(const PagedKVBatchLayerView& cache, std::int3
     require_shape(cache.block_tables, logical_pages, table_rows, 1, 1, op, "block tables");
     require_contiguous_nonnull(cache.block_tables, op, "block tables");
 
-    if (cache.storage == KvCacheStorage::BFloat16) {
+    if (profile.scale_leading_extent == 0) {
         if (cache.k_scale_pages.data != nullptr || cache.v_scale_pages.data != nullptr) {
-            throw std::invalid_argument(std::string(op) + ": BF16 KV cache must not have scales");
+            throw std::invalid_argument(std::string(op) + ": the KV cache must not have scales");
         }
         return static_cast<std::uint32_t>(capacity);
     }
@@ -438,6 +440,10 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t call_q_heads, s
                                                     std::int32_t batch_size, KvCacheStorage storage,
                                                     CausalAttentionExecutionEnvelope envelope) {
     (void)causal_cache_profile(storage);
+    if (kv_storage_sealed(storage)) {
+        return sealed::prompt_width(width) ? CausalAttentionRoute::Prompt
+                                           : CausalAttentionRoute::SmallT;
+    }
     // A tensor-parallel share takes the routes measured for its model.
     const std::int32_t q_heads = causal_attention_model_query_heads(call_q_heads);
     if (envelope.small_prefill && batch_size == 1 && width > kMaximumVerifyTokens &&
@@ -466,6 +472,10 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t call_q_heads, s
                 throw std::invalid_argument("native FP16 KV requires sparse attention");
             case KvCacheStorage::Mxfp8:
                 throw std::invalid_argument("MXFP8 KV is Inkling 2's own cache");
+            case KvCacheStorage::SealedK4V4:
+            case KvCacheStorage::SealedK4V2:
+            case KvCacheStorage::SealedK2V2:
+                break; // routed above
             case KvCacheStorage::BFloat16:
             case KvCacheStorage::Bf16Packed:
                 prompt_limit = width <= 4 ? 128 : width <= 8 ? 256 : 640;
@@ -579,6 +589,7 @@ void causal_softmax_attention_load_modules(AttentionHeadGeometry geometry,
         throw std::invalid_argument(
             "causal_softmax_attention module load: max_width must be positive");
     }
+    if (kv_storage_sealed(cache_storage)) { return sealed::load_modules(geometry, cache_storage); }
     detail::causal_attention_small_t_load_modules(geometry.query_heads, geometry.kv_heads,
                                                   cache_storage, cached_input, max_width);
 }
@@ -600,11 +611,15 @@ std::int32_t causal_softmax_attention_prompt_aligned_chunk(AttentionHeadGeometry
                                                           bool fast_prompt_kernel,
                                                           std::int32_t requested) {
     require_causal_geometry(geometry, "causal_softmax_attention prompt chunk");
+    if (kv_storage_sealed(storage)) { return sealed::prompt_aligned_chunk(geometry, requested); }
     constexpr std::int32_t kGranule = 128;
     if (requested < 2 * kGranule || !kv_cache_is_int8_family(storage)) { return requested; }
     const std::int32_t rows =
-        detail::causal_attention_prompt_fast_kernel(storage, fast_prompt_kernel) ? detail::kPromptWaveRows
-                                                                                 : 64;
+        current_device_pascal()
+            ? 16
+            : (detail::causal_attention_prompt_fast_kernel(storage, fast_prompt_kernel)
+                   ? detail::kPromptWaveRows
+                   : 64);
     int device              = 0;
     int multiprocessors     = 0;
     CUDA_CHECK(cudaGetDevice(&device));
@@ -639,7 +654,7 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
     // Propagate d256_kv_cache_profile's own diagnostic for an unrecognized storage selection
     // rather than folding it into the generic message below.
     (void)causal_cache_profile(cache_storage);
-    if (cache_storage == KvCacheStorage::Bf16Packed && current_device_volta()) {
+    if (cache_storage == KvCacheStorage::Bf16Packed && current_device_pre_turing()) {
         throw std::invalid_argument("--kv-dtype bf16p needs sm_75 or newer");
     }
     if (min_width <= 0 || max_width < min_width || !batch_rows_admitted(max_width, batch_size) ||
@@ -648,6 +663,11 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
         envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys) {
         throw std::invalid_argument(
             "causal_softmax_attention workspace: invalid profile or interval");
+    }
+
+    if (kv_storage_sealed(cache_storage)) {
+        return sealed::attention_workspace_bytes(geometry, cache_storage, envelope, batch_size,
+                                                 min_width, max_width);
     }
 
     const auto chunk_capacity = [&](std::int32_t width) {
@@ -820,6 +840,19 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
             "causal_softmax_attention: a position-split cache needs a valid rank and a partial");
     }
 
+    if (kv_storage_sealed(cache.storage)) {
+        if (partial_out != nullptr) {
+            throw std::invalid_argument(
+                "causal_softmax_attention: a sealed KV cache does not take position-split "
+                "attention");
+        }
+        sealed::AttentionTerms terms;
+        if (gate != nullptr) { terms.gate = {.data = gate->data, .type = sealed::RowType::Bf16}; }
+        sealed::attention(&q, k, v, positions, valid_columns, kv_table_rows, geometry, scale, cache,
+                          envelope, workspace, &out, terms, stream);
+        return;
+    }
+
     const bool packed = cache.storage == KvCacheStorage::Bf16Packed;
     if (packed && cache.page_stride != 1) {
         throw std::invalid_argument(
@@ -866,8 +899,13 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     if (partial_out != nullptr) {
         detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows, cache,
                                              stream);
-        detail::causal_attention_prompt_partial_launch(q, positions, valid_columns, kv_table_rows,
-                                                       scale, cache, partial_out, stream);
+        if (current_device_pascal()) {
+            detail::causal_attention_prompt_sm60_partial_launch(
+                q, positions, valid_columns, kv_table_rows, scale, cache, partial_out, stream);
+        } else {
+            detail::causal_attention_prompt_partial_launch(
+                q, positions, valid_columns, kv_table_rows, scale, cache, partial_out, stream);
+        }
         return;
     }
 #if defined(NINFER_SM120_NVFP4)
@@ -881,6 +919,14 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         return;
     }
 #endif
+    if (detail::causal_attention_prompt_sm60_applies(cache.storage, batch)) {
+        detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows, cache,
+                                             stream);
+        detail::causal_attention_prompt_sm60_launch(q, positions, valid_columns, kv_table_rows,
+                                                    scale, cache, out, stream);
+        if (gate != nullptr) { sigmoid_mul(*gate, out, stream); }
+        return;
+    }
     if (detail::causal_attention_prompt_sm70_applies(cache.storage, batch)) {
         detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows, cache,
                                              stream);
@@ -899,7 +945,7 @@ void causal_softmax_attention_append(const Tensor& k, const Tensor& v, const Ten
                                      const Tensor& valid_columns, const Tensor& kv_table_rows,
                                      AttentionHeadGeometry geometry, PagedKVBatchLayerView cache,
                                      CausalAttentionExecutionEnvelope envelope,
-                                     cudaStream_t stream) {
+                                     WorkspaceArena& workspace, cudaStream_t stream) {
     constexpr const char* op = "causal_softmax_attention_append";
     require_causal_geometry(geometry, op);
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
@@ -949,6 +995,11 @@ void causal_softmax_attention_append(const Tensor& k, const Tensor& v, const Ten
         throw std::invalid_argument(
             "causal_softmax_attention_append: the call does not take the prompt route");
     }
+    if (kv_storage_sealed(cache.storage)) {
+        sealed::attention(nullptr, k, v, positions, valid_columns, kv_table_rows, geometry,
+                          kExpectedScale, cache, envelope, workspace, nullptr, {}, stream);
+        return;
+    }
     detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows, cache,
                                          stream);
 }
@@ -963,6 +1014,10 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
     if (cache.page_stride != 1) {
         throw std::invalid_argument(
             "causal_softmax_attention_cached: a position-split cache takes the batched form");
+    }
+    if (kv_storage_sealed(cache.storage)) {
+        throw std::invalid_argument(
+            "causal_softmax_attention_cached: a sealed KV cache stores the rows it attends with");
     }
 
     auto scope = workspace.scope();
@@ -989,6 +1044,10 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
         return;
     }
 #endif
+    if (detail::causal_attention_prompt_sm60_applies(cache.storage, 1)) {
+        detail::causal_attention_prompt_sm60_launch(q, positions, scale, cache, out, stream);
+        return;
+    }
     if (detail::causal_attention_prompt_sm70_applies(cache.storage, 1)) {
         detail::causal_attention_prompt_sm70_launch(q, positions, scale, cache, out, stream);
         return;

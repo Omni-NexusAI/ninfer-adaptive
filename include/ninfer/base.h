@@ -17,11 +17,18 @@ inline constexpr std::uint32_t kMaximumConcurrency               = 64;
 // most this many requests at once.
 inline constexpr std::uint32_t kMaximumSpeculativeRows           = 8;
 
+// The same for the MTP block of the Qwen4-exp family with every expert on the device: past eight,
+// each request of a round drafts one token while the round keeps a decode step's bits.
+inline constexpr std::uint32_t kMaximumMtpRows = 32;
+
 // Device state images a context cache keeps by default past the active requests' own (hybrid
 // snapshot slots beyond two, catalog checkpoint slots, catalog stop-string holds) grow with the
 // request count up to this many and stay there: past it they would take the memory more requests
 // need.
 inline constexpr std::uint32_t kDefaultCheckpointImages          = 8;
+
+// The most LoRA adapters one Engine loads (EngineOptions::lora_adapters).
+inline constexpr std::size_t kMaximumLoraAdapters = 8;
 
 inline constexpr std::size_t kMaximumContextCacheSessionKeyBytes = 256;
 

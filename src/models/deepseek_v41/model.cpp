@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/deepseek_v41/model.h"
 
 #include "artifact/binder.h"
@@ -60,55 +61,6 @@ void tail(Bindings& b, WeightId id) {
     }
 }
 
-// Resolve stored GGUF rows directly. Disk mode validates without materializing the bank.
-// Host mode borrows the materializer's pinned parent. Neither path repacks model weights.
-std::vector<ExpertBlob> expert_blobs(const artifact::Reader& reader,
-                                    const artifact::ParameterReference& reference,
-                                    const artifact::MaterializedArtifact& backing,
-                                    std::uint64_t experts, std::uint64_t rows, std::uint64_t k,
-                                    QType& format, std::uint64_t& row_bytes) {
-    std::vector<ExpertBlob> result;
-    const auto& parts = reference.binding.parts;
-    if (parts.size() != 1) {
-        throw artifact::ArtifactError(reference.name + ": expert bank must be one stored region");
-    }
-    const auto& part = parts.front();
-    const auto& geometry = reader.geometry(part.object);
-    if (!is_gguf(geometry.format) || geometry.shape.size() != 2 || geometry.shape[1] != k ||
-        part.begin % k || part.end - part.begin != experts * rows * k) {
-        throw artifact::ArtifactError(reference.name + ": experts must be stored GGUF block rows");
-    }
-    format = geometry.format;
-    const auto block = gguf_block_shape(format);
-    if (k % block.elements) {
-        throw artifact::ArtifactError(reference.name + ": partial stored quantization block");
-    }
-    row_bytes = k / block.elements * block.bytes;
-    reader.validate_object(part.object);
-    const auto start = part.begin / k * row_bytes;
-    for (std::uint64_t e = 0; e < experts; ++e) {
-        ExpertBlob blob;
-        blob.bytes = rows * row_bytes;
-        blob.zero_tail = kRowTail;
-        const auto offset = start + e * blob.bytes;
-        // A host expert the pinned block could not hold is read from the files, as on disk.
-        if (reference.residency == artifact::Residency::PinnedOrFiles &&
-            backing.pinned(part.object)) {
-            const auto* parent = backing.pinned_parent(part.object).data;
-            blob.pinned = parent + offset;
-            blob.pinned_device = backing.pinned_device_alias(blob.pinned, std::size_t(blob.bytes));
-            blob.pinned_region = reinterpret_cast<std::uintptr_t>(parent);
-        } else {
-            const auto logical = reader.directory().tensor(part.object).offset + offset;
-            for (const auto& segment : reader.segments(logical, blob.bytes)) {
-                blob.extents.push_back({segment.file_index, segment.file_offset, segment.bytes});
-            }
-        }
-        result.push_back(std::move(blob));
-    }
-    return result;
-}
-
 // The loop adapter's parameters under loop/ (tools/convert/deepseek_v41.py build_loop_overlay):
 // every entry slot's, and each core and coda block's updates of the projections its config names.
 LoopWeights bind_loop(Bindings& b, const TextConfig& c) {
@@ -124,7 +76,17 @@ LoopWeights bind_loop(Bindings& b, const TextConfig& c) {
         const std::string p = "entry/" + std::to_string(slot) + "/";
         out.entries.push_back({fp32(p + "state_gate", {width}), fp32(p + "mix_gate", {width}),
                                fp32(p + "down", {loop.entry_rank, 2 * h}),
-                               fp32(p + "up", {h, loop.entry_rank})});
+                               fp32(p + "up", {h, loop.entry_rank}), std::nullopt, std::nullopt});
+        if (loop.horizon) {
+            const std::uint64_t rows = loop.horizon_rows(slot);
+            out.entries.back().state_gate_remaining =
+                fp32(p + "state_gate_remaining", {rows, width});
+            out.entries.back().mix_gate_remaining = fp32(p + "mix_gate_remaining", {rows, width});
+        }
+    }
+    if (loop.halting) {
+        out.halt = LoopHaltWeights{fp32("halt/weight", {h}), fp32("halt/streams", {c.hc_mult}),
+                                   fp32("halt/bias", {1})};
     }
     // An update the artifact stores: down [rank, inputs], up [outputs, rank].
     const auto lora = [&](const std::string& name, std::uint64_t inputs,
@@ -196,6 +158,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw artifact::ArtifactError("the artifact's text component is not DeepseekV41ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory(), options.loop_depth);
+    override_experts_per_token(config.top_k_experts, config.num_experts,
+                               options.experts_per_token);
     if (!options.dspine.empty()) {
         if (options.dspark) {
             throw std::invalid_argument("DeepSeek-V4.1 drafts with one drafter: its DSpark drafter "
@@ -214,7 +178,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     FrontendResources resources = bind_resources(binder, config, token_map, vision);
     Bindings b(binder);
     const bool offload = options.experts != ExpertResidency::Device;
-    std::vector<std::array<artifact::ParameterReference, 2>> expert_references;
+    std::vector<ExpertBankReferences> expert_references;
     const std::uint64_t h  = config.hidden_size;
     const std::uint64_t d  = config.head_dim;
     const std::uint64_t hc = config.hc_mult;
@@ -289,13 +253,19 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                       std::uint64_t experts,
                                       artifact::Residency residency = artifact::Residency::Device) {
         const std::string m = p + "moe/";
-        layer.moe.gate_up = b.parameter(m + "gate_up", {experts * 2 * w, h}, {m + "input"}, {},
-                                        residency);
+        const bool split    = split_expert_banks(binder, m);
+        layer.moe.gate_up =
+            b.parameter(m + (split ? "gate" : "gate_up"), {experts * (split ? 1 : 2) * w, h},
+                        {m + "input"}, {}, residency);
+        if (split) {
+            layer.moe.up = b.parameter(m + "up", {experts * w, h}, {m + "input"}, {}, residency);
+        }
         layer.moe.down    = b.parameter(m + "down", {experts * h, w}, {m + "product"}, {},
                                         residency);
         if (residency == artifact::Residency::Device) {
             tail(b, *layer.moe.down);
             tail(b, *layer.moe.gate_up);
+            if (split) { tail(b, *layer.moe.up); }
         }
     };
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
@@ -321,18 +291,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             const auto residency = options.experts == ExpertResidency::Host
                                        ? artifact::Residency::PinnedOrFiles
                                            : artifact::Residency::Values;
-            expert_references.push_back({
-                binder.parameter(m + "gate_up", {e * 2 * w, h}, residency),
-                binder.parameter(m + "down", {e * h, w}, residency)});
-            // Uses still belong to the family contract, even without a resident operand.
-            for (const auto& use : {std::pair{m + "gate_up", m + "input"},
-                                    std::pair{m + "down", m + "product"}}) {
-                const auto& contract = binder.use(use.first, use.second);
-                if (!contract.activation_policy || !contract.auxiliaries.empty()) {
-                    throw artifact::ArtifactError(use.first +
-                        ": streamed GGUF experts require an activation policy and no auxiliaries");
-                }
-            }
+            expert_references.push_back(
+                expert_bank_references(binder, m, m + "input", m + "product", e, w, h, residency));
         } else {
             resident_experts(layer, p, e);
         }
@@ -371,11 +331,14 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         drafter.tap_norm         = b.direct("dspark/tap_norm", {h}, QType::FP32);
         drafter.final_norm       = b.direct("dspark/final_norm", {h}, QType::FP32);
-        drafter.markov_embed     = b.direct("dspark/markov_embed", {config.vocab_size, rank});
+        // A step reads one row of the Markov embedding (the predecessor's) and the whole head:
+        // the embedding stays in mapped host memory, the head on the device.
+        drafter.markov_embed     = b.direct("dspark/markov_embed", {config.vocab_size, rank},
+                                            QType::BF16, artifact::Residency::Mapped);
         drafter.markov_head      = b.direct("dspark/markov_head", {config.vocab_size, rank});
         drafter.confidence       = b.direct("dspark/confidence", {h + rank}, QType::FP32);
         const std::uint64_t de   = dspark_config->experts;
-        // Measured with the STQ drafter only (docs/deepseek-v41.md#the-drafters-experts).
+        // Measured with the STQ drafter only (docs/deepseek-execution.md#the-drafters-experts).
         const std::uint32_t keep =
             options.draft_experts.value_or(
                 stq_drafter && options.experts != ExpertResidency::Device ? kDefaultDraftExperts : 0U);
@@ -474,27 +437,24 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.base_artifact_id = reader.base_artifact_id();
+    info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
+    StoredExpertBanks stored_experts(
+        reader, expert_references,
+        {.experts = e, .width = w, .input = h});
+    if (options.experts == ExpertResidency::Host) {
+        order_pinned_experts(materialization, device, reader, "deepseek-v4.1",
+                             stored_experts.pieces(), options.expert_pinning);
+    }
     auto backing         = artifact::materialize(
         reader, std::move(materialization), device, observer, nullptr,
         {.files_after_bytes    = options.expert_host_bytes,
+         .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
+         .locked_after_bytes   = options.expert_locked_bytes,
          .device_shortage_hint = qwen3_5::loading::device_experts_hint(options.experts, true)});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
-    std::vector<ExpertBanks> expert_banks;
-    for (const auto& reference : expert_references) {
-        ExpertBanks bank;
-        auto gu = expert_blobs(reader, reference[0], backing, e, 2 * w, h, bank.gate_up_type,
-                               bank.gate_up_row_bytes);
-        auto down = expert_blobs(reader, reference[1], backing, e, h, w, bank.down_type,
-                                 bank.down_row_bytes);
-        for (std::size_t x = 0; x < gu.size(); ++x) {
-            bank.delivery.experts.push_back({std::move(gu[x]), std::move(down[x])});
-        }
-        // Gate rows, up rows, the [gate; up] parent, down rows: the executor's expert tables.
-        bank.delivery.aliases = {{0, 0}, {0, w * bank.gate_up_row_bytes}, {0, 0}, {1, 0}};
-        expert_banks.push_back(std::move(bank));
-    }
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
@@ -506,7 +466,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->vision_           = std::move(vision_weights);
     model->vision_placement_ = options.vision;
     model->expert_residency_ = options.experts;
-    model->expert_banks_     = std::move(expert_banks);
+    model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);
     if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {
         for (const auto& file : reader.directory().files) {
             model->expert_files_.push_back(file.path ? options.artifact.parent_path() / *file.path
@@ -514,7 +474,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
     }
     if (!options.dspine.empty()) {
-        model->dspine_ = dspine::load_model(options.dspine, device, observer);
+        model->dspine_ = dspine::load_model(options.dspine, device, observer, {}, reader.weights());
     }
     return model;
 }

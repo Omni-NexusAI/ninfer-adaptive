@@ -15,12 +15,13 @@ namespace ninfer::product {
 
 // The help lines, in the 32-column layout of ninfer's and ninfer-serve's help.
 inline constexpr const char* kKvResidentHelp =
-    "  --kv-resident N|all|auto      Qwen3.8-Flash-Next: positions of each sparse-\n"
+    "  --kv-resident N|all|auto      Qwen4/Flash-Next: positions of each sparse-\n"
     "                                attention layer's KV a sequence keeps on the GPU;\n"
     "                                a longer context keeps that KV in pinned RAM and\n"
     "                                the GPU the blocks it reads, freeing memory for\n"
     "                                experts (auto: 32768 with host or disk experts,\n"
-    "                                all with device experts). Inkling 2: positions of\n"
+    "                                all with TP or sealed KV, auto-fit for device\n"
+    "                                experts). Inkling 2: positions of\n"
     "                                each full-attention visit on the GPU, the older\n"
     "                                history in pinned RAM (Adaptive KV; auto and all:\n"
     "                                off)\n"

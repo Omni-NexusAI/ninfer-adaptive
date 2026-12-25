@@ -65,9 +65,14 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     if (text == "bf16p") { return KvCacheStorage::Bf16Packed; }
+    if (text == "sk4v4") { return KvCacheStorage::SealedK4V4; }
+    if (text == "sk4v2") { return KvCacheStorage::SealedK4V2; }
+    if (text == "sk2v2") { return KvCacheStorage::SealedK2V2; }
     if (text == "mxfp8") { return KvCacheStorage::Mxfp8; }
-    throw std::invalid_argument("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, fp8, rk8v4, "
-                                "rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, or mxfp8 (Inkling 2)");
+    throw std::invalid_argument(
+        "--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint, Muse Glimmer), int8, fp8, "
+        "rk8v4, rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2, "
+        "or mxfp8 (Inkling 2, Flint, Muse Glimmer, Mistral 5 Nano)");
 }
 
 std::vector<int> parse_int_list(std::string_view value, const char* label) {
@@ -292,8 +297,10 @@ std::uint32_t BenchTest::required_context(const SpeculativeOptions& speculative)
     const std::uint64_t prompt =
         static_cast<std::uint64_t>(kind == TestKind::Decode ? kDecodeSeedTokens : n_prompt);
     const std::uint64_t decode = static_cast<std::uint64_t>(has_decode() ? n_gen : 0);
-    const std::uint64_t mtp_margin =
-        speculative.backend == SpeculativeBackend::Mtp ? 2ULL * speculative.draft_tokens : 0;
+    const std::uint64_t mtp_margin = speculative.backend == SpeculativeBackend::Mtp ||
+                                             speculative.backend == SpeculativeBackend::DMtp
+                                         ? 2ULL * speculative.draft_tokens
+                                         : 0;
     return checked_context(prompt + decode + mtp_margin, "benchmark context requirement");
 }
 
@@ -318,6 +325,8 @@ std::string usage_text(std::string_view program) {
            "(default: 1, native RoPE)\n"
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
         << " (default: the Engine's automatic chunk)\n"
+        << "  --experts-per-token N       experimental: force 1..16 routed experts per token\n"
+        << "  --expert-token-alpha        normalize by trained top-k (Qwen MoE)\n"
         << "  --expert-residency <device|host|disk>  routed MoE experts on the GPU (default), in "
            "pinned host memory, or in the artifact files\n"
         << "  --embedding-residency <device|host>  token embedding on the GPU (default) or in "
@@ -328,15 +337,16 @@ std::string usage_text(std::string_view program) {
            "                              cache misses, the CPU computing the rest (default: "
            "auto)\n"
         << "  --expert-cpu-threads <N>    host or disk experts: CPU workers (default: automatic)\n"
-        << "  --kv-dtype <bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8>  "
+        << "  --kv-dtype <bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|sk4v4|"
+           "sk4v2|sk2v2|mxfp8>  "
            "KV cache storage (default: bf16; mxfp8 for Inkling 2)\n"
         << "  --fast-prefill-kernel       fast INT8/FP8-KV prompt kernel, wave-aligned chunks\n"
-        << "  --spec <mtp|dflash|dflash2|dspine> speculative backend (default: none)\n"
-           "  --draft-model PATH          dspine: the DSpine drafter artifact\n"
-        << "  --draft-tokens <n>         MTP, DFlash and DFlash2 1..15\n"
+        << "  --spec <mtp|dmtp|dflash|dflash2|dspine> speculative backend (default: none)\n"
+           "  --draft-model PATH          DMTP or DSpine drafter artifact\n"
+        << "  --draft-tokens <n>         DMTP 2..7 (default 7), MTP, DFlash and DFlash2 1..15\n"
         << "  --adaptive-mtp              verify an adaptive 3..K drafts per MTP round\n"
         << "  --ngram-draft-tokens <n>   copy proposals 1..63; 0 disables (default: 15 with "
-           "--spec, 0 without)\n"
+           "MTP, DFlash or DFlash2, 0 otherwise)\n"
         << "  --ngram-min-match <n>      copy admission 4..64 (default: 12)\n"
         << "  --lm-head-draft             use the optimized proposal head (the default when the "
            "artifact stores one); requires a speculative backend\n"
@@ -381,6 +391,7 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
                              std::vector<product::OptionSpan>* spans) {
     BenchOptions options;
     bool saw_artifact         = false;
+    bool draft_width_explicit = false;
     bool ngram_width_explicit = false;
     product::OptionSpanRecorder recorder(spans);
     for (std::size_t i = 0; i < arguments.size(); ++i) {
@@ -451,7 +462,9 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
                 options.expert_cache_bytes = std::uint64_t(parse_u32(mib, "expert-cache-mib", true))
                                              << 20;
             }
-        } else if ((arg == "--expert-dma-share" || arg == "--expert-cpu-threads") &&
+        } else if ((arg == "--experts-per-token" || arg == "--expert-token-alpha" ||
+                    arg == "--no-expert-token-alpha" ||
+                    arg == "--expert-dma-share" || arg == "--expert-cpu-threads") &&
                    product::parse_hybrid_expert_option(arg, options.hybrid_experts,
                                                        [&] { return value(arguments[i].c_str()); })) {
         } else if (product::switch_option(arg, "fast-prefill-kernel", [&](bool on) { options.fast_prefill_kernel = on; })) {
@@ -460,6 +473,7 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
         } else if (arg == "--draft-model") {
             options.speculative.draft_model = value("--draft-model");
         } else if (arg == "--draft-tokens") {
+            draft_width_explicit = true;
             options.speculative.draft_tokens = parse_u32(value("--draft-tokens"), "draft-tokens");
         } else if (product::switch_option(arg, "prefill-a8", [&](bool on) { options.prefill_a8 = on; })) {
         } else if (arg == "--lookup-ngram") {
@@ -516,7 +530,8 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
     if (options.prefill_chunk % kPrefillChunkAlignment != 0) {
         throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
     }
-    product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
+    product::apply_default_draft_widths(options.speculative, draft_width_explicit,
+                                        ngram_width_explicit);
     product::validate_speculative_cli_options(options.speculative);
     return options;
 }
@@ -643,9 +658,9 @@ std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& specula
 
 std::uint32_t decode_graph_prime_required_context(const SpeculativeOptions& speculative) {
     const std::uint64_t outputs = decode_graph_prime_output_tokens(speculative);
-    return checked_context(outputs + (speculative.backend == SpeculativeBackend::Mtp
-                                          ? 2ULL * speculative.draft_tokens
-                                          : 0),
+    const bool mtp              = speculative.backend == SpeculativeBackend::Mtp ||
+                                  speculative.backend == SpeculativeBackend::DMtp;
+    return checked_context(outputs + (mtp ? 2ULL * speculative.draft_tokens : 0),
                            "decode graph prime context requirement");
 }
 
@@ -1093,6 +1108,12 @@ std::string kv_cache_name(KvCacheStorage storage) {
         return "k8v4";
     case KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     case KvCacheStorage::Float16:
         return "fp16";
     case KvCacheStorage::Mxfp8:

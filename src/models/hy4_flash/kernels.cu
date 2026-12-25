@@ -1,18 +1,18 @@
 #include "models/hy4_flash/kernels.h"
 
 #include "core/device_launch.h"
+#include "ops/common/cublas_call.h"
 #include "ops/common/fixed_point.cuh"
+#include "ops/common/rope_angle.cuh"
+#include "ops/common/route_order.cuh"
+#include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
-
-#include <cublas_v2.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 
 namespace ninfer::models::hy4_flash::kernels {
 namespace {
@@ -24,30 +24,6 @@ void check_cuda(cudaError_t err, const char* what) {
 }
 
 #define NINFER_CUDA_CHECK(call) check_cuda((call), #call)
-
-cublasHandle_t cublas_handle(cudaStream_t stream) {
-    static std::mutex mu;
-    static std::unordered_map<int, cublasHandle_t> handles;
-    int device = 0;
-    NINFER_CUDA_CHECK(cudaGetDevice(&device));
-    cublasHandle_t handle = nullptr;
-    {
-        std::lock_guard lock(mu);
-        auto it = handles.find(device);
-        if (it == handles.end()) {
-            if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS) {
-                throw std::runtime_error("hy4_flash: cublasCreate failed");
-            }
-            handles.emplace(device, handle);
-        } else {
-            handle = it->second;
-        }
-    }
-    if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error("hy4_flash: cublasSetStream failed");
-    }
-    return handle;
-}
 
 constexpr int kGemvRows  = 8;
 constexpr int kIhcSplitK = 4;
@@ -110,17 +86,6 @@ __global__ void gemv_f32_kernel(int m, int n, int k, const float* __restrict__ w
         const float s = block_sum(acc[t], smem);
         if (threadIdx.x == 0) { out[std::int64_t(t) * m + row] = s; }
     }
-}
-
-__global__ void gather_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ table,
-                                          const std::int32_t* __restrict__ tokens, int count,
-                                          int hidden, std::int64_t dst_stride,
-                                          float* __restrict__ dst) {
-    const int t = blockIdx.x;
-    if (t >= count) { return; }
-    const __nv_bfloat16* src = table + std::int64_t(tokens[t]) * hidden;
-    float* row               = dst + std::int64_t(t) * dst_stride;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) { row[i] = __bfloat162float(src[i]); }
 }
 
 __global__ void expand_streams_kernel(float* __restrict__ h, int tokens, int streams, int hidden) {
@@ -372,9 +337,8 @@ __global__ void rotate_heads_f32_kernel(float* __restrict__ x, int tokens, int h
     const int t   = th / heads;
     const int off = dim - rope_dim + 2 * p;
     float* ptr    = x + std::int64_t(th) * dim + off;
-    const float a = float(positions[t]) * freq[p];
     float s, c;
-    sincosf(a, &s, &c);
+    ninfer::ops::rope_sincos(float(positions[t]), freq[p], &s, &c);
     const float x0 = ptr[0];
     const float x1 = ptr[1];
     ptr[0]         = x0 * c - x1 * s;
@@ -399,9 +363,8 @@ __global__ void split_rotate_q_kernel(const float* __restrict__ q, int tokens, i
     const int pairs = qk_rope >> 1;
     float* dst_p    = q_pe_out + std::int64_t(th) * qk_rope;
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
-        const float a = float(positions[t]) * freq[p];
         float s, c;
-        sincosf(a, &s, &c);
+        ninfer::ops::rope_sincos(float(positions[t]), freq[p], &s, &c);
         const float x0   = src[qk_nope + 2 * p];
         const float x1   = src[qk_nope + 2 * p + 1];
         dst_p[2 * p]     = x0 * c - x1 * s;
@@ -445,9 +408,8 @@ __global__ void mla_kv_post_kernel(MlaKvPostArgs a) {
     }
     const int pairs = a.qk_rope >> 1;
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
-        const float ang = float(pos) * a.freq[p];
         float s, c;
-        sincosf(ang, &s, &c);
+        ninfer::ops::rope_sincos(float(pos), a.freq[p], &s, &c);
         const float x0           = src[a.kv_lora + 2 * p];
         const float x1           = src[a.kv_lora + 2 * p + 1];
         dst[a.kv_lora + 2 * p]     = __float2half(x0 * c - x1 * s);
@@ -515,9 +477,8 @@ __global__ void indexer_pool_complete_kernel(IndexerPoolArgs a) {
     for (int c = threadIdx.x; c < n_nope; c += blockDim.x) { dst[c] = __float2half(pooled[c]); }
     const int pairs = a.rope_dim >> 1;
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
-        const float ang = float(pool_start) * a.freq[p];
         float s, c;
-        sincosf(ang, &s, &c);
+        ninfer::ops::rope_sincos(float(pool_start), a.freq[p], &s, &c);
         const float x0           = pooled[n_nope + 2 * p];
         const float x1           = pooled[n_nope + 2 * p + 1];
         dst[n_nope + 2 * p]     = __float2half(x0 * c - x1 * s);
@@ -771,64 +732,24 @@ __global__ void mla_gate_mul_kernel(const float* __restrict__ attn, const float*
     if (i < total) { out[i] = __float2bfloat16(attn[i] * sigmoid_f(gate[i])); }
 }
 
-__device__ __constant__ std::int8_t kIq4NlTable[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-
-__device__ __forceinline__ float decode_engram_elem(QType fmt, const std::uint8_t* row, int elem) {
-    const int blk = elem >> 5;
-    const int sub = elem & 31;
-    if (fmt == QType::GGUF_Q4_0) {
-        const std::uint8_t* p = row + blk * 18;
-        __half d_h;
-        memcpy(&d_h, p, 2);
-        const float d   = __half2float(d_h);
-        const int byte  = p[2 + (sub & 15)];
-        const int nib   = (sub < 16) ? (byte & 0x0F) : (byte >> 4);
-        return float(nib - 8) * d;
-    }
-    if (fmt == QType::GGUF_IQ4_NL) {
-        const std::uint8_t* p = row + blk * 18;
-        __half d_h;
-        memcpy(&d_h, p, 2);
-        const float d   = __half2float(d_h);
-        const int byte  = p[2 + (sub & 15)];
-        const int nib   = (sub < 16) ? (byte & 0x0F) : (byte >> 4);
-        return float(kIq4NlTable[nib]) * d;
-    }
-    // GGUF_Q8_0
-    const std::uint8_t* p = row + blk * 34;
-    __half d_h;
-    memcpy(&d_h, p, 2);
-    const float d         = __half2float(d_h);
-    const std::int8_t q   = static_cast<std::int8_t>(p[2 + sub]);
-    return float(q) * d;
-}
-
-__global__ void engram_decode_norm_kernel(QType fmt, const std::uint8_t* __restrict__ raw_rows,
-                                          int row_bytes, int tokens, int n_cols, int head_dim,
-                                          const float* __restrict__ lookup_norm,
-                                          const std::uint8_t* __restrict__ valid,
-                                          __nv_bfloat16* __restrict__ out) {
+__global__ void engram_norm_kernel(const float* __restrict__ rows, int tokens, int n_cols,
+                                   int head_dim, const float* __restrict__ lookup_norm,
+                                   const std::uint8_t* __restrict__ valid,
+                                   __nv_bfloat16* __restrict__ out) {
     const int tc = blockIdx.x;
     if (tc >= tokens * n_cols) { return; }
     const int t    = tc / n_cols;
     const int col  = tc % n_cols;
     const bool ok  = valid == nullptr || valid[t] != 0;
-    const std::uint8_t* rptr = raw_rows + std::int64_t(tc) * row_bytes;
-    __nv_bfloat16* dst       = out + std::int64_t(tc) * head_dim;
+    const float* vals  = rows + std::int64_t(tc) * head_dim;
+    __nv_bfloat16* dst = out + std::int64_t(tc) * head_dim;
     if (!ok) {
         for (int i = threadIdx.x; i < head_dim; i += blockDim.x) { dst[i] = __float2bfloat16(0.0F); }
         return;
     }
-    extern __shared__ float sh[];
-    float* vals  = sh;
-    float* rsmem = sh + head_dim;
-    float sq     = 0.0F;
-    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
-        const float v = decode_engram_elem(fmt, rptr, i);
-        vals[i]       = v;
-        sq += v * v;
-    }
+    __shared__ float rsmem[8];
+    float sq = 0.0F;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) { sq += vals[i] * vals[i]; }
     const float inv_rms = rsqrtf(block_sum(sq, rsmem) / float(head_dim) + kEngramEps);
     const float* ln     = lookup_norm + std::int64_t(col) * head_dim;
     for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
@@ -896,21 +817,21 @@ __global__ void route_sigmoid_bias_kernel(const float* __restrict__ logits,
         const float sc = sigmoid_f(lg[e]);
         const float b  = sc + (bias != nullptr ? bias[e] : 0.0F) + expert_route_bonus(held, e);
         s_scores[e] = sc;
-        s_biased[e] = b;
+        s_biased[e] = ops::route_order(b);
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         float sum = 0.0F;
         for (int k = 0; k < top_k; ++k) {
             int best    = -1;
-            float bestv = -1e30F;
+            float bestv = -INFINITY;
             for (int e = 0; e < experts; ++e) {
                 if (s_biased[e] > bestv) {
                     bestv = s_biased[e];
                     best  = e;
                 }
             }
-            s_biased[best]               = -1e30F;
+            s_biased[best]               = -INFINITY;
             ids[t * top_k + k]           = best;
             const float w                = s_scores[best];
             weights[t * top_k + k]       = w;
@@ -927,7 +848,8 @@ __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __res
     if (i < total) { out[i] = __float2bfloat16(silu_f(gate[i]) * up[i]); }
 }
 
-__global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t x_stride, int rows,
+__global__ void clamped_swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                      std::int64_t x_stride, int rows,
                                       int width, float limit, const float* __restrict__ scale,
                                       int per_token, __nv_bfloat16* __restrict__ out,
                                       std::int64_t out_stride) {
@@ -935,10 +857,12 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows || i >= width) { return; }
     const float sc = scale != nullptr ? scale[r / per_token] : 1.0F;
-    const float* p = x + std::int64_t(r) * x_stride;
-    const float g  = fminf(p[i] * sc, limit);
-    const float u  = fminf(fmaxf(p[width + i] * sc, -limit), limit);
-    out[std::int64_t(r) * out_stride + i] = __float2bfloat16(silu_f(g) * u);
+    const std::int64_t at = std::int64_t(r) * x_stride + i;
+    const float g         = fminf(gate[at] * sc, limit);
+    const float u         = fminf(fmaxf(up[at] * sc, -limit), limit);
+    // silu.h's SiLU, which the CPU's share of the decode misses computes bit for bit
+    // (gguf_cpu_clamped_swiglu_bf16 without BF16 inputs).
+    out[std::int64_t(r) * out_stride + i] = __float2bfloat16(ops::portable_silu(g) * u);
 }
 
 __global__ void moe_combine_replace_kernel(float* __restrict__ y, int tokens, int width,
@@ -1039,9 +963,10 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out,
         NINFER_CUDA_CHECK(cudaGetLastError());
         return;
     }
+    const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
-    if (cublasSgemm(cublas_handle(stream), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w, k, x, k,
-                    &beta, out, m) != CUBLAS_STATUS_SUCCESS) {
+    if (cublasSgemm(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w, k, x, k, &beta, out,
+                    m) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("hy4_flash: cublasSgemm failed");
     }
 }
@@ -1049,8 +974,9 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out,
 void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x, float* out,
                    cudaStream_t stream) {
     if (m <= 0 || n <= 0 || k <= 0) { return; }
+    const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
-    if (cublasGemmEx(cublas_handle(stream), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,
+    if (cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,
                      CUDA_R_16BF, k, x, CUDA_R_16BF, k, &beta, out, CUDA_R_32F, m,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("hy4_flash: cublasGemmEx (bf16->f32) failed");
@@ -1060,8 +986,9 @@ void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloa
 void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x,
                     __nv_bfloat16* out, cudaStream_t stream) {
     if (m <= 0 || n <= 0 || k <= 0) { return; }
+    const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
-    if (cublasGemmEx(cublas_handle(stream), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,
+    if (cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,
                      CUDA_R_16BF, k, x, CUDA_R_16BF, k, &beta, out, CUDA_R_16BF, m,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("hy4_flash: cublasGemmEx (bf16->bf16) failed");
@@ -1076,22 +1003,15 @@ void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_
     // Column-major view: B_h is [k, n] (stored row-major [n, k] => OP_T, lda=k),
     // A_h is [k, tokens] (lda=a_token_stride, strideA=a_head_stride),
     // C_h is [n, tokens] (ldc=out_token_stride, strideC=out_head_stride).
+    const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
     if (cublasGemmStridedBatchedEx(
-            cublas_handle(stream), CUBLAS_OP_T, CUBLAS_OP_N, n, tokens, k, &alpha, b, CUDA_R_16BF,
-            k, std::int64_t(n) * k, a, CUDA_R_16BF, a_token_stride, a_head_stride, &beta, out,
+            blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, n, tokens, k, &alpha, b, CUDA_R_16BF, k,
+            std::int64_t(n) * k, a, CUDA_R_16BF, a_token_stride, a_head_stride, &beta, out,
             CUDA_R_32F, out_token_stride, out_head_stride, heads, CUBLAS_COMPUTE_32F,
             CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("hy4_flash: cublasGemmStridedBatchedEx failed");
     }
-}
-
-void gather_bf16_to_f32(const __nv_bfloat16* table, const std::int32_t* tokens, int count,
-                        int hidden, std::int64_t dst_stride, float* dst, cudaStream_t stream) {
-    if (count <= 0) { return; }
-    gather_bf16_to_f32_kernel<<<count, 256, 0, stream>>>(table, tokens, count, hidden, dst_stride,
-                                                         dst);
-    check_cuda(cudaGetLastError(), "gather_bf16_to_f32");
 }
 
 void expand_streams(float* h, int tokens, int streams, int hidden, cudaStream_t stream) {
@@ -1239,12 +1159,10 @@ void mla_gate_mul(const float* attn, const float* gate, int tokens, int width, _
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
-void engram_decode_norm(QType format, const std::uint8_t* raw_rows, int row_bytes, int tokens,
-                        int n_cols, int head_dim, const float* lookup_norm,
-                        const std::uint8_t* valid, __nv_bfloat16* out, cudaStream_t stream) {
-    const std::size_t shmem = (std::size_t(head_dim) + 8) * sizeof(float);
-    engram_decode_norm_kernel<<<tokens * n_cols, 128, shmem, stream>>>(
-        format, raw_rows, row_bytes, tokens, n_cols, head_dim, lookup_norm, valid, out);
+void engram_norm(const float* rows, int tokens, int n_cols, int head_dim, const float* lookup_norm,
+                 const std::uint8_t* valid, __nv_bfloat16* out, cudaStream_t stream) {
+    engram_norm_kernel<<<tokens * n_cols, 128, 0, stream>>>(rows, tokens, n_cols, head_dim,
+                                                            lookup_norm, valid, out);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1271,30 +1189,30 @@ void swiglu(const float* gate, const float* up, int rows, int width, __nv_bfloat
 
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool split) {
     dim3 block(256);
     dim3 grid((width + 255) / 256, rows);
     clamped_swiglu_kernel<<<grid, block, 0, stream>>>(
-        x, x_stride, rows, width, limit, scale, per_token, out, out_stride);
+        x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, rows, width, limit, scale, per_token, out, out_stride);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
 struct ClampedMiddle {
-    const float* __restrict__ x;
-    int width;
+    const float* __restrict__ gate;
+    const float* __restrict__ up;
+    std::int64_t stride;
     float limit;
     const float* __restrict__ scale;
     int per_token;
 
     __device__ __forceinline__ float4 operator()(int pair, int i0) const {
         const float sc   = scale != nullptr ? scale[pair / per_token] : 1.0F;
-        const float* p   = x + std::int64_t(pair) * (2 * width);
-        const float4 g4  = *reinterpret_cast<const float4*>(p + i0);
-        const float4 u4  = *reinterpret_cast<const float4*>(p + width + i0);
+        const float4 g4  = *reinterpret_cast<const float4*>(gate + pair * stride + i0);
+        const float4 u4  = *reinterpret_cast<const float4*>(up + pair * stride + i0);
         const auto one   = [this, sc](float a, float b) {
             const float g = fminf(a * sc, limit);
             const float u = fminf(fmaxf(b * sc, -limit), limit);
-            return __bfloat162float(__float2bfloat16(silu_f(g) * u));
+            return __bfloat162float(__float2bfloat16(ops::portable_silu(g) * u));
         };
         return make_float4(one(g4.x, u4.x), one(g4.y, u4.y), one(g4.z, u4.z), one(g4.w, u4.w));
     }
@@ -1302,10 +1220,13 @@ struct ClampedMiddle {
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           bool split) {
     ops::gguf::quantize_moe_glu_activation(
-        plan, routing, pairs, ClampedMiddle{x, width, limit, scale, std::max(per_token, 1)}, out,
-        stream);
+        plan, routing, pairs,
+        ClampedMiddle{x, x + (split ? std::int64_t(pairs) * width : std::int64_t(width)),
+                      std::int64_t(split ? 1 : 2) * width, limit, scale, std::max(per_token, 1)},
+        out, stream);
 }
 
 void moe_combine_replace(float* y, int tokens, int width, const float* rows, const float* weights,

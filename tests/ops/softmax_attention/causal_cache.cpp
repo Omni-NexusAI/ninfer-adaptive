@@ -203,6 +203,10 @@ TestCacheLayout test_cache_layout(KvCacheStorage storage) {
         throw std::invalid_argument("bf16p is covered by test_kv_bf16p.cpp");
     case KvCacheStorage::Mxfp8:
         throw std::invalid_argument("mxfp8 is Inkling 2's own cache");
+    case KvCacheStorage::SealedK4V4:
+    case KvCacheStorage::SealedK4V2:
+    case KvCacheStorage::SealedK2V2:
+        throw std::invalid_argument("the sealed formats are covered by test_kv_sealed.cpp");
     }
     throw std::invalid_argument("unsupported test KV storage");
 }
@@ -2532,6 +2536,12 @@ const char* cache_name(KvCacheStorage storage) {
         return "k8v4";
     case KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     case KvCacheStorage::Mxfp8:
         return "mxfp8";
     }
@@ -3375,7 +3385,7 @@ int run_batch_case(const Geometry& geometry, const CachePlan& plan, const BatchA
         BatchDeviceCache appended(initial, test_case.mapping);
         ops::causal_softmax_attention_append(tk, tv, tp, masked ? tvalid : Tensor{}, ttable_rows,
                                              op_geometry(geometry), appended.view(), envelope,
-                                             nullptr);
+                                             workspace, nullptr);
         cuda_synchronize();
         failures += appended.verify_same_bytes(label + " append-only", cache);
     }
@@ -3529,7 +3539,7 @@ int run_batch_case(const Geometry& geometry, KvCacheStorage storage,
         BatchDeviceCache appended(initial, test_case.mapping);
         ops::causal_softmax_attention_append(tk, tv, tp, masked ? tvalid : Tensor{}, ttable_rows,
                                              op_geometry(geometry), appended.view(), envelope,
-                                             nullptr);
+                                             workspace, nullptr);
         cuda_synchronize();
         failures += appended.verify_same_bytes(label + " append-only", cache);
     }
@@ -3953,11 +3963,12 @@ int run_append_only_cases() {
         Tensor k(kv.data(), DType::BF16, {kHeadDim, geometry.kv_heads, 1, 1});
         Tensor positions(meta.data(), DType::I32, {1, 1});
         Tensor table_rows(static_cast<std::int32_t*>(meta.data()) + 1, DType::I32, {1});
+        WorkspaceArena workspace(std::size_t{1} << 16);
         bool refused = false;
         try {
             ops::causal_softmax_attention_append(k, k, positions, Tensor{}, table_rows,
                                                  op_geometry(geometry), cache.view(), small,
-                                                 nullptr);
+                                                 workspace, nullptr);
         } catch (const std::invalid_argument&) { refused = true; }
         if (!refused) {
             std::cerr << "append-only: a small-T call was accepted\n";
@@ -5099,7 +5110,7 @@ int run_softmax_attention_fp8_prompt_tests() {
     // flag is checked before the variable.
     const bool environment_quiet = std::getenv("NINFER_PROMPT_FAST") == nullptr;
     int failures = 0;
-    if (environment_quiet && !ops::current_device_volta()) {
+    if (environment_quiet && !ops::current_device_pre_turing()) {
         const ops::DeviceRouteForce on("attn_prompt_fast", "on");
         // The profile never selects the FP8 fast kernel, even forced on...
         failures += ops::detail::causal_attention_prompt_fast_kernel(
@@ -5112,7 +5123,7 @@ int run_softmax_attention_fp8_prompt_tests() {
                        ? 0
                        : 1;
     }
-    if (!ops::current_device_volta()) {
+    if (!ops::current_device_pre_turing()) {
         // The flag selects the FP8 fast kernel.
         failures += ops::detail::causal_attention_prompt_fast_kernel(
                         KvCacheStorage::Fp8E4M3Row256, true)

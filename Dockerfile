@@ -1,17 +1,14 @@
 # syntax=docker/dockerfile:1.7
 #
 # NInfer server image. ninfer, ninfer-serve, ninfer-perplexity, ninfer-calibrate and
-# ninfer-ngram-profile are built once per architecture -- sm_75 (Turing), sm_86 (Ampere; the same
-# cubins run on Ada sm_89) and sm_120a (consumer Blackwell) -- as one multi-call executable each
-# (NINFER_MULTICALL), next to the launcher and the downloader. A list of architectures in ARCHS
-# ("75;86;120a") builds one executable for all of them, `multi`, whose every card runs its own
-# kernels, for a layer pipeline across cards of different
-# architectures. The entrypoint runs the build that matches the GPUs it is given
-# (docker/entrypoint.sh).
+# ninfer-ngram-profile share one multi-architecture executable
+# (NINFER_MULTICALL), next to the launcher and the downloader. A semicolon-separated
+# ARCHS list builds one executable for all listed architectures. The entrypoint picks
+# the executable for the visible GPUs (docker/entrypoint.sh).
 #
-#   docker build -t ninfer .                               every architecture, from source
+#   docker build -t ninfer .                               all CUDA 13 targets, from source
 #   docker build --build-arg ARCHS=86 -t ninfer .          one architecture
-#   docker build --build-arg 'ARCHS=75;86;120a' -t ninfer:multi .   one build for all three
+#   docker build --build-arg 'ARCHS=86 89' -t ninfer:split .   two separate builds
 #   docker build --build-context dist=<dir> -t ninfer .    package a local prebuilt distribution
 #
 # A prebuilt dist directory has the layout docker/stage-dist.sh writes: bin/<build>/ and
@@ -37,12 +34,13 @@ RUN apt-get update \
         python3 \
         python3-jinja2 \
         rsync \
+        libzstd-dev \
         zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # --- build -----------------------------------------------------------------------------------------
 FROM toolchain AS build
-ARG ARCHS="75 86 120a"
+ARG ARCHS="75;80;86;89;120a"
 ARG JOBS=""
 WORKDIR /src
 COPY . .
@@ -85,7 +83,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 # every build of the binaries, so an update pulls little more than the binaries.
 COPY --from=dist /packages/ /tmp/ninfer-packages/
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates curl \
+    && apt-get install --yes --no-install-recommends ca-certificates curl tini \
     && curl -fsSLo /tmp/cuda-keyring.deb \
        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu$(echo "$UBUNTU_VERSION" | tr -d .)/x86_64/cuda-keyring_1.1-1_all.deb" \
     && dpkg -i /tmp/cuda-keyring.deb \
@@ -105,7 +103,7 @@ RUN for build in /opt/ninfer/sm* /opt/ninfer/multi; do \
         ln -s ninfer-multicall "$build/$name"; \
       done; \
     done
-COPY scripts/run.sh scripts/download-model.sh /opt/ninfer/
+COPY scripts/run.sh scripts/download-model.sh scripts/model-catalog.txt /opt/ninfer/
 COPY configs/ /opt/ninfer/configs/
 COPY docker/entrypoint.sh /usr/local/bin/ninfer-entrypoint
 # GeForce cards keep CUDA processes at P2 memory clocks; this driver application profile gives

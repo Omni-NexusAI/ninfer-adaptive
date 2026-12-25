@@ -111,7 +111,7 @@ void require_full_positions(qwen::detail::ProgramImpl& program, std::int32_t row
 
 void run(const char* artifact, SpeculativeBackend backend) {
     DeviceContext device;
-    models::LoadOptions selected;
+    auto selected          = models::load_options(EngineOptions{});
     selected.speculative   = backend;
     selected.proposal_head = ProposalHead::Full;
     auto model             = qwen::load_model(artifact, selected, device);
@@ -214,7 +214,7 @@ void run(const char* artifact, SpeculativeBackend backend) {
     const auto destination = states.reserve_destination();
     require(destination.has_value(), "fixture fork destination allocation failed");
     const auto binding = states.begin_fork(*source, *destination);
-    program.state_images->copy_dflash_local(binding.source, binding.destination, device.stream);
+    program.state_images->copy_in_place(binding.source, binding.destination, device.stream);
     context.state_source_slot      = binding.source;
     context.state_destination_slot = binding.destination;
     prefill(23, 23); // Actual chunk is seven tokens, shortened at the capture frontier.

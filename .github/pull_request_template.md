@@ -1,7 +1,7 @@
 <!--
 One PR should complete one agreed change, including its implementation, verification and report.
 Keep independent changes in separate PRs. Follow the applicable verification guidance:
-https://github.com/iamwavecut/ninfer-all/blob/master/CONTRIBUTING.md#pull-request-description
+https://iamwavecut.github.io/ninfer-all/CONTRIBUTING.html#pull-request-description
 -->
 
 ## Problem and scope
@@ -17,9 +17,11 @@ Related Issue:
 ## Coverage
 
 <!--
-Families, build targets, platforms and KV formats this change covers, and each exclusion with its
-reason. Say whether the change is lossless or an opt-in lossy mode, and whether it changes a default:
-https://github.com/iamwavecut/ninfer-all/blob/master/CONTRIBUTING.md#engineering-rules
+Which model families, variants, GPU architectures, platforms and KV formats use this mechanism?
+Where does the change cover them, including separate implementations? Explain any capability or
+geometry constraints. Distinguish untested configurations from exclusions. State whether the change
+is lossless or an opt-in lossy mode and whether it changes a default.
+https://iamwavecut.github.io/ninfer-all/CONTRIBUTING.html#engineering-rules
 -->
 
 ## Verification

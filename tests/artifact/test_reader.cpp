@@ -14,6 +14,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -70,6 +71,41 @@ void file_set_and_bindings() {
             "selected parent deduplication or residency failed");
 }
 
+// An object in column tiles keeps no row together, so it binds only for a model whose products
+// read the tiles (Binder::read_column_tiles): any other would read other values as its rows.
+void column_tiles_binding() {
+    Fixture fixture;
+    fixture.payload.resize(1280 + 1088);
+    fixture.root["objects"][3] = {{"id", "tiles"},
+                                  {"kind", "tensor"},
+                                  {"shape", {64, 32}},
+                                  {"format", "gguf_mxfp4"},
+                                  {"layout", "column_tiles_m64_v1"},
+                                  {"offset", 1280},
+                                  {"bytes", 1088}};
+    fixture.root["files"][2]["payload_bytes"] = 1088;
+    fixture.root["bindings"]["tiles"]         = {{"object", "tiles"}};
+    fixture.write();
+    Reader reader(fixture.entry);
+    const ObjectHandle object = reader.find("tiles");
+    const ObjectSelection whole{.rows = {{0, 64}}, .columns = {{0, 32}}};
+    {
+        Binder binder(reader);
+        rejects([&] { (void)binder.parameter("tiles", {64, 32}); },
+                "a model that reads rows bound column tiles");
+        rejects([&] { (void)binder.select_device(object, whole, 0); },
+                "a model that reads rows selected column tiles");
+        (void)binder.parameter("matrix", {2, 130});
+    }
+    Binder binder(reader);
+    binder.read_column_tiles("tiles");
+    require(binder.parameter("tiles", {64, 32}).binding.parts[0].object == object &&
+                binder.geometry(binder.select_device(object, whole, 0)).layout ==
+                    QuantLayout::ColumnTiles,
+            "a model that reads column tiles could not bind them");
+    rejects([&] { binder.read_column_tiles("absent"); }, "an absent parameter took column tiles");
+}
+
 void geometry_and_views() {
     const std::array<std::uint16_t, 12> direct_words{
         0, 0x8000, 0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0, 0x40e0, 0x4100, 0x4110, 0x4120};
@@ -121,8 +157,23 @@ void geometry_and_views() {
     WeightView fp8_rows{{128, 64}, {{&fp8_parent, 0, 128 * 64}}};
     require(weight_row_planes(fp8_rows.parts.front()).scales == fp8.data() + 16384,
             "FP8 view recomputed the parent scale base");
+    // The dense ABI still refuses a row-scaled FP8 submatrix: the dense FP8 consumer addresses
+    // scales as a complete parent.
     rejects<std::invalid_argument>([&] { (void)native_weight(fp8_rows); },
                                    "complete-parent ABI accepted an FP8 submatrix");
+    // The native MoE expert bank is the supported consumer of a row-range slice: the codes and the
+    // per-row scales address the range exactly (code row 64 bytes, scale row 2 bytes).
+    const auto fp8_bank_head = native_weight(fp8_rows, 0.0F, /*expert_bank=*/true);
+    const WeightView fp8_tail{{128, 64}, {{&fp8_parent, 128 * 64, 256 * 64}}};
+    const auto fp8_bank_tail = native_weight(fp8_tail, 0.0F, /*expert_bank=*/true);
+    require(fp8_bank_head.qdata == fp8.data() &&
+                fp8_bank_head.scales == fp8.data() + 16384 &&
+                fp8_bank_tail.qdata == fp8.data() + 128 * 64 &&
+                fp8_bank_tail.scales == fp8.data() + 16384 + 128 * 2 &&
+                fp8_bank_head.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                fp8_bank_head.layout == QuantLayout::RowScale &&
+                fp8_bank_tail.n == 128 && fp8_bank_tail.k == 64,
+            "expert-bank FP8 slice lost its code or per-row scale plane");
 
     std::array<std::byte, 486> interleaved{};
     WeightParent row_parent{weight_geometry(QType::FP8_E4M3FN_ROW_FP16,
@@ -160,6 +211,10 @@ void geometry_and_views() {
     require(query.weight_scale_divisor == 2 && query.input_scale_divisor == 3 &&
                 context.input_scale_divisor == 4 && nv_parent.weight_scale_divisor == 2,
             "per-use native parameters changed the parent");
+    // expert_bank does not relax NVFP4: its swizzled 128-row tiles do not decompose over a slice.
+    const WeightView nv_slice{{64, 64}, {{&nv_parent, 0, 64 * 64}}};
+    rejects<std::invalid_argument>([&] { (void)native_weight(nv_slice, 0.0F, true); },
+                                   "expert_bank relaxed the NVFP4 complete-parent ABI");
 }
 
 // A load reads host-kept objects with several threads on one direct handle, and an artifact may
@@ -183,6 +238,13 @@ void concurrent_direct_reads() {
         require(out.good(), "direct read fixture was not written");
     }
     const InputFile file(path);
+    alignas(kPayloadAlignment) std::array<std::byte, kPayloadAlignment> page;
+    rejects([&] { (void)file.read_upload(1, page); }, "unaligned resident offset accepted");
+    rejects([&] { (void)file.read_upload(0, std::span(page).subspan(1)); },
+            "unaligned resident buffer accepted");
+    require(file.read_upload(0, {}) == 0, "empty upload read returned data");
+    require(file.read_upload((kPieces + 1) * kPieceBytes, page) == 0,
+            "upload read returned bytes past EOF");
     std::atomic<std::size_t> next{0};
     std::mutex mutex;
     std::exception_ptr failure;
@@ -200,7 +262,10 @@ void concurrent_direct_reads() {
                 for (std::size_t index; (index = next++) < kRounds * (kPieces + 1);) {
                     const auto begin    = index % (kPieces + 1) * kPieceBytes;
                     const auto expected = std::min(kPieceBytes, bytes.size() - begin);
-                    const auto received = file.read_direct(begin, {staging.get(), kPieceBytes});
+                    const std::span<std::byte> block(staging.get(), kPieceBytes);
+                    const auto received = index / (kPieces + 1) % 2 == 0
+                                              ? file.read_direct(begin, block)
+                                              : file.read_upload(begin, block);
                     require(received == expected &&
                                 std::memcmp(staging.get(), bytes.data() + begin, expected) == 0,
                             "a concurrent direct read returned other bytes");
@@ -320,6 +385,50 @@ void invalid_directories() {
 #endif
 }
 
+// Readers of the same directory bytes share one parse, and edited bytes are parsed again.
+void parsed_directory_reuse() {
+    Fixture fixture;
+    fixture.root["metadata"]["name"] = "concurrent first open";
+    fixture.write(true);
+    std::array<std::future<Reader>, 4> opens;
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    for (auto& open : opens) {
+        open = std::async(std::launch::async, [&, ready] {
+            ready.get();
+            return Reader(fixture.entry);
+        });
+    }
+    start.set_value();
+    const Reader first = opens.front().get();
+    for (std::size_t i = 1; i < opens.size(); ++i) {
+        const Reader other = opens[i].get();
+        require(&other.directory() == &first.directory(),
+                "simultaneous opens parsed separate directories");
+    }
+
+    // Only the header ID changes. A hit must still read and validate the current file.
+    {
+        std::fstream file(fixture.entry, std::ios::binary | std::ios::in | std::ios::out);
+        file.exceptions(std::ios::badbit | std::ios::failbit);
+        file.seekp(16);
+        file.put('Z');
+    }
+    const Reader changed_id(fixture.entry);
+    require(changed_id.artifact_id() != first.artifact_id() &&
+                &changed_id.directory() == &first.directory(),
+            "a directory hit reused the file identity");
+    Json root                                            = fixture.root;
+    root["components"]["vision"]["config"]["model_type"] = "edited";
+    fixture.write(true, root.dump());
+    const Reader edited(fixture.entry);
+    require(&edited.directory() != &first.directory() &&
+                edited.directory().component("vision").config.at("model_type") == "edited",
+            "edited directory served from the kept parse");
+    require(first.directory().component("vision").config.at("model_type") == "unused",
+            "an open Reader's directory changed");
+}
+
 // An overlay's components replace the base's of the same names with their bindings and uses, its
 // objects read from its own file after the base's payload, and the identity covers both files.
 void overlays() {
@@ -376,7 +485,13 @@ void overlays() {
     require(merged.artifact_id() != plain.artifact_id() &&
                 merged.artifact_id() == Reader(base.entry, layers).artifact_id(),
             "overlay identity is not distinct and deterministic");
+    require(merged.base_artifact_id() == plain.artifact_id() &&
+                plain.base_artifact_id() == plain.artifact_id(),
+            "an overlay changed the identity of its base artifact");
     require(merged.file_bytes() > plain.file_bytes(), "overlay file bytes not counted");
+    require(!Reader(base.entry).directory().components.contains("loop") &&
+                !plain.directory().components.contains("loop"),
+            "an overlay merged into the shared base directory");
 
     rejects([&] { Reader alone(overlay.entry); }, "overlay opened as an artifact");
     const std::vector<std::filesystem::path> artifact{base.entry};
@@ -407,10 +522,12 @@ void overlays() {
 int main(int argc, char** argv) {
     try {
         file_set_and_bindings();
+        column_tiles_binding();
         geometry_and_views();
         concurrent_direct_reads();
         direct_reads_without_o_direct();
         invalid_directories();
+        parsed_directory_reuse();
         overlays();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {

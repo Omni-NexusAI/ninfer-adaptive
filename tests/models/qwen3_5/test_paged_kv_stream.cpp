@@ -270,11 +270,17 @@ bool run_and_compare_step(DeviceContext& device, KvPoolRig& res, KvPoolRig& str,
     const int route =
         ops::causal_softmax_attention_route_family(kGeom, sv.storage, envelope, 1, width);
     if (append_only && route == 2) {
-        ops::causal_softmax_attention_append(k, v, pos, Tensor{}, res.table_row(), kGeom, rv,
-                                             envelope, device.stream);
+        {
+            auto scope = work.scope();
+            ops::causal_softmax_attention_append(k, v, pos, Tensor{}, res.table_row(), kGeom, rv,
+                                                 envelope, work, device.stream);
+        }
         str.kv_stream->sync_writebacks(device.stream);
-        ops::causal_softmax_attention_append(k, v, pos, Tensor{}, str.table_row(), kGeom, sv,
-                                             envelope, device.stream);
+        {
+            auto scope = work.scope();
+            ops::causal_softmax_attention_append(k, v, pos, Tensor{}, str.table_row(), kGeom, sv,
+                                                 envelope, work, device.stream);
+        }
         str.kv_stream->record_append_only_call();
         nt::cuda_synchronize(device.stream);
         return true;

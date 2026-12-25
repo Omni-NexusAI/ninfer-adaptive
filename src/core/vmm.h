@@ -19,6 +19,11 @@ namespace vmm {
 
 void check(CUresult result, const char* expression);
 
+// check() of a call that takes device memory: DeviceMemoryExhausted (core/device_buffer.h) when the
+// device lacks it. cuMemCreate need not be the one that says so: a driver may accept a piece past
+// what the device has free and refuse its mapping or the access to it.
+void check_device_allocation(CUresult result, const char* expression);
+
 void ensure_driver_initialized();
 
 // Whether `device` supports cuMemCreate/cuMemMap. Pools and suspendable regions refuse to start on

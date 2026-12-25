@@ -211,7 +211,8 @@ struct QueryArgs {
 // layer (FP32 [T][kv_heads * 4] each, `taps_stride` apart; null: none); then K clipped to an L2
 // norm of qk_clip and V RMS-normed without a weight (eps), as F16 into cache slot `slot % ring`
 // (ring 0: slot) of the row's sequence, slot its physical position. Cache element
-// (d, slot, head, sequence) at base + sequence * seq_stride + head * head_stride + slot * 128 + d.
+// (d, slot, head, sequence) at base + sequence * seq_stride + head * head_stride +
+// slot * slot_stride + d.
 // With `keep` the rows' raw K and V also go into their history slots (a decode or verification
 // call; a prompt chunk keeps them afterwards with keep_history).
 struct KvArgs {
@@ -229,10 +230,10 @@ struct KvArgs {
     float qk_clip = 0, eps = 1e-6f;
     __half* k_cache = nullptr;
     __half* v_cache = nullptr;
-    std::int64_t seq_stride = 0, head_stride = 0;
+    std::int64_t seq_stride = 0, head_stride = 0, slot_stride = 128;
     int ring = 0;
-    // Row t's values land at slot t (head_stride t wide): a quantized visit's staging scratch,
-    // which kv_store then reads; without it, slot `position % ring` (ring 0: position).
+    // Row t's values land at slot t: a quantized visit's staging scratch, which kv_store then
+    // reads, or a sealed one's; without it, slot `position % ring` (ring 0: position).
     bool row_slots = false;
     // MXFP8 planes (kv_codec.cuh; a full visit of an mxfp8 run): the rows are encoded into them
     // at slot `position`, and k_cache / v_cache are unused.
@@ -427,10 +428,6 @@ void situ_matrix(const float* gu, std::int64_t stride, int pairs, int width,
                  const float* pair_scale, float gate_cap, float up_cap,
                  const ops::gguf::MoeMatrixActivation& plan, const ops::gguf::MoeRouting& routing,
                  void* out, cudaStream_t stream);
-
-// Rows ids[0, rows) of a BF16 table [*][k] as FP32 rows `out_stride` apart, exactly.
-void bf16_rows_f32(const __nv_bfloat16* table, int k, const std::int32_t* ids, int rows,
-                   float* out, std::int64_t out_stride, cudaStream_t stream);
 
 // out = bf16(cap tanh(in / cap)) for `n` logits.
 void softcap_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, float cap,

@@ -114,17 +114,21 @@ std::string Model::artifact_hex() const {
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, DeviceContext& device,
                                   const StartupObserver* observer,
-                                  const artifact::MaterializeOptions& materialize) {
-    auto reader    = std::make_shared<const artifact::Reader>(path);
+                                  const artifact::MaterializeOptions& materialize,
+                                  artifact::WeightValues weights) {
+    auto reader = std::make_shared<const artifact::Reader>(
+        path, std::span<const std::filesystem::path>{}, weights);
     auto model     = std::unique_ptr<Model>(new Model());
     model->config_ = read_config(*reader, path);
     artifact::Binder binder(*reader);
     Bindings b(binder);
     const Ids ids = bind(b, model->config_);
     // Every weight sits on rank 0, the target's head device: the A8/A4 permissions a stored
-    // weight carries hold only where that device runs the 120a code.
+    // weight carries hold only where that device runs the 120a code. The standalone drafter has
+    // no --ada-fp8 knob of its own; it never admits the sm_89 A8 routes.
     const std::array tiers{ops::device_tier(device.rank(0).device)};
-    qwen3_5::loading::apply_rank_policies(b, tiers);
+    const std::array ccs{ops::device_compute_capability(device.rank(0).device)};
+    qwen3_5::loading::apply_rank_policies(b, tiers, ccs, false);
     auto pending    = std::move(b.weights);
     auto plan       = std::move(binder).finish();
     model->backing_ = artifact::materialize(

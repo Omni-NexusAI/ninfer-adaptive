@@ -15,11 +15,34 @@ namespace ninfer::ops::gguf {
 // The block type's id in a GGUF tensor directory (ggml_type); its values are in ggml_bridge.h.
 enum class GgmlType : int;
 
+// One projection of every expert: expert e's `rows` rows of `k` values start at experts[e].
+struct MoeTable {
+    const void* const* experts = nullptr; // device array [experts]
+    std::int64_t row_bytes     = 0;
+    int rows                   = 0;
+    int k                      = 0;
+    bool aligned16             = false; // every expert's base pointer is 16-byte aligned
+    // The engine's permission for NVFP4 activations in the matrix products (moe_matrix_fp4).
+    bool a4 = false;
+};
+
+// Whether a dense matrix product of `columns` columns with weights of `type` takes an activation
+// with one scale per 128 values (set_matrix_shared_scales) on the current device: more than 64
+// columns (narrower tiles gain nothing), the integer tensor cores of Turing and newer, every block
+// type but Q2_K, IQ1_M, MXFP4 and NVFP4. Products share an activation where this and their
+// matrix_activation_layout() agree.
+[[nodiscard]] bool matrix_shares_scales(GgmlType type, int columns);
+
 enum class Epilogue : int {
     Store,       // out = y
     Accumulate,  // out = out + y
     GateProduct, // out = act(gate) * y, gate read from a float plane
 };
+
+// The most columns of the vector kernel's wide form (every type but PTQ1_0): past eight
+// (kMaxVectorColumns), each warp takes its rows' columns eight at a time, every column with the
+// bits of a call of up to eight columns, the weight read once.
+inline constexpr int kWideVectorColumns = 64;
 
 // The activation a gated product applies to its gate: SiLU (SwiGLU) or tanh-approximated GELU
 // (GeGLU, Gemma 4).
@@ -82,8 +105,12 @@ struct MoeDecodeUpArgs {
     const std::int8_t* qs          = nullptr;
     const half2* ds                = nullptr;
     const int* qsum                = nullptr;
+    // Grouped (instead of records or ids): slot y below *routed.active_count serves the pairs of
+    // expert routed.active[y].
+    MoeRouting routed;
     // When given, the middles are also quantized for the down kernel (transposed when its decoder
-    // reads them so): [slots][rows], and [slots][rows / 32] (d, sum) and integer sums. Requires
+    // reads them so): [slots][rows], and [slots][rows / 32] (d, sum) and integer sums (the last
+    // only when given). Requires
     // rows to be whole groups of 32 and `group_done`, a count per slot and group [slots][rows / 32]
     // that is zero before the launch and left zero after it.
     std::int8_t* middle_qs         = nullptr;
@@ -91,8 +118,8 @@ struct MoeDecodeUpArgs {
     int* middle_qsum               = nullptr;
     bool middle_transposed         = false;
     unsigned int* group_done       = nullptr;
-    // Scanning `ids`, a block row also lists its slot in `write_records` as `record_source`: the
-    // first stage (0) every slot, the second (1) the slots it serves.
+    // Scanning `ids` or grouped, a block row also lists its slot in `write_records` as
+    // `record_source`: the first stage (0) every slot, the second (1) the slots it serves.
     MoeDecodeRecord* write_records = nullptr;
     int record_source              = 1;
     // FP32 [experts][3] by expert id when given, NVFP4 matrices only: the gate and up sums are

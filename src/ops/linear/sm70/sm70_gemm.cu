@@ -1,9 +1,8 @@
 #include "ops/linear/sm70/sm70_gemm.h"
 
 #include "core/device_launch.h"
+#include "ops/common/cublas_call.h"
 #include "ops/linear/sm70/sm70_bf16_f16.cuh"
-
-#include <cublas_v2.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -21,29 +20,6 @@ void check_blas(cublasStatus_t status, const char* what) {
         throw std::runtime_error(std::string("sm70 GEMM: cuBLAS failure in ") + what + ": " +
                                  std::to_string(static_cast<int>(status)));
     }
-}
-
-// One handle per device, created on first use and kept for the process; the stream is set per call
-// because the handle is shared. The first use can be inside a CUDA graph capture (a verify graph of
-// several requests reaches the cuBLAS widths before any prefill has run); cublasCreate allocates,
-// which relaxed capture mode lets this thread do without invalidating the capture.
-cublasHandle_t handle_for_current_device() {
-    static constexpr int kMaxDevices = 8;
-    static cublasHandle_t handles[kMaxDevices]{};
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= kMaxDevices) {
-        throw std::runtime_error("sm70 GEMM: device index out of range");
-    }
-    if (!handles[device]) {
-        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-        CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-        const cublasStatus_t created = cublasCreate(&handles[device]);
-        CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-        check_blas(created, "cublasCreate");
-        check_blas(cublasSetMathMode(handles[device], CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
-    }
-    return handles[device];
 }
 
 __device__ __forceinline__ float saturate_f16(float value) {
@@ -83,6 +59,28 @@ __global__ void convert_activation_tail_kernel(const __nv_bfloat16* __restrict__
     out[i] = __float2half_rn(saturate_f16(__bfloat162float(x[i])));
     flag_beyond(columns, i, k, static_cast<unsigned>(reinterpret_cast<const std::uint16_t*>(x)[i]),
                 0);
+}
+
+// out [tokens][ldc] += what saturation took from the flagged columns. Every block scans the flags
+// and leaves where none is set, the usual case.
+__global__ void __launch_bounds__(256)
+    add_saturated_kernel(const __half* __restrict__ weights, Saturation saturation,
+                         std::int32_t rows, std::int32_t tokens, float* __restrict__ out,
+                         std::int64_t ldc) {
+    int flagged = 0;
+    for (std::int32_t t = static_cast<std::int32_t>(threadIdx.x); t < tokens;
+         t += static_cast<std::int32_t>(blockDim.x)) {
+        flagged |= saturation.columns[t] != 0u ? 1 : 0;
+    }
+    if (__syncthreads_or(flagged) == 0) { return; }
+    const std::int32_t r = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= rows) { return; }
+    for (std::int32_t t = 0; t < tokens; ++t) {
+        if (saturation.columns[t] == 0u) { continue; }
+        out[t * ldc + r] +=
+            saturated_part(weights + static_cast<std::size_t>(r) * saturation.k,
+                           saturation.x + static_cast<std::size_t>(t) * saturation.k, saturation.k);
+    }
 }
 
 } // namespace
@@ -149,16 +147,35 @@ void convert_activation(const __nv_bfloat16* x, std::int32_t k, std::int32_t tok
 
 void gemm(const __half* w, std::int32_t rows, std::int32_t k, const __half* x, std::int32_t tokens,
           float* out, std::int64_t ldc, cudaStream_t stream) {
-    cublasHandle_t blas = handle_for_current_device();
-    check_blas(cublasSetStream(blas, stream), "cublasSetStream");
+    const CublasCall blas(stream);
     const float alpha = 1.0f;
     const float beta  = 0.0f;
     // Column-major view: the weight slab is K x rows (lda K), the activations K x tokens (ldb K)
     // and the output rows x tokens (ldc), so C = A^T B.
-    check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, k, &alpha, w, CUDA_R_16F,
-                            k, x, CUDA_R_16F, k, &beta, out, CUDA_R_32F, static_cast<int>(ldc),
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+    check_blas(cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, k, &alpha, w,
+                            CUDA_R_16F, k, x, CUDA_R_16F, k, &beta, out, CUDA_R_32F,
+                            static_cast<int>(ldc), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                "cublasGemmEx");
+}
+
+std::size_t bf16_product_bytes(std::int32_t rows, std::int32_t k, std::int32_t tokens) {
+    return activation_bytes(k, tokens) + activation_bytes(k, rows);
+}
+
+void bf16_product(const __nv_bfloat16* w, std::int32_t rows, std::int32_t k, const __nv_bfloat16* x,
+                  std::int32_t tokens, float* out, std::int64_t ldc, void* scratch,
+                  cudaStream_t stream) {
+    auto* const x16 = static_cast<__half*>(scratch);
+    auto* const w16 =
+        reinterpret_cast<__half*>(static_cast<std::byte*>(scratch) + activation_bytes(k, tokens));
+    convert_activation(x, k, tokens, x16, stream);
+    convert_activation(w, k, rows, w16, stream);
+    gemm(w16, rows, k, x16, tokens, out, ldc, stream);
+    constexpr std::int32_t kThreads = 256;
+    add_saturated_kernel<<<static_cast<unsigned>((rows + kThreads - 1) / kThreads), kThreads, 0,
+                           stream>>>(w16, Saturation{x, beyond_columns(x16, k, tokens), k}, rows,
+                                     tokens, out, ldc);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops::detail::sm70

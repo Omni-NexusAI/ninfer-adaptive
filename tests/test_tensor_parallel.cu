@@ -30,6 +30,7 @@
 // every device is synchronized before the exchange runs.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/tensor_parallel.h"
 #include "cuda_availability.h"
 
@@ -450,16 +451,13 @@ int run_pieces(std::size_t ranks, int devices, std::span<const std::int64_t> wid
                     const ninfer::TensorParallelPiece piece{.index = index, .offset = offset};
                     for (std::size_t r = 0; r < ranks; ++r) {
                         CUDA_CHECK(cudaSetDevice(ids[r]));
-                        const cudaStream_t side = exchange.side_stream(r);
-                        CUDA_CHECK(cudaEventRecord(exchange.piece_ready(r, index),
-                                                   ctx.rank(r).stream));
-                        CUDA_CHECK(cudaStreamWaitEvent(side, exchange.piece_ready(r, index), 0));
-                        exchange.publish(r, slot,
-                                         r < contributors[round]
-                                             ? static_cast<std::size_t>(count) * sizeof(float)
-                                             : 0,
-                                         replica[r] + offset, side, TensorParallelSum::AddBf16,
-                                         piece);
+                        exchange.publish_piece(r, slot,
+                                               r < contributors[round]
+                                                   ? static_cast<std::size_t>(count) * sizeof(float)
+                                                   : 0,
+                                               replica[r] + offset, ctx.rank(r).stream,
+                                               TensorParallelSum::AddBf16, piece,
+                                               TensorParallelPartials::Fp32);
                     }
                     for (std::size_t r = 0; r < ranks; ++r) {
                         exchange.reduce(r, slot, replica[r] + offset, count, contributors[round],
@@ -920,6 +918,26 @@ int run_bandwidth(int devices) {
     return failures;
 }
 
+// An exchange whose slots outgrow the card is refused as DeviceMemoryExhausted, which a load that
+// chose its own drafts takes as the cue to load again without them.
+int run_exhausted() {
+    std::size_t free  = 0;
+    std::size_t total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    const int ids[2] = {0, 0};
+    ninfer::DeviceContext ctx(std::span<const int>(ids, 2));
+    bool exhausted = false;
+    try {
+        ninfer::TensorParallelExchange exchange(
+            ctx, {.slot_bytes = total + (1ULL << 30), .transport = TensorParallelTransport::Host});
+    } catch (const ninfer::DeviceMemoryExhausted&) {
+        exhausted = true;
+    }
+    int failures = expect(exhausted, "an exchange past the card is DeviceMemoryExhausted");
+    failures += expect(cudaGetLastError() == cudaSuccess, "the refusal leaves no last error");
+    return failures;
+}
+
 int run() {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
@@ -980,6 +998,7 @@ int run() {
         failures += run_mixed(devices, rng);
         failures += run_wrap(devices, rng);
     }
+    failures += run_exhausted();
     if (failures != 0) { return 1; }
     std::cout << "tensor-parallel exchange holds\n";
     return 0;

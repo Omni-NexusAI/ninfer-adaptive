@@ -217,7 +217,7 @@ void ple(Context& c, int layer, const fs::path& rows_file) {
     Device d_rows(staged), d_emb(static_cast<std::size_t>(kH) * c.tokens * 2);
     Tensor t_rows(d_rows.buffer.p, DType::U8, {320, static_cast<std::int32_t>(ids.size())});
     Tensor emb(d_emb.buffer.p, DType::BF16, {kH, c.tokens});
-    ops::ngram_embed_rows(t_rows, ops::NgramRowFormat::Bf16, 16, emb, c.device.stream);
+    ops::ngram_embed_rows(t_rows, QType::BF16, 16, emb, c.device.stream);
     Device d_key(static_cast<std::size_t>(kWidth) * c.tokens * 2), d_value(static_cast<std::size_t>(kH) * c.tokens * 2);
     Tensor key(d_key.buffer.p, DType::BF16, {kWidth, c.tokens}), value(d_value.buffer.p, DType::BF16, {kH, c.tokens});
     project(c, p + "key_proj.weight", emb, key, kWidth, kH);
@@ -351,7 +351,7 @@ void moe(Context& c, int layer, const Tensor& m, Tensor& y) {
         ids(static_cast<std::size_t>(10) * T * 4), weights(static_cast<std::size_t>(10) * T * 4), shared(static_cast<std::size_t>(T) * 4);
     Tensor t_router(router.buffer.p, DType::BF16, {kH, 512}), t_sg(shared_gate.buffer.p, DType::BF16, {kH}),
         t_ids(ids.buffer.p, DType::I32, {10, T}), t_w(weights.buffer.p, DType::FP32, {10, T}), t_shared(shared.buffer.p, DType::FP32, {T});
-    WorkspaceArena route_ws(ops::moe_route_workspace_bytes(T, 512));
+    WorkspaceArena route_ws(ops::moe_route_workspace_bytes(T, 512, kH));
     ops::moe_route(m, t_router, t_sg, route_ws, t_ids, t_w, t_shared, c.device.stream);
     Device gate_up(c.ckpt.bytes(p + "experts.gate_up_proj")), down(c.ckpt.bytes(p + "experts.down_proj"));
     auto sgu = c.ckpt.bytes(p + "shared_expert.gate_proj.weight");

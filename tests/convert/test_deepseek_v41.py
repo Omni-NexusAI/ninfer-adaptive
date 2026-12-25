@@ -10,7 +10,7 @@ import pytest
 from tools.convert import deepseek_v41
 from tools.convert.sources.gguf import TYPE_BF16, TYPE_F32, GGUFFile, write_gguf
 
-TYPE_Q8_0, TYPE_Q5_K, TYPE_IQ4_NL, TYPE_I32, TYPE_I64, TYPE_MXFP4 = 8, 13, 20, 26, 27, 39
+TYPE_Q4_0, TYPE_Q8_0, TYPE_Q5_K, TYPE_IQ4_NL, TYPE_I32, TYPE_I64, TYPE_MXFP4 = 2, 8, 13, 20, 26, 27, 39
 
 HIDDEN, VOCAB, HEADS, HEAD_DIM, ROPE = 256, 512, 2, 64, 16
 Q_RANK, O_RANK, GROUPS = 64, 32, 2
@@ -102,10 +102,11 @@ def _blocks(generator, rows, columns, block_values, block_bytes, scale_bytes=2):
     return blocks.reshape(rows, -1)
 
 
-def _release(tmp_path, kv=None, offsets=None, ratios=RATIOS):
+def _release(tmp_path, kv=None, offsets=None, ratios=RATIOS, mixed=False):
     """A three-block DeepSeek-V4.1 release (window-only, ratio 2, ratio 1; Engram in block 0): the
     HF text files, a GGUF split in two shards and the Engram GGUF. `ratios` gives other blocks
-    (their GGUF metadata from `kv`)."""
+    (their GGUF metadata from `kv`); `mixed` stores the experts' up matrices in Q4_0 beside Q8_0
+    gates."""
 
     hf = tmp_path / "hf"
     hf.mkdir()
@@ -185,10 +186,15 @@ def _release(tmp_path, kv=None, offsets=None, ratios=RATIOS):
         vector(g + "exp_probs_b.bias", (EXPERTS,), shard=shard)
         for bank, rows, k in (("gate", WIDTH, HIDDEN), ("up", WIDTH, HIDDEN),
                               ("down", HIDDEN, WIDTH)):
-            put(g + f"ffn_{bank}_exps.weight", (EXPERTS, rows, k), TYPE_Q8_0,
-                _blocks(generator, EXPERTS * rows, k, 32, 34), shard)
+            up = mixed and bank == "up"
+            put(g + f"ffn_{bank}_exps.weight", (EXPERTS, rows, k), TYPE_Q4_0 if up else TYPE_Q8_0,
+                _blocks(generator, EXPERTS * rows, k, 32, 18 if up else 34), shard)
         q8(g + "ffn_gate_shexp.weight", WIDTH, HIDDEN, shard)
-        q8(g + "ffn_up_shexp.weight", WIDTH, HIDDEN, shard)
+        if mixed:
+            put(g + "ffn_up_shexp.weight", (WIDTH, HIDDEN), TYPE_Q4_0,
+                _blocks(generator, WIDTH, HIDDEN, 32, 18), shard)
+        else:
+            q8(g + "ffn_up_shexp.weight", WIDTH, HIDDEN, shard)
         q8(g + "ffn_down_shexp.weight", HIDDEN, WIDTH, shard)
         if i in ENGRAM_LAYERS:
             q8(g + "engram_wkv.weight", (HC + 1) * HIDDEN, columns * ENGRAM_DIM, shard)
@@ -357,7 +363,7 @@ def _bias_vl(tmp_path, layers=3):
 
 
 def _convert(tmp_path, hf, first, table, components=("text", "engram"), drafter=None,
-             mmproj=None, bias_vl=None, resource_overrides=None):
+             mmproj=None, bias_vl=None, resource_overrides=None, edit=None):
     from tools.convert.pipeline import convert
     from tools.convert.recipe import Recipe
     from tools.convert.sources.safetensors import SafetensorsSource
@@ -373,9 +379,10 @@ def _convert(tmp_path, hf, first, table, components=("text", "engram"), drafter=
                       else deepseek_v41.GGUFShards(drafter))
         vision = GGUFFile(mmproj) if mmproj else None
         bias = SafetensorsSource(bias_vl) if bias_vl else None
+        edited = SafetensorsSource(edit) if edit else None
         model = deepseek_v41.build_model(base, gguf, components=components, dspark=dspark,
                                          vision=vision, bias_vl=bias,
-                                         resource_overrides=resource_overrides)
+                                         resource_overrides=resource_overrides, edit=edited)
         recipe = Recipe(model)
         sources = ({"base": base, "engram": engram} | ({"gguf": gguf} if gguf else {})
                    | ({"dspark": dspark} if dspark else {}))
@@ -386,6 +393,8 @@ def _convert(tmp_path, hf, first, table, components=("text", "engram"), drafter=
                 source.__exit__(None, None, None)
         if bias is not None:
             bias.close()
+        if edited is not None:
+            edited.close()
     return output
 
 
@@ -487,6 +496,21 @@ def test_the_artifact_keeps_the_gguf_rows_and_the_engram_table(tmp_path):
             stored["engram_token_map.weight"].tobytes()
         assert artifact.read_object(resources["chat_template.jinja"]) == \
             (deepseek_v41.DEFAULT_RESOURCES / "chat_template.jinja").read_bytes()
+
+
+def test_gate_and_up_in_different_formats_are_banks_and_matrices_of_their_own(tmp_path):
+    from tools.artifact.reader import Artifact
+
+    hf, first, table, stored = _release(tmp_path, mixed=True)
+    with Artifact(_convert(tmp_path, hf, first, table)) as artifact:
+        bindings = artifact.directory.bindings
+        for layer in range(3):
+            g, p = f"blk.{layer}.ffn_", f"text/layers/{layer}/moe/"
+            assert p + "gate_up" not in bindings
+            for name, tensor in (("gate", "gate_exps"), ("up", "up_exps"),
+                                 ("shared_gate", "gate_shexp"), ("shared_up", "up_shexp")):
+                assert (artifact.read_object(bindings[p + name]["object"])
+                        == stored[g + tensor + ".weight"].tobytes())
 
 
 def test_the_model_and_its_table_convert_apart(tmp_path):
@@ -599,10 +623,113 @@ def test_the_drafter_keeps_its_blocks(tmp_path):
                               stored["conf_proj.weight"].reshape(-1))
 
 
-def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
+EDIT_SHAPES = {"attn.wo_b": (HIDDEN, GROUPS * O_RANK), "ffn.shared_experts.w2": (HIDDEN, WIDTH)}
+
+
+def _e4m3(codes):
+    """FP8 E4M3FN codes (finite) decoded bit by bit: sign, 4 exponent bits of bias 7, 3 mantissa
+    bits; exponent 0 is subnormal."""
+
+    codes = codes.astype(np.int64)
+    exponent, mantissa = (codes >> 3) & 15, codes & 7
+    magnitude = np.where(exponent == 0, mantissa / 8.0 * 2.0 ** -6,
+                         (1 + mantissa / 8.0) * 2.0 ** (exponent - 7))
+    return np.where(codes >> 7, -magnitude, magnitude)
+
+
+def _edit(tmp_path, layers):
+    """An edit of the release (OpenUncensored's): each block's attention output and shared-expert
+    down projection as FP8 E4M3 codes with an E8M0 exponent per 32 x 32 block, as fetch_tensors
+    writes them; with the FP32 values they hold."""
+
+    from tools.convert.fetch_tensors import write_safetensors
+
+    generator = np.random.default_rng(53)
+    tensors, values = {}, {}
+    for i in layers:
+        for role, (n, k) in EDIT_SHAPES.items():
+            codes = generator.integers(0, 256, size=(n, k), dtype=np.uint8)
+            codes[(codes & 0x7F) == 0x7F] ^= 1  # NaN codes become the largest finite ones
+            exponents = generator.integers(112, 132, size=(n // 32, k // 32), dtype=np.uint8)
+            stem = f"layers.{i}.{role}"
+            tensors[stem + ".weight"] = ({"dtype": "F8_E4M3", "shape": [n, k]}, codes.tobytes())
+            tensors[stem + ".scale"] = ({"dtype": "F8_E8M0", "shape": [n // 32, k // 32]},
+                                        exponents.tobytes())
+            scales = 2.0 ** (np.repeat(np.repeat(exponents, 32, 0), 32, 1).astype(np.int64) - 127)
+            values[stem] = (_e4m3(codes) * scales).astype(np.float32)
+    path = tmp_path / "edit.safetensors"
+    write_safetensors(path, tensors, {})
+    return path, values
+
+
+def test_an_edit_replaces_the_matrices_it_names(tmp_path):
+    from tools.artifact.reader import Artifact
+    from tools.convert.gguf_blocks import dequantize_q8_0, quantize_q8_0
+
+    hf, first, table, stored = _release(tmp_path)
+    drafter, drafted = _drafter(tmp_path)
+    edit, values = _edit(tmp_path, layers=(0, 2))
+    output = _convert(tmp_path, hf, first, table, ("text", "engram", "dspark"), drafter,
+                      edit=edit)
+    with Artifact(output) as artifact:
+        bindings = artifact.directory.bindings
+
+        def stored_bytes(name):
+            return artifact.read_object(bindings[name]["object"])
+
+        for i in (0, 2):
+            for name, stem in ((f"text/layers/{i}/attention/output_b", f"layers.{i}.attn.wo_b"),
+                               (f"text/layers/{i}/moe/shared_down",
+                                f"layers.{i}.ffn.shared_experts.w2")):
+                # ggml's Q8_0 rows of the decoded values, within Q8_0's rounding of them.
+                blocks = quantize_q8_0(values[stem])
+                assert stored_bytes(name) == blocks.tobytes()
+                assert artifact.by_id[bindings[name]["object"]].format == "gguf_q8_0"
+                error = dequantize_q8_0(blocks) - values[stem]
+                assert np.linalg.norm(error) < 0.02 * np.linalg.norm(values[stem])
+        # The block without an edit and the drafter's blocks of the same GGUF names keep theirs.
+        assert stored_bytes("text/layers/1/attention/output_b") == \
+            stored["blk.1.attn_output_b.weight"].tobytes()
+        assert stored_bytes("text/layers/1/moe/shared_down") == \
+            stored["blk.1.ffn_down_shexp.weight"].tobytes()
+        assert stored_bytes("dspark/layers/0/attention/output_b") == \
+            drafted["blk.0.attn_output_b.weight"].tobytes()
+        assert stored_bytes("dspark/layers/0/moe/shared_down") == \
+            drafted["blk.0.ffn_down_shexp.weight"].tobytes()
+
+
+@pytest.mark.parametrize("entries, match", [
+    # A matrix the edit may not replace, a block the model lacks, a weight without its scale.
+    ({"layers.0.attn.wq_a.weight": ("F8_E4M3", [32, 32])}, "not the weight or scale"),
+    ({"layers.3.attn.wo_b.weight": ("F8_E4M3", [HIDDEN, GROUPS * O_RANK]),
+      "layers.3.attn.wo_b.scale": ("F8_E8M0", [HIDDEN // 32, GROUPS * O_RANK // 32])},
+     "not the weight or scale"),
+    ({"layers.0.attn.wo_b.weight": ("F8_E4M3", [HIDDEN, GROUPS * O_RANK])},
+     "needs its weight and its scale"),
+    # A weight of another shape, a scale per row instead of per block.
+    ({"layers.0.attn.wo_b.weight": ("F8_E4M3", [HIDDEN, 32]),
+      "layers.0.attn.wo_b.scale": ("F8_E8M0", [HIDDEN // 32, 1])}, "expected F8_E4M3"),
+    ({"layers.0.attn.wo_b.weight": ("F8_E4M3", [HIDDEN, GROUPS * O_RANK]),
+      "layers.0.attn.wo_b.scale": ("F8_E8M0", [HIDDEN, GROUPS * O_RANK // 32])},
+     "expected F8_E8M0"),
+])
+def test_an_edit_the_model_cannot_take_is_refused(tmp_path, entries, match):
+    from tools.convert.fetch_tensors import write_safetensors
+
+    hf, first, table, _ = _release(tmp_path)
+    edit = tmp_path / "edit.safetensors"
+    write_safetensors(edit, {name: ({"dtype": dtype, "shape": shape},
+                                    bytes(int(np.prod(shape))))
+                             for name, (dtype, shape) in entries.items()}, {})
+    with pytest.raises(ValueError, match=match):
+        _convert(tmp_path, hf, first, table, edit=edit)
+
+
+def _stq_pack(tmp_path, config=None, expert_codebook="pair1", pair_major=False):
     """The drafter of a Sushi STQ pack (mtp.0): random trellis words and sign vectors of every
-    matrix, the trunk's beside SPEC1 metadata and the routed experts' beside PAIR1, BF16 vectors,
-    the release's config."""
+    matrix, the trunk's beside SPEC1 metadata and the routed experts' beside PAIR1 (their tiles in
+    pack order or, `pair_major`, by pairs of output tiles), BF16 vectors, the release's config.
+    The second result keeps every trellis in pack order."""
 
     from tools.convert.fetch_tensors import write_safetensors
 
@@ -622,9 +749,16 @@ def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
         lead = [] if count is None else [count]
         trellis = generator.integers(0, 1 << 16, size=lead + [k // 16, n // 16, words],
                                      dtype=np.uint16)
-        files[file][name + ".trellis"] = ({"dtype": "U16", "shape": list(trellis.shape)},
-                                          trellis.tobytes())
         stored[name + ".trellis"] = trellis
+        leaf = ".trellis"
+        if pair_major and file == "experts":
+            # sushi's tileMajor, tile by tile: pack tile (t, 2p + o) is tile (p, t, o).
+            leaf, tiles = ".trellis_pm", trellis
+            trellis = np.empty((count, n // 32, k // 16, 2, words), dtype=np.uint16)
+            for e, p, t, o in np.ndindex(trellis.shape[:4]):
+                trellis[e, p, t, o] = tiles[e, t, 2 * p + o]
+        files[file][name + leaf] = ({"dtype": "U16", "shape": list(trellis.shape)},
+                                    trellis.tobytes())
         for part, size in (("suh", k), ("svh", n)):
             signs = generator.choice([-1.0, 1.0], size=lead + [size]).astype(np.float16)
             files[file][f"{name}.{part}"] = ({"dtype": "F16", "shape": list(signs.shape)},
@@ -668,11 +802,12 @@ def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
     return pack, stored
 
 
-def test_the_stq_drafter_keeps_its_words(tmp_path):
+@pytest.mark.parametrize("pair_major", [False, True])
+def test_the_stq_drafter_keeps_its_words(tmp_path, pair_major):
     from tools.artifact.reader import Artifact
 
     hf, first, table, _ = _release(tmp_path)
-    pack, stored = _stq_pack(tmp_path)
+    pack, stored = _stq_pack(tmp_path, pair_major=pair_major)
     output = _convert(tmp_path, hf, first, table, ("text", "dspark"), pack)
     with Artifact(output) as artifact:
         directory = artifact.directory
@@ -688,7 +823,8 @@ def test_the_stq_drafter_keeps_its_words(tmp_path):
         for name, tensor in (("dspark/fc", "mtp.0.main_proj"),
                              ("dspark/layers/0/attention/output_a", "mtp.0.attn.wo_a"),
                              ("dspark/layers/0/moe/shared_down", "mtp.0.ffn.shared_experts.w2"),
-                             ("dspark/layers/0/moe/up", "mtp.0.mlp.switch_mlp.up_proj.g0")):
+                             ("dspark/layers/0/moe/up", "mtp.0.mlp.switch_mlp.up_proj.g0"),
+                             ("dspark/layers/0/moe/down", "mtp.0.mlp.switch_mlp.down_proj.g0")):
             for part in ("trellis", "suh", "svh"):
                 assert stored_bytes(f"{name}/{part}") == stored[f"{tensor}.{part}"].tobytes()
         assert artifact.by_id[bindings["dspark/fc/trellis"]["object"]].format == "uint16"
@@ -1092,8 +1228,12 @@ def _loop_values(shape, seed):
 
 
 def _loop_export(root, *, passes=3, core=(3, 4), coda=(4,), extra=None, control=False,
-                 groups=GROUPS, sha=True):
-    """A sushi export of an adapter over the tiny model: its loop.json, entry and adapters."""
+                 groups=GROUPS, sha=True, horizon=None, halt=None, delta_match=False,
+                 lora_round="trainer"):
+    """A sushi export of an adapter over the tiny model: its loop.json, entry and adapters;
+    `horizon` the (pass, passes left) its gates have values for, `halt` a halting head's form (the
+    fields of its halt_head.json, none for a head without the file)."""
+    import torch
     import hashlib
     from safetensors.torch import save_file
 
@@ -1105,6 +1245,10 @@ def _loop_export(root, *, passes=3, core=(3, 4), coda=(4,), extra=None, control=
         entry[f"entry.p{p}.gm"] = _loop_values((HC, h), p + 10)
         entry[f"entry.p{p}.a"] = _loop_values((2 * h, ENTRY_RANK), p + 20)
         entry[f"entry.p{p}.b"] = _loop_values((ENTRY_RANK, h), p + 30)
+    for p, left in horizon or ():
+        for i, field in enumerate(("gs", "gm")):
+            entry[f"entry.horizon.p{p}_r{left}.{field}"] = _loop_values(
+                (HC, 1), 40 + 10 * p + 2 * left + i)
     save_file(entry, root / "entry.safetensors")
 
     def digest(path):
@@ -1143,8 +1287,21 @@ def _loop_export(root, *, passes=3, core=(3, 4), coda=(4,), extra=None, control=
         adapters[region] = {"layers": layers, "targets": list(LOOP_TARGETS)}
     meta = {"format": "sushi-dsv41-loop-v1", "core": list(core), "coda": list(coda),
             "passes": passes, "entry_rank": ENTRY_RANK, "hidden": HIDDEN, "hc_mult": HC,
-            "lora_rank": LOOP_RANK, "lora_scale": 2.0, "lora_round": "trainer",
+            "lora_rank": LOOP_RANK, "lora_scale": 2.0, "lora_round": lora_round,
             "control": control, "adapters": adapters, "source": {"run": "tiny", "step": 1}}
+    if horizon is not None:
+        meta["horizon_cond"] = True
+    if delta_match:
+        meta["delta_rms_match"] = True
+    if halt is not None:
+        save_file({"w_halt": _loop_values((h,), 70).to(torch.bfloat16),
+                   "stream_w": _loop_values((HC,), 71).to(torch.bfloat16),
+                   "b_halt": torch.tensor([0.05], dtype=torch.bfloat16)},
+                  root / "halt_head.safetensors")
+        meta["halt_head"] = {"file": "halt_head.safetensors", "layer": core[1] - 1,
+                             "sha256": digest(root / "halt_head.safetensors")}
+        if halt:
+            (root / "halt_head.json").write_text(json.dumps(halt))
     if sha:
         meta["entry_sha256"] = digest(root / "entry.safetensors")
     (root / "loop.json").write_text(json.dumps(meta))
@@ -1211,6 +1368,54 @@ def test_the_loop_export_becomes_an_overlay_of_transposed_fp32_tensors(tmp_path)
             LOOP_RANK, GROUPS * O_RANK)
 
 
+def test_horizon_gates_and_the_halting_head_join_the_overlay(tmp_path):
+    from safetensors.torch import load_file
+
+    # Passes 1 and 2 of three with every count of passes left, then pass 2 alone.
+    export = _loop_export(tmp_path / "export", horizon=((1, 0), (1, 1), (2, 0)), halt={})
+    model, stack = _loop_overlay(tmp_path, export, passes=3, cd_omega=0.3)
+    with stack:
+        config = model.components["loop"]["config"]
+        assert (config["horizon"], config["halting"]) == (True, {"threshold": 0.5, "min_depth": 1})
+        assert all(p.direct_format == "fp32" for p in model.parameters.values())
+        values = {name: p.source.values().float().numpy() for name, p in model.parameters.items()}
+        entry = load_file(export / "entry.safetensors")
+        head = load_file(export / "halt_head.safetensors")
+        assert len(values) == 2 * 4 + 2 * 2 * (7 + GROUPS) + 2 * 2 + 3
+        for slot, lefts in ((0, (0, 1)), (1, (0,))):
+            for role, field in (("state_gate", "gs"), ("mix_gate", "gm")):
+                name = f"loop/entry/{slot}/{role}_remaining"
+                assert tuple(model.parameters[name].shape) == (len(lefts), HC * HIDDEN)
+                want = [entry[f"entry.horizon.p{slot + 1}_r{left}.{field}"].expand(HC, HIDDEN)
+                        for left in lefts]
+                assert np.array_equal(values[name], np.concatenate([w.reshape(-1) for w in want]))
+                # A range within a row reads the same values.
+                part = model.parameters[name].source.values(3, HIDDEN + 5).numpy()
+                assert np.array_equal(part, values[name][3:HIDDEN + 5])
+        assert np.array_equal(values["loop/halt/weight"], head["w_halt"].float().numpy())
+        weights = np.exp(head["stream_w"].double().numpy())
+        assert np.allclose(values["loop/halt/streams"], weights / weights.sum(), rtol=1e-7, atol=0)
+        assert np.array_equal(values["loop/halt/bias"], head["b_halt"].float().numpy())
+    # A head whose form halt_head.json gives: the stream weights as they are, from pass 2 on.
+    export = _loop_export(tmp_path / "raw", lora_round="sushi", halt={
+        "collapse": "learned", "stream_softmax": False, "unit_rms": True, "min_depth": 2,
+        "tau": 0.4})
+    model, stack = _loop_overlay(tmp_path, export)
+    with stack:
+        config = model.components["loop"]["config"]
+        assert config["halting"] == {"threshold": 0.4, "min_depth": 2} and "horizon" not in config
+        assert np.array_equal(model.parameters["loop/halt/streams"].source.values().numpy(),
+                              load_file(export / "halt_head.safetensors")["stream_w"].float())
+    # A count of passes left without a value reads the one for none left, a pass without any zeros.
+    export = _loop_export(tmp_path / "partial", horizon=((1, 0),))
+    model, stack = _loop_overlay(tmp_path, export)
+    with stack:
+        assert "halting" not in model.components["loop"]["config"]
+        first = model.parameters["loop/entry/0/state_gate_remaining"].source.values().numpy()
+        assert np.array_equal(first[:HC * HIDDEN], first[HC * HIDDEN:]) and first.any()
+        assert not model.parameters["loop/entry/1/mix_gate_remaining"].source.values().any()
+
+
 def test_the_loop_overlay_converts_into_an_artifact(tmp_path):
     from tools.artifact.codecs.direct import decode_direct
     from tools.artifact.reader import Artifact
@@ -1252,6 +1457,18 @@ def test_loop_exports_the_engine_cannot_run_are_refused(tmp_path):
     refused("start at an index source", core=(4, 5), coda=())
     refused("control export", control=True)
     refused("wo_a groups", groups=GROUPS + 1)
+    refused("delta_rms_match", delta_match=True)
+    refused("no entry.horizon tensor", horizon=())
+    refused("found \\['entry.horizon.p1_r2.gm'", horizon=((1, 0), (1, 2)))
+    refused("lora_round", lora_round="twice")
+    for form in ({"collapse": "mean"}, {"unit_rms": False}, {"stream_softmax": 1}, {"tau": 0},
+                 {"tau": 1.0}, {"min_depth": 0}, {"kind": "mlp"}):
+        refused("halt_head.json", halt=form)
+    root = _loop_export(tmp_path / "head", halt={})
+    (root / "halt_head.safetensors").unlink()
+    with pytest.raises(ValueError, match="the file is missing"):
+        _, stack = _loop_overlay(tmp_path, root)
+        stack.close()
     refused("without a parameter", extra={"core": {"blocks.3.attn.extra.lora_a": torch.zeros(2)}})
     root = _loop_export(tmp_path / "tampered")
     with (root / "entry.safetensors").open("r+b") as stream:

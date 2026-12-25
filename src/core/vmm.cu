@@ -1,5 +1,6 @@
 #include "core/vmm.h"
 
+#include "core/device_buffer.h"
 #include "core/device_wait.h"
 
 #include <algorithm>
@@ -17,6 +18,13 @@ void check(CUresult result, const char* expression) {
     (void)cuGetErrorName(result, &name);
     throw std::runtime_error(std::string(expression) + " failed: " +
                              (name != nullptr ? name : "unknown CUresult"));
+}
+
+void check_device_allocation(CUresult result, const char* expression) {
+    if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+        throw DeviceMemoryExhausted(std::string(expression) + " failed: CUDA_ERROR_OUT_OF_MEMORY");
+    }
+    check(result, expression);
 }
 
 void ensure_driver_initialized() {
@@ -66,7 +74,7 @@ std::size_t granularity(int device) {
 CUmemGenericAllocationHandle create(std::size_t bytes, int device) {
     const CUmemAllocationProp prop = allocation_properties(device);
     CUmemGenericAllocationHandle handle{};
-    NINFER_CU_CHECK(cuMemCreate(&handle, bytes, &prop, 0));
+    check_device_allocation(cuMemCreate(&handle, bytes, &prop, 0), "cuMemCreate");
     return handle;
 }
 
@@ -108,7 +116,8 @@ void set_access(CUdeviceptr va, std::size_t bytes, std::span<const int> devices)
         access[index].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     }
     const DeviceWaitScope waiting("a change of memory access");
-    NINFER_CU_CHECK(cuMemSetAccess(va, bytes, access.data(), access.size()));
+    check_device_allocation(cuMemSetAccess(va, bytes, access.data(), access.size()),
+                            "cuMemSetAccess");
 }
 
 CUresult unmap(CUdeviceptr va, std::size_t bytes) noexcept {
@@ -118,7 +127,7 @@ CUresult unmap(CUdeviceptr va, std::size_t bytes) noexcept {
 
 void map(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHandle handle,
          std::span<const int> devices) {
-    NINFER_CU_CHECK(cuMemMap(va, bytes, 0, handle, 0));
+    check_device_allocation(cuMemMap(va, bytes, 0, handle, 0), "cuMemMap");
     try {
         set_access(va, bytes, devices);
     } catch (...) {

@@ -11,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <stdexcept>
 #include <utility>
@@ -37,6 +38,30 @@ void set_socket_option(socket_t socket, int level, int option, const T& value) n
 
 } // namespace
 
+void set_lora_header(httplib::Response& response, const product::SteeringFlags& steering,
+                     const GenerationRequest& request) {
+    if (steering.lora_adapters.empty()) { return; }
+    // A validated request replaces the entire list. As in resolve_lora_scales, the last
+    // entry for an id wins, and a missing field inherits the selected model's defaults.
+    std::array<float, kMaximumLoraAdapters> overrides{};
+    if (request.lora) {
+        for (const auto& entry : *request.lora) { overrides.at(entry.id) = entry.scale; }
+    }
+    RequestJson active = RequestJson::array();
+    for (std::size_t id = 0; id < steering.lora_adapters.size(); ++id) {
+        const float scale = request.lora ? overrides.at(id) : steering.startup_lora_scale(id);
+        if (scale == 0.0F) { continue; }
+        const auto name = steering.lora_adapters[id].path.filename().u8string();
+        active.push_back({{"id", id},
+                          {"name", std::string(name.begin(), name.end())},
+                          {"scale", scale},
+                          {"source", request.lora ? "request" : "default"}});
+    }
+    // Keep the header ASCII even for non-ASCII filenames and POSIX paths with invalid UTF-8.
+    response.set_header("X-NInfer-LoRA",
+                        active.dump(-1, ' ', true, RequestJson::error_handler_t::replace));
+}
+
 void set_ngram_generation_header(httplib::Response& response, const NgramArchiveStats& stats) {
     if (has_ngram_generation(stats)) {
         response.set_header("X-NInfer-Draft-Generation", std::to_string(stats.generation));
@@ -49,6 +74,7 @@ std::string ngram_generation_comment(const NgramArchiveStats& stats) {
 }
 
 RequestJson parse_json_body(const httplib::Request& request) {
+    refuse_deep_json(request.body, "request body", {});
     try {
         return RequestJson::parse(request.body);
     } catch (const std::exception&) { bad_request("request body is not valid JSON"); }
@@ -225,7 +251,7 @@ void configure_http_server_socket(socket_t socket) noexcept {
 
 void set_owned_json_content(httplib::Response& response, std::string body,
                             std::shared_ptr<RequestLifetime> lifetime) {
-    response.set_content(std::move(body), "application/json");
+    response.set_content(std::move(body), kJsonType);
     response.user_data.set("ninfer.request_lifetime", std::move(lifetime));
 }
 

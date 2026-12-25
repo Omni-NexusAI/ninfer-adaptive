@@ -202,17 +202,18 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
 
     const std::uint64_t columns = stage_boundary_columns(plan);
     const std::size_t hidden = static_cast<std::size_t>(parameters.model.config().text.hidden_size);
+    // A pass may start while the passes before it still hold their slots, one for each stage.
+    const std::size_t slots = std::max<std::size_t>(2, prefill_overlap(parameters));
     // Tests run the staged boundary protocol between ranks on one card.
     const bool force_staged  = [] {
         const char* value = std::getenv("NINFER_FORCE_STAGED_LINKS");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
     const StageLinkOptions residual{.slot_bytes   = columns * hidden * sizeof(std::uint16_t),
-                                    .slots        = 2,
+                                    .slots        = slots,
                                     .force_staged = force_staged};
-    const StageLinkOptions control{.slot_bytes   = stage_control_bytes(columns),
-                                   .slots        = 2,
-                                   .force_staged = force_staged};
+    const StageLinkOptions control{
+        .slot_bytes = stage_control_bytes(columns), .slots = slots, .force_staged = force_staged};
     for (std::size_t stage = 1; stage < stages; ++stage) {
         runtime->control.emplace_back(device, 0, stage, control);
     }
@@ -232,6 +233,7 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
             device,
             TensorParallelExchangeOptions{.slot_bytes = tensor_parallel_slot_bytes(plan),
                                           .transport  = plan.features.tensor_parallel_transport,
+                                          .stage_pieces = parameters.text.dense_ffns(),
                                           .rounded_partials = tp.prompt_partials});
         for (std::size_t rank = 1; rank < stages; ++rank) { tp.joined.emplace_back(device.rank(rank)); }
         // A divided head's rows come back to rank 0, each rank's logits over its own link.
@@ -248,6 +250,11 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
         runtime->forward.emplace_back(device, stage, stage + 1, residual);
     }
     runtime->back.emplace(device, stages - 1, 0, residual);
+    if (!plan.kv_stream && prefill_overlap(parameters) > 1) {
+        for (std::size_t chunk = 0; chunk <= stages; ++chunk) {
+            runtime->chunk_done.emplace_back(device.rank(stages - 1));
+        }
+    }
     if (plan.kv_stream && plan.kv_home_rank.has_value() && stages > 1 &&
         parameters.model.config().text.attention) {
         const auto& attn        = *parameters.model.config().text.attention;
@@ -377,9 +384,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                                                     kCausalScoreMaximumTile * sizeof(float))
                                               : std::nullopt),
       ordinary_host(
-          !plan.causal_scoring && (plan.speculative_backend == SpeculativeBackend::None ||
-                                   (plan.speculative_backend == SpeculativeBackend::Mtp &&
-                                    plan.max_concurrency > kMaximumSpeculativeRows))
+          qwen3_5::needs_ordinary_frame(plan.speculative_backend, plan.causal_scoring)
               ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::OrdinaryDecodeIngress) +
                                                      sizeof(qwen3_5::OrdinaryDecodeEgress))
               : std::nullopt),
@@ -410,6 +415,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         workspace_plan.vision.has_value() != vision_enabled ||
         causal_scoring != plan.persistent.score_hidden.has_value() ||
         causal_scoring != (workspace_plan.causal_score != 0) ||
+        plan.prompt_scoring != (workspace_plan.prompt_score != 0) ||
         workspace_plan.vision_resident == plan.features.host_staged_vision() ||
         (workspace_plan.vision && workspace_plan.vision_resident &&
          workspace_plan.vision->general_capacity_bytes != workspace_plan.general_capacity)) {
@@ -425,6 +431,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         }
         vision_broker.emplace(device, *pool);
         vision_results.emplace(max_concurrency, workspace_plan.vision->handoff_capacity_bytes);
+    }
+    if (plan.prompt_scoring) {
+        prompt_scores.emplace(kPromptScoreTile,
+                              execution::dimension(parameters.model.resources().public_token_count));
     }
     const DeviceSpan backing = persistent.alloc_bytes(plan.persistent.bytes, 256);
     // Every rank's persistent memory, in rank order: rank 0's is `backing`.
@@ -555,6 +565,16 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     state_images = std::make_unique<qwen3_5::StateImageDevicePool>(backings,
                                                                     plan.persistent.state_images);
+    if (kv_storage_sealed(kv_storage)) {
+        qwen3_5::PagedKVCache& text = decoder->text_kv;
+        std::vector<SealedKVEdges> edges;
+        for (std::uint32_t layer = 0; layer < text.layers(); ++layer) {
+            for (std::size_t share = 0; share < text.shares(); ++share) {
+                edges.push_back(state_images->sealed_edges(layer, share));
+            }
+        }
+        text.bind_sealed_edges(std::move(edges));
+    }
     if (plan.context_cache.host_state_slots != 0) {
         const std::uint64_t host_state_bytes =
             static_cast<std::uint64_t>(state_images->host_layout().image_bytes) *
@@ -828,10 +848,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (io.mtp_decode.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
         throw std::logic_error("MTP decode frame does not match the sequence plan");
     }
-    if (io.ordinary.has_value() !=
-        (!causal_scoring && (speculative_backend == SpeculativeBackend::None ||
-                             (speculative_backend == SpeculativeBackend::Mtp &&
-                              max_concurrency > kMaximumSpeculativeRows)))) {
+    if (io.ordinary.has_value() != qwen3_5::needs_ordinary_frame(speculative_backend, causal_scoring)) {
         throw std::logic_error("ordinary decode frame does not match the sequence plan");
     }
     if (io.dflash_prefill.has_value() != is_masked_draft_backend(speculative_backend)) {
@@ -953,7 +970,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             geometry, kv_storage, false,
             static_cast<std::int32_t>(std::max(prefill_chunk, widest_verify_window() + 1U)));
         if (speculative_backend == SpeculativeBackend::Mtp) {
-            ops::causal_softmax_attention_load_modules(geometry, kv_storage, true, 1);
+            ops::causal_softmax_attention_load_modules(geometry, unsealed_kv_storage(kv_storage),
+                                                       true, 1);
         }
     }
     if (use_cuda_graph) {
@@ -1225,6 +1243,7 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
             const std::uint32_t chunk_begin = cursor;
             cursor += result.processed_tokens;
             text_kv_addresses->commit_frontier(*address, cursor);
+            seal_text_page(*address, state_slot, chunk_begin, cursor);
 
             std::uint32_t selected = std::max(chunk_begin, scored_predictor_begin);
             while (selected < cursor) {

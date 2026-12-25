@@ -1,6 +1,8 @@
 #include "text/structured_output.h"
 #include "ninfer/request.h"
 #include "text/bad_words.h"
+#include "text/banned_scripts.h"
+#include "text/schema_forms.h"
 #include "text/schema_normalization.h"
 #include "text/string_constraints.h"
 #include <bit>
@@ -20,25 +22,6 @@ namespace ninfer::text {
 namespace {
 using Json = nlohmann::ordered_json;
 
-bool schema_value_equal(const Json& left, const Json& right) {
-    if (left.is_number() && right.is_number())
-        return left.get<long double>() == right.get<long double>();
-    if (left.is_object() && right.is_object()) {
-        if (left.size() != right.size()) return false;
-        for (const auto& [key, value] : left.items()) {
-            if (!right.contains(key) || !schema_value_equal(value, right.at(key))) return false;
-        }
-        return true;
-    }
-    if (left.is_array() && right.is_array()) {
-        if (left.size() != right.size()) return false;
-        for (std::size_t index = 0; index < left.size(); ++index)
-            if (!schema_value_equal(left[index], right[index])) return false;
-        return true;
-    }
-    return left == right;
-}
-
 bool contains_schema_reference(const Json& schema) {
     if (!schema.is_object()) return false;
     if (schema.contains("$ref") || schema.contains("$dynamicRef") || schema.contains("$recursiveRef")) return true;
@@ -54,6 +37,17 @@ bool contains_schema_reference(const Json& schema) {
         }
     }
     return false;
+}
+
+// The drafts whose supported keywords mean the same.
+bool supported_dialect(const Json& value) {
+    if (!value.is_string()) { return false; }
+    std::string_view name = value.get_ref<const std::string&>();
+    if (name.ends_with('#')) { name.remove_suffix(1); }
+    return name == "https://json-schema.org/draft/2020-12/schema" ||
+           name == "https://json-schema.org/draft/2019-09/schema" ||
+           name == "http://json-schema.org/draft-07/schema" ||
+           name == "http://json-schema.org/draft-06/schema";
 }
 
 void schema_check(const Json& s) {
@@ -85,8 +79,7 @@ void schema_check(const Json& s) {
                                                               "exclusiveMinimum",
                                                               "exclusiveMaximum"};
     for (const auto& [key, value] : s.items()) {
-        if (key == "$schema" && value != "https://json-schema.org/draft/2020-12/schema" &&
-            value != "http://json-schema.org/draft-07/schema#") {
+        if (key == "$schema" && !supported_dialect(value)) {
             throw std::invalid_argument("unsupported JSON Schema dialect");
         }
         if ((key == "minLength" || key == "maxLength" || key == "minItems" || key == "maxItems" || key == "maxProperties") &&
@@ -105,6 +98,15 @@ void schema_check(const Json& s) {
                 throw std::invalid_argument(
                     "numeric bounds require explicit integer or number type");
             }
+        }
+        if (key == "oneOf") {
+            throw std::invalid_argument(
+                "oneOf needs branches that provably exclude each other: by type, by constants, or "
+                "by an object's required property");
+        }
+        if (key == "allOf") {
+            throw std::invalid_argument("allOf is supported only with one schema and no "
+                                        "constraints beside it");
         }
         if (!annotations.contains(key) && !supported.contains(key)) {
             throw std::invalid_argument("unsupported JSON schema keyword: " + key);
@@ -144,9 +146,6 @@ void schema_check(const Json& s) {
                 (s.contains("pattern") && s.contains("format"))) {
                 throw std::invalid_argument("pattern/format cannot be combined with length bounds or each other");
             }
-            if (key == "format" && value != "date" && value != "date-time" && value != "time") {
-                throw std::invalid_argument("unsupported asserted string format: " + value.get<std::string>());
-            }
         }
         if (key == "$ref" &&
             (!value.is_string() || (value != "#" && !value.get<std::string>().starts_with("#/")))) {
@@ -184,7 +183,9 @@ void schema_check(const Json& s) {
                      (std::string_view(branch) == "enum" && key == "const")) &&
                     s.at("enum").is_array() &&
                     std::any_of(s.at("enum").begin(), s.at("enum").end(),
-                                [&](const auto& candidate) { return schema_value_equal(s.at("const"), candidate); })) {
+                                [&](const auto& candidate) {
+                                    return same_json_value(s.at("const"), candidate);
+                                })) {
                     continue;
                 }
                 if (key == "type" &&
@@ -307,6 +308,8 @@ struct GrammarState::Impl {
     std::shared_ptr<const std::vector<std::string>> vocabulary;
     std::shared_ptr<const std::vector<std::uint8_t>> stops;
     std::unique_ptr<StringConstraintState> strings;
+    // The tokens of the request's banned scripts, out of every column.
+    std::shared_ptr<const BannedTokens> banned_tokens;
     // The request's banned words, and the filter's state after the text accepted so far.
     std::shared_ptr<const BadWordsFilter> banned;
     BadWordsFilter::State banned_at = BadWordsFilter::kStart;
@@ -339,6 +342,7 @@ std::unique_ptr<GrammarState> GrammarState::fork() const {
     if (impl_->matcher) { matcher = impl_->matcher->Fork(); }
     auto impl = std::make_unique<Impl>(std::move(matcher), impl_->vocab_size, impl_->vocabulary,
                                        impl_->stops, std::move(strings));
+    impl->banned_tokens            = impl_->banned_tokens;
     impl->banned                   = impl_->banned;
     impl->banned_at                = impl_->banned_at;
     impl->accepted                 = impl_->accepted;
@@ -361,6 +365,20 @@ GrammarState::with_bad_words(std::shared_ptr<GrammarState> grammar,
     }
     grammar->impl_->banned    = std::move(filter);
     grammar->impl_->banned_at = BadWordsFilter::kStart;
+    return grammar;
+}
+
+std::shared_ptr<GrammarState>
+GrammarState::with_banned_tokens(std::shared_ptr<GrammarState> grammar,
+                                 std::shared_ptr<const BannedTokens> tokens) {
+    if (!tokens) { return grammar; }
+    if (!grammar) {
+        grammar = std::shared_ptr<GrammarState>(new GrammarState(std::make_unique<Impl>(
+            std::nullopt, static_cast<int>(tokens->vocab_size()), nullptr, nullptr, nullptr)));
+    } else if (tokens->vocab_size() != static_cast<std::size_t>(grammar->impl_->vocab_size)) {
+        throw std::logic_error("banned_scripts tokens and grammar have different vocabularies");
+    }
+    grammar->impl_->banned_tokens = std::move(tokens);
     return grammar;
 }
 
@@ -394,6 +412,9 @@ void GrammarState::accept(std::span<const TokenId> tokens) {
         if (token < 0 || token >= impl_->vocab_size ||
             (impl_->matcher && impl_->matcher->IsTerminated()))
             throw GrammarViolation("generated token violates the structured output grammar");
+        if (impl_->banned_tokens && impl_->banned_tokens->banned(token))
+            throw GrammarViolation("generated token " + std::to_string(token) +
+                                   " writes a banned script (banned_scripts)");
         if (impl_->matcher) {
             auto next = impl_->strings ? std::make_unique<StringConstraintState>(*impl_->strings) : nullptr;
             if ((next && !next->accept(impl_->semantic_bytes(token))) || !impl_->matcher->AcceptToken(token))
@@ -420,8 +441,8 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
     std::fill(masks.begin(), masks.end(), ~std::uint32_t{0});
     // The grammar after each prefix of the drafts the grammar admits, made in order (accepting a
     // token is cheap); the masks, the costly part, then fill one column per thread. A draft the
-    // grammar rejects, or one that completes a banned word, leaves the columns after it
-    // unrestricted.
+    // grammar rejects, one that writes a banned script or one that completes a banned word leaves
+    // the columns after it unrestricted.
     struct Column {
         std::optional<xgrammar::GrammarMatcher> matcher;
         std::unique_ptr<StringConstraintState> strings;
@@ -442,7 +463,10 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
                            banned_at});
         if (col == drafts.size()) break;
         const TokenId token = drafts[col];
-        if (token < 0 || token >= impl_->vocab_size || (matcher && !matcher->AcceptToken(token))) break;
+        if (token < 0 || token >= impl_->vocab_size ||
+            (impl_->banned_tokens && impl_->banned_tokens->banned(token)) ||
+            (matcher && !matcher->AcceptToken(token)))
+            break;
         if (strings && !strings->accept(impl_->semantic_bytes(token))) break;
         if (impl_->banned) {
             const auto next = impl_->banned->advance(banned_at, token);
@@ -467,6 +491,7 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
         if (impl_->banned &&
             (impl_->ban_completions || (ban_position && impl_->ban_position_completions)))
             impl_->banned->clear_banned(column.banned_at, row);
+        if (impl_->banned_tokens) impl_->banned_tokens->clear_banned(row);
         if (ban_position) {
             for (const TokenId token : impl_->ban_tokens)
                 row[static_cast<std::size_t>(token) / 32] &=
@@ -490,11 +515,11 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
         if (std::none_of(row.begin(), row.end(), [](auto word) { return word != 0; }))
             throw std::runtime_error(impl_->matcher
                                          ? "structured output grammar has no admissible next token"
-                                         : "bad_words leave no admissible next token");
+                                         : "the request's bans leave no admissible next token");
     };
     std::vector<std::exception_ptr> errors(columns.size());
     std::vector<std::thread> threads;
-    // Banned words alone cost microseconds a column: without a grammar the columns fill here.
+    // Banned words and scripts alone cost microseconds a column: without a grammar the columns fill here.
     const std::size_t here = impl_->matcher ? std::min<std::size_t>(1, columns.size()) : columns.size();
     for (std::size_t col = here; col < columns.size(); ++col) {
         threads.emplace_back([&, col] {
@@ -517,10 +542,10 @@ struct StructuredCompiler::Impl {
     xgrammar::GrammarCompiler compiler;
     std::mutex mutex;
 
-    Impl(std::vector<std::string> vocab, std::vector<int> stop_ids)
+    Impl(std::vector<std::string> vocab, std::vector<int> stop_ids, std::int64_t cache_bytes)
         : vocabulary(std::make_shared<const std::vector<std::string>>(std::move(vocab))),
           tokenizer(*vocabulary, xgrammar::VocabType::RAW, static_cast<int>(vocabulary->size()), stop_ids),
-          compiler(tokenizer, 4, true, 256 * 1024 * 1024) {
+          compiler(tokenizer, 4, true, cache_bytes) {
         auto flags = std::make_shared<std::vector<std::uint8_t>>(vocabulary->size());
         for (int token : stop_ids) {
             if (token < 0 || static_cast<std::size_t>(token) >= flags->size())
@@ -531,8 +556,9 @@ struct StructuredCompiler::Impl {
     }
 };
 
-StructuredCompiler::StructuredCompiler(std::vector<std::string> vocab, std::vector<int> stops)
-    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(stops))) {}
+StructuredCompiler::StructuredCompiler(std::vector<std::string> vocab, std::vector<int> stops,
+                                       std::int64_t cache_bytes)
+    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(stops), cache_bytes)) {}
 
 StructuredCompiler::~StructuredCompiler() = default;
 
@@ -634,13 +660,21 @@ StructuredCompiler::compile_format(const std::string& format,
     try {
         Json content = Json::parse(format);
         if (!envelope.reasoning_close.empty()) {
-            content = Json{
-                {"type", "sequence"},
-                {"elements",
-                 Json::array({Json{{"type", "any_text"},
-                                   {"excludes", Json::array({envelope.reasoning_close})}},
-                              Json{{"type", "const_string"}, {"value", envelope.reasoning_close}},
-                              content})}};
+            Json reasoning = envelope.reasoning_format.empty()
+                                 ? Json{{"type", "any_text"},
+                                        {"excludes", Json::array({envelope.reasoning_close})}}
+                                 : Json::parse(envelope.reasoning_format);
+            content = Json{{"type", "sequence"},
+                           {"elements", Json::array({std::move(reasoning),
+                                                     Json{{"type", "const_string"},
+                                                          {"value", envelope.reasoning_close}},
+                                                     content})}};
+        }
+        if (!envelope.response_alternative_format.empty()) {
+            content =
+                Json{{"type", "or"},
+                     {"elements",
+                      Json::array({content, Json::parse(envelope.response_alternative_format)})}};
         }
         auto grammar = impl_->compiler.CompileStructuralTag(
             Json{{"type", "structural_tag"}, {"format", content}}.dump());

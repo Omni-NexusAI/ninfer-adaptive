@@ -52,8 +52,10 @@ PrefillProgress ProgramImpl::wrap_prefill(std::uint32_t lane, runtime::PrefillSt
     PrefillProgress out;
     out.summary                 = step.summary;
     out.processed_prompt_tokens = step.processed_prompt_tokens;
+    out.chunks                  = step.chunks;
     out.complete                = step.complete;
     out.timing                  = step.timing;
+    out.prompt_logprobs         = std::exchange(requests[lane].prompt_records, {});
     if (step.complete) {
         const std::array<std::uint32_t, 1> lanes{lane};
         const runtime::BatchedGeneratedRound round{
@@ -333,28 +335,6 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
         lanes[row] = lane;
     }
 
-    const bool count_forced_tokens = std::any_of(
-        lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(members.size()),
-        [&](std::uint32_t lane) { return requests[lane].sampling_host.token_counts != nullptr; });
-    if (count_forced_tokens) {
-        work.reset();
-        Tensor forced_ids =
-            work.alloc(DType::I32, {checked_i32(static_cast<std::uint32_t>(row_major_tokens.size()),
-                                                "forced-token batch exceeds int32")});
-        CUDA_CHECK(cudaMemcpyAsync(forced_ids.data, row_major_tokens.data(), forced_ids.bytes(),
-                                   cudaMemcpyHostToDevice, device.stream));
-        for (std::size_t row = 0; row < members.size(); ++row) {
-            const std::uint32_t lane = lanes[row];
-            if (requests[lane].sampling_host.token_counts == nullptr) { continue; }
-            Tensor ids    = forced_ids.slice(0, static_cast<std::int32_t>(row * row_stride),
-                                             static_cast<std::int32_t>(row_stride));
-            Tensor counts = token_counts.slice(1, static_cast<std::int32_t>(lane), 1)
-                                .view({dimension(parameters.model.resources().public_token_count)});
-            ops::increment_token_counts(ids, counts, device.stream);
-        }
-        work.reset();
-    }
-
     try {
         for (std::size_t row = 0; row < members.size(); ++row) {
             timing.resume_submit();
@@ -422,6 +402,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     0,
                     sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend)
                                          : 0};
+                schedule_state.rope_delta = sequence.rope_delta;
                 mark_workspace_usage(speculative_backend == SpeculativeBackend::Mtp
                                          ? workspace_plan.mtp_prefill
                                          : workspace_plan.text_prefill);

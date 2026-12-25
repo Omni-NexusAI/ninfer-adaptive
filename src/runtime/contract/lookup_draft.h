@@ -2,13 +2,16 @@
 
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
+#include "runtime/contract/series_draft.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ninfer::runtime {
 
@@ -53,33 +56,206 @@ namespace ninfer::runtime {
 // **A copy keeps its source.** When the text occurs several times (two versions of a file, a passage
 // quoted twice), the newest occurrence of the last N tokens is often not the one the output is
 // copying: the newest version wins every tie and the round fails at each place the versions differ.
-// `lag` remembers the copy a sequence followed, as the distance from the ledger's end to the copy's
-// next source token. While that source still matches the last N tokens it is proposed again, and the
-// newest occurrence only when it does not. A wrong lag costs nothing: the source is compared before it
-// is proposed, so a stale value from another request, a rewound ledger or a rejected round finds no
-// match and falls back to the scan. Simulated with the Qwen3.5 tokenizer and greedy acceptance on six
-// of this repository's files, each shown as two versions (three identifiers renamed, small numbers
-// changed) and then copied again, 400 tokens each; rounds newest-first / keeping the copy / an oracle
-// that takes the best of every occurrence (an n-gram tree's ceiling):
+// The cursor's `lag` remembers the copy a sequence followed, as the distance from the ledger's end
+// to the copy's next source token. While that source still matches the last N tokens it is proposed
+// again, and the newest occurrence only when it does not. A wrong lag costs nothing: the source is
+// compared before it is proposed, so a stale value from another request, a rewound ledger or a
+// rejected round finds no match and falls back to the scan. Simulated with the Qwen3.5 tokenizer and
+// greedy acceptance on six of this repository's files, each shown as two versions (three
+// identifiers renamed, small numbers changed) and then copied again, 400 tokens each; rounds
+// newest-first / keeping the copy / an oracle that takes the best of every occurrence (an n-gram
+// tree's ceiling):
 //
 //   N, drafts           two versions       one file, one identifier renamed
 //   4, 7                381 / 312 / 306    461 / 438 / 430
 //   8, 7                363 / 331 / 330    581 / 581 / 578
 //   8, 15               208 / 185 / 180    457 / 454 / 453
 //
+// **An edit does not end the copy.** Output that copies its input with changes (renamed
+// identifiers, changed lines, a few inserted or deleted ones) breaks the N-gram at every change, and
+// the scan finds the source again only once N tokens past the change match. `cursor` keeps the copy's
+// source through such misses for kLookupHotSpan tokens past its last match, and re-acquires it as
+// soon as the last kLookupHotNgram tokens match within kLookupHotWindow positions of where the source
+// would be: a changed token or line resumes the copy four tokens past it instead of N. Simulated with
+// greedy acceptance on six of this repository's files split into words, spaces and punctuation (not
+// the model's tokens), each copied with three identifiers renamed, six lines changed, two short
+// insertions and two deletions (12,171 tokens), N = 8, rounds without and with the re-acquisition:
+//
+//   drafts       7              15             31
+//   rounds    2,558 / 2,258  1,873 / 1,557  1,537 / 1,214   (-12%, -17%, -21%)
+//
+// with 23 / 28, 18 / 24 and 15 / 21 proposals that the first token already refuted.
+//
 // Returns the number of drafts written, and zero when the n-gram has not been seen before -- which
-// the round already treats as a plain decode step. `lag` is the sequence's own; zero is "none".
+// the round already treats as a plain decode step. `cursor` is the sequence's own; a default one is
+// "none".
+struct LookupCursor {
+    // The distance from the ledger's end to the copy's next source token; zero: no copy.
+    std::size_t lag = 0;
+    // The ledger's size when the copy's source last matched.
+    std::size_t matched = 0;
+    // Whether the last proposal continued a table's rows instead (RowDrafts).
+    bool rows = false;
+};
+
+// The re-acquisition of a copy after an edit (see above): the tokens that must match near the copy's
+// source, how far from it they may, and for how many tokens past its last match.
+inline constexpr std::uint32_t kLookupHotNgram = 4;
+inline constexpr std::size_t kLookupHotWindow  = 64;
+inline constexpr std::size_t kLookupHotSpan    = 64;
+// The tokens a table's row must continue for (SeriesDraft) before it takes the copy's place.
+inline constexpr std::uint32_t kSeriesLeast = 4;
+
+// A request only indexes complete n-grams before its tail, so a temporary last
+// token cannot enter the chains. Reset before replacing any committed prefix,
+// even if the replacement has the same length.
+class LookupIndex {
+public:
+    void reset() noexcept { *this = {}; }
+
+    template<class Matches>
+    std::size_t latest(std::span<const TokenId> ledger, std::size_t n, Matches matches) {
+        const auto count         = ledger.size() - n;
+        const std::size_t stride = n >= 8 ? 4 : 1;
+        if (count < indexed_ || n != ngram_) {
+            reset();
+            ngram_ = n;
+        }
+        // Every n-gram starting at 4i through 4i+3 contains [4i+3,4i+n).
+        // One chain entry for this shared slice covers all four starts. Even
+        // in the last partial group the slice ends before the temporary tail
+        // token. Short n-grams keep one entry per start.
+        const auto groups = (count + stride - 1) / stride;
+        if (count >= kMinimum && count <= UINT32_MAX && misses_ == 2 && prepare(groups)) {
+            const auto bucket = [&](std::size_t i) {
+                const auto key = std::uint32_t(ledger[i]) * 0x9e3779b1U +
+                                 std::uint32_t(ledger[i + n - stride]) * 0x85ebca77U;
+                return (key ^ (key >> 16)) & (kBuckets - 1);
+            };
+            for (auto i = previous_.size(); i < groups; ++i) {
+                auto& head = heads_[bucket(stride * i + stride - 1)];
+                previous_.push_back(head);
+                head = static_cast<std::uint32_t>(i + 1);
+            }
+            indexed_ = count;
+            // Each offset has its own newest-first chain. An older match in
+            // the first chain must not hide a newer one at another offset.
+            std::size_t best = count;
+            for (std::size_t d = 0; d < stride; ++d) {
+                const auto head = heads_[bucket(count + d)];
+                for (auto link = head; link; link = previous_[link - 1]) {
+                    const auto start = stride * std::size_t(link) - 1 - d;
+                    if (start >= count) { continue; }
+                    if (best != count && start <= best) { break; }
+                    if (matches(start, n)) {
+                        best = start;
+                        break;
+                    }
+                }
+            }
+            return best;
+        }
+        // Batch the last-token comparisons in the initial scans. Verify
+        // candidates in reverse order, including overlapping copies.
+        std::size_t end = count;
+        while (end >= 8) {
+            unsigned mask = 0;
+            for (unsigned j = 0; j < 8; ++j) {
+                mask |= unsigned(ledger[end + n - 2 - j] == ledger.back()) << j;
+            }
+            if (mask != 0) {
+                for (unsigned j = 0; j < 8; ++j) {
+                    if ((mask & (1U << j)) && matches(end - 1 - j, n)) { return end - 1 - j; }
+                }
+            }
+            end -= 8;
+        }
+        while (end > 0) {
+            --end;
+            if (matches(end, n)) { return end; }
+        }
+        if (count >= kMinimum && misses_ < 2) { ++misses_; }
+        return count;
+    }
+
+private:
+    static constexpr std::size_t kMinimum = 16384;
+    static constexpr std::size_t kBuckets = 16384;
+    std::vector<std::uint32_t> heads_, previous_;
+    std::size_t ngram_ = 0, indexed_ = 0;
+    unsigned misses_   = 0;
+
+    bool prepare(std::size_t count) {
+        try {
+            if (heads_.empty()) { heads_.resize(kBuckets); }
+            if (count > previous_.capacity()) {
+                previous_.reserve(std::max(count + 1024, previous_.capacity() * 2));
+            }
+            return true;
+        } catch (const std::bad_alloc&) {
+            reset();
+            return false;
+        }
+    }
+};
+
+// Whether the ledger's last `tokens` tokens are those before `cursor`'s source: after a lookup that
+// matched N of them, whether the sequence has followed the source for that long.
+[[nodiscard]] inline bool lookup_copies(std::span<const TokenId> ledger, const LookupCursor& cursor,
+                                        std::size_t tokens) noexcept {
+    if (cursor.lag == 0 || ledger.size() < tokens + cursor.lag) { return false; }
+    const TokenId* const end = ledger.data() + ledger.size();
+    return std::equal(end - tokens, end, end - tokens - cursor.lag);
+}
+
+// The rows a lookup may continue (SeriesDraft) and how many tokens of them: a predicted row is
+// nearly always right, so it may take a wider verification than a copy. `out` holds the wider of
+// the two.
+struct RowDrafts {
+    const DigitTokens* digits = nullptr;
+    std::uint32_t most        = 0;
+};
+
 [[nodiscard]] inline std::uint32_t lookup_draft(std::span<const TokenId> ledger,
                                                 std::uint32_t ngram, std::uint32_t max_drafts,
-                                                TokenId* out, std::size_t& lag) {
-    if (ngram == 0 || max_drafts == 0 || out == nullptr) { return 0; }
+                                                TokenId* out, LookupCursor& cursor,
+                                                LookupIndex* index = nullptr, RowDrafts rows = {}) {
+    if (rows.most == 0) { rows.digits = nullptr; }
+    if (ngram == 0 || (max_drafts == 0 && rows.digits == nullptr) || out == nullptr) { return 0; }
     const std::size_t size = ledger.size();
     if (size <= ngram) { return 0; }
 
-    // The n-gram to match is the tail of the ledger, whose last token is the one just committed.
-    const TokenId* const tail = ledger.data() + (size - ngram);
-    const auto matches = [&](std::size_t start) {
-        for (std::uint32_t j = 0; j < ngram; ++j) {
+    // A table's next rows, whose numbers count on, before a copy of the row above. A copy that goes
+    // on for as long takes their place if it has followed its source through a whole row: the source
+    // is then the same table and not the row above.
+    std::vector<TokenId> row;
+    std::size_t length = 0;
+    cursor.rows        = false;
+    const auto same_table = [&] {
+        return lookup_copies(ledger, cursor, std::max<std::size_t>(length, ngram));
+    };
+    if (rows.digits != nullptr) {
+        const auto count =
+            SeriesDraft::propose(ledger, *rows.digits, kSeriesLeast, rows.most, out, &length);
+        if (count > max_drafts || (count == max_drafts && !same_table())) {
+            cursor.rows = true;
+            return count;
+        }
+        if (max_drafts == 0) { return 0; }
+        row.assign(out, out + count);
+    }
+    const auto choose = [&](std::uint32_t copied) {
+        if (row.empty() || (copied >= row.size() && same_table())) { return copied; }
+        std::copy(row.begin(), row.end(), out);
+        cursor.rows = true;
+        return static_cast<std::uint32_t>(row.size());
+    };
+
+    // Whether the n tokens from `start` are the ledger's last n, whose last token is the one just
+    // committed.
+    const auto matches = [&](std::size_t start, std::size_t n) {
+        const TokenId* const tail = ledger.data() + (size - n);
+        for (std::size_t j = 0; j < n; ++j) {
             if (ledger[start + j] != tail[j]) { return false; }
         }
         return true;
@@ -89,46 +265,108 @@ namespace ninfer::runtime {
         const auto count =
             static_cast<std::uint32_t>(available < max_drafts ? available : max_drafts);
         for (std::uint32_t j = 0; j < count; ++j) { out[j] = ledger[follow + j]; }
-        lag = size - follow;
-        return count;
+        cursor.lag     = size - follow;
+        cursor.matched = size;
+        return choose(count);
     };
 
-    // The copy this sequence followed, where its source has advanced with the ledger.
-    if (lag > 0 && lag < size) {
-        const std::size_t follow = size - lag;
-        if (follow >= ngram && matches(follow - ngram)) {
-            return propose(follow);
+    // The copy this sequence followed, where its source has advanced with the ledger, else near it.
+    if (cursor.lag > 0 && cursor.lag < size && cursor.matched <= size) {
+        const std::size_t follow = size - cursor.lag;
+        if (follow >= ngram && matches(follow - ngram, ngram)) { return propose(follow); }
+        if (ngram > kLookupHotNgram && size - cursor.matched <= kLookupHotSpan) {
+            const std::size_t hot = kLookupHotNgram;
+            for (std::size_t d = 0; d <= kLookupHotWindow; ++d) {
+                // Ahead of the source first (a deletion), then behind it (an insertion).
+                if (const std::size_t e = follow + d; e >= hot && e < size && matches(e - hot, hot)) {
+                    return propose(e);
+                }
+                if (d > 0 && d <= follow) {
+                    if (const std::size_t e = follow - d; e >= hot && matches(e - hot, hot)) {
+                        return propose(e);
+                    }
+                }
+            }
         }
     }
 
-    // Backwards, so the most recent occurrence wins: in repetitive text the nearest copy is the one
-    // most likely to continue the same way.
-    for (std::size_t start = size - ngram; start-- > 0;) {
-        if (matches(start)) { return propose(start + ngram); }
+    if (index != nullptr) {
+        const auto start = index->latest(ledger, ngram, matches);
+        if (start < size - ngram) { return propose(start + ngram); }
+    } else {
+        for (std::size_t start = size - ngram; start-- > 0;) {
+            if (matches(start, ngram)) { return propose(start + ngram); }
+        }
     }
-    lag = 0;
-    return 0;
+    if (cursor.matched > size || size - cursor.matched > kLookupHotSpan) { cursor = {}; }
+    return choose(0);
 }
 
-// The most drafts a context lookup proposes a round: 0 without --lookup-ngram, else
-// --lookup-draft-tokens within `widest`, the family's widest verification, or the family's
-// `automatic` width. The width is the lookup's own: a drafter's rounds keep --draft-tokens, and a
-// round verifies as many drafts as its rows propose.
-[[nodiscard]] inline std::uint32_t lookup_round_width(const SpeculativeOptions& speculative,
-                                                      std::uint32_t widest, std::uint32_t automatic,
-                                                      const std::string& family) {
+// A model proposal may already end in a copy. Extend it only from committed tokens.
+// Search for a strong match without adding speculative tokens to the request's index.
+inline void extend_copy(std::span<const TokenId> history, TokenId anchor,
+                        std::vector<TokenId>& proposal, std::uint32_t ngram, std::uint32_t limit) {
+    const auto model = static_cast<std::uint32_t>(proposal.size());
+    const std::size_t n = std::max<std::size_t>(12, ngram);
+    if (model == 0 || model >= limit || history.size() <= n) { return; }
+    // Match the end of [history, anchor, proposal]. At most n tokens are needed.
+    const std::size_t prefix = n > model ? n - model - 1 : 0;
+    const auto tail = history.last(prefix);
+    const auto suffix = std::span<const TokenId>(proposal).last(std::min<std::size_t>(n, model));
+    for (std::size_t end = history.size(); end-- > n;) {
+        if (history[end - 1] != proposal.back()) { continue; }
+        const auto candidate = history.subspan(end - n, n);
+        if (n > model && (candidate[prefix] != anchor ||
+                          !std::equal(tail.begin(), tail.end(), candidate.begin()))) {
+            continue;
+        }
+        if (!std::equal(suffix.begin(), suffix.end(), candidate.last(suffix.size()).begin())) {
+            continue;
+        }
+        const auto copy = history.subspan(
+            end, std::min<std::size_t>(history.size() - end, limit - model));
+        proposal.insert(proposal.end(), copy.begin(), copy.end());
+        break;
+    }
+}
+
+// The most drafts a context lookup proposes a round, for a copy and for a table's next rows: 0
+// without --lookup-ngram, else --lookup-draft-tokens within `widest`, the family's widest
+// verification. Without that option a copy takes the family's `automatic` width, and a row, which
+// is seldom wrong, as many as `widest` allows up to kAutomaticRowDrafts; under lookup_rows_only a
+// copy takes none. The widths are the
+// lookup's own: a drafter's rounds keep --draft-tokens, and a round verifies as many drafts as its
+// proposals have.
+struct LookupWidths {
+    std::uint32_t copies = 0, rows = 0;
+};
+inline constexpr std::uint32_t kAutomaticRowDrafts = 31;
+
+[[nodiscard]] inline LookupWidths lookup_widths(const SpeculativeOptions& speculative,
+                                                std::uint32_t widest, std::uint32_t automatic,
+                                                const std::string& family) {
     if (speculative.lookup_ngram == 0) {
         if (speculative.lookup_draft_tokens != 0) {
             throw std::invalid_argument("--lookup-draft-tokens requires --lookup-ngram");
         }
-        return 0;
+        return {};
     }
     if (speculative.lookup_draft_tokens > widest) {
         throw std::invalid_argument(family + " verifies 1 to " + std::to_string(widest) +
                                     " drafts of a context lookup a round (--lookup-draft-tokens)");
     }
-    return speculative.lookup_draft_tokens != 0 ? speculative.lookup_draft_tokens
-                                                : std::min(automatic, widest);
+    if (const std::uint32_t both = speculative.lookup_draft_tokens; both != 0) {
+        return {both, both};
+    }
+    return {speculative.lookup_rows_only ? 0 : std::min(automatic, widest),
+            std::min(kAutomaticRowDrafts, widest)};
+}
+
+// A copy's width in an Engine whose verifications take `most` drafts of a lookup.
+[[nodiscard]] inline std::uint32_t copy_drafts(const SpeculativeOptions& speculative,
+                                               std::uint32_t most, std::uint32_t automatic) {
+    if (speculative.lookup_draft_tokens != 0) { return most; }
+    return speculative.lookup_rows_only ? 0 : std::min(most, automatic);
 }
 
 } // namespace ninfer::runtime

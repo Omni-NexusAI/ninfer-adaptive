@@ -14,6 +14,9 @@ namespace ninfer::serve {
 
 [[noreturn]] void bad_request(std::string message, std::string param = {}, std::string code = {});
 
+// Refuses JSON text that nests more arrays and objects than text::kMaxJsonNesting.
+void refuse_deep_json(std::string_view json, const std::string& what, const std::string& param);
+
 // Refuses an image detail outside auto, low and high (`field`, under request parameter `param`)
 // with image_detail_not_supported, unless the server reads such values as auto
 // (--lenient-image-detail).
@@ -38,6 +41,12 @@ std::optional<std::vector<ninfer::LoraScale>> parse_lora_field(const RequestJson
 // is none). Each is checked and normalized by text::normalize_bad_words(); a malformed field fails
 // with invalid_bad_words.
 std::vector<std::string> parse_bad_words_field(const RequestJson& body);
+
+// NInfer's `banned_scripts`: an array of Unicode script names whose letters the generated text
+// never contains, normalized by text::normalize_banned_scripts(); absent or null (nullopt) takes
+// the server's --banned-scripts, and an empty array bans none. A malformed field fails with
+// invalid_banned_scripts.
+std::optional<std::vector<std::string>> parse_banned_scripts_field(const RequestJson& body);
 
 // The NInfer `thinking_budget` extension field: a positive cap on model-origin thinking tokens for
 // this request, or absent/null (nullopt) to take the server default. Ignored when the request does

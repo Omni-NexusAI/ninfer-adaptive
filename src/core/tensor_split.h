@@ -8,6 +8,7 @@
 // together; the stored blocks of the projections a share cuts decide where a share may end.
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -23,6 +24,10 @@ namespace ninfer {
 [[nodiscard]] std::vector<std::uint64_t> split_shares(std::uint64_t total,
                                                       std::span<const std::uint64_t> allowed,
                                                       std::span<const double> weights);
+
+// Contiguous routed experts per rank. Only the root may opt out of expert work.
+[[nodiscard]] std::vector<std::uint64_t> split_experts(std::uint64_t total,
+                                                       std::span<const double> weights);
 
 // The multiples of `unit` inside (0, total).
 [[nodiscard]] std::vector<std::uint64_t> unit_positions(std::uint64_t total, std::uint64_t unit);
@@ -50,8 +55,11 @@ fill_shares(std::span<const double> speed, std::span<const double> capacity, boo
 // fractions give every rank's copies the same time, and a rank with more room or a faster bus takes
 // more experts. When the caches together hold every expert nothing is copied, and the fractions
 // follow `speed` within the room (fill_shares). The fractions add up to one.
-[[nodiscard]] std::vector<double> delivery_shares(std::span<const double> room,
-                                                  std::span<const double> bus, double bytes,
-                                                  std::span<const double> speed);
+// Measure only the bandwidth the split uses. The unused probe would need a temporary pair of
+// device buffers or a portable host registration while the weights occupy most of the budget.
+enum class DeliveryBandwidth { Bus, Device };
+[[nodiscard]] std::vector<double>
+delivery_shares(std::span<const double> room, double bytes,
+                const std::function<std::vector<double>(DeliveryBandwidth)>& measure);
 
 } // namespace ninfer

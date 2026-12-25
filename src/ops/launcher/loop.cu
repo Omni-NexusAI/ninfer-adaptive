@@ -2,6 +2,7 @@
 #include "ops/launcher/loop.h"
 
 #include "core/device_launch.h" // CUDA_CHECK
+#include "ops/common/device_tier.h"
 #include "ops/kernel/loop.cuh"
 
 #include <algorithm>
@@ -66,6 +67,12 @@ void project(Input input, const LowRankDowns& downs, std::int32_t inputs, std::i
                         blocks(columns, kLowRankRowColumns));
         lowrank_project_rows_kernel<Input>
             <<<grid, kLowRankThreads, 0, stream>>>(input, downs, inputs, columns, u);
+    } else if (current_device_pascal()) {
+        const dim3 grid(blocks(columns, kLowRankWideColumns),
+                        static_cast<unsigned int>(downs.tile[downs.count]));
+        lowrank_project_wide_kernel<Input, kLowRankWideWarpsSm60>
+            <<<grid, kLowRankWideWarpsSm60 * kWarpSize, kLowRankWideSharedBytesSm60, stream>>>(
+                input, downs, inputs, columns, u);
     } else {
         allow_wide_shared(lowrank_project_wide_kernel<Input>);
         const dim3 grid(blocks(columns, kLowRankWideColumns),
@@ -538,6 +545,33 @@ void loop_stack_cd_hidden_launch(Tensor& m, const Tensor& reference, std::int32_
         static_cast<std::int32_t>(omega.lane_omega.numel()),
         static_cast<const std::int32_t*>(omega.rows.data), omega.row_width, m.ne[0], groups,
         rms_match);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void loop_stack_halt_launch(const Tensor& state, const LoopHaltHead& head, float threshold,
+                            std::int32_t pass, bool starts, Tensor& depth, cudaStream_t stream) {
+    loop_stack_halt_kernel<<<state.ne[1], kLoopColumnThreads, 0, stream>>>(
+        f32(state), f32(head.weight), f32(head.streams), f32(head.bias), threshold, pass, starts,
+        head.streams.ne[0], head.weight.ne[0], static_cast<std::int32_t*>(depth.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void loop_columns_launch(const float* source, const LoopDepthColumns& columns, Tensor& destination,
+                         cudaStream_t stream) {
+    loop_columns_kernel<<<destination.ne[1], kLoopColumnThreads, 0, stream>>>(
+        source, static_cast<const std::int32_t*>(columns.depth.data), columns.first, columns.last,
+        destination.ne[0], static_cast<float*>(destination.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void loop_column_lanes_launch(const LoopLaneOmega& omega, const LoopDepthColumns& columns,
+                              Tensor& rows, cudaStream_t stream) {
+    const auto count = static_cast<std::int32_t>(rows.numel());
+    const auto grid  = static_cast<unsigned>((count + kLoopColumnThreads - 1) / kLoopColumnThreads);
+    loop_column_lanes_kernel<<<grid, kLoopColumnThreads, 0, stream>>>(
+        static_cast<const std::int32_t*>(omega.rows.data), omega.row_width,
+        static_cast<const std::int32_t*>(columns.depth.data), columns.first, columns.last, count,
+        static_cast<std::int32_t*>(rows.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

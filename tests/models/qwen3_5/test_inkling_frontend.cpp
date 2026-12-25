@@ -310,6 +310,39 @@ void test_whole_words() {
                !encoded.boundaries[0].exact_frontier &&
                encoded.boundaries[1].exact_frontier == std::optional<std::size_t>(1),
            "a whole word's token ends where the word ends");
+
+    // The byte alphabet spells a space and a multibyte letter differently from their
+    // input bytes. A repeated added token retains its literal spelling on output.
+    const std::string space  = byte_level_symbol(' ');
+    const std::string accent = byte_level_symbol(0xc3) + byte_level_symbol(0xa9);
+    auto raw                 = byte_tokenizer_files(
+        false,
+        Json{{space + "word", 1001}, {accent, 1002}, {space + "alias", 1003}, {"<｜end｜>", 1004}});
+    auto root      = Json::parse(raw.tokenizer_json);
+    const auto add = [&](int id, const std::string& content) {
+        root["added_tokens"].push_back({{"id", id},
+                                        {"content", content},
+                                        {"special", true},
+                                        {"single_word", false},
+                                        {"lstrip", false},
+                                        {"rstrip", false},
+                                        {"normalized", false}});
+    };
+    add(1003, space + "alias");
+    add(1004, "<｜end｜>");
+    add(1005, "extra");
+    raw.tokenizer_json = root.dump();
+    const auto bytes   = load(raw);
+    expect(bytes.encode(" word") == std::vector<int>{1001} &&
+               bytes.encode("\xc3\xa9") == std::vector<int>{1002},
+           "the whole-word lookup lost a space prefix or a multibyte letter");
+    expect(bytes.encode(" alias") == std::vector<int>{1003} &&
+               bytes.decode_token_bytes(1003) == space + "alias" &&
+               bytes.encode("<｜end｜>") == std::vector<int>{1004},
+           "a repeated vocabulary token lost its literal spelling or its ordinary match");
+    expect(bytes.encode("extra", {.parse_added_tokens = false}) ==
+               std::vector<int>{'e', 'x', 't', 'r', 'a'},
+           "an added-only token entered the ordinary vocabulary");
 }
 
 std::vector<fi::ChatMessage> messages_of(const OrderedJson& item) {
@@ -441,10 +474,14 @@ struct Turn {
 // Generates `tokens` and EOS, one round or one token per round.
 Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
               const ninfer::models::qwen3_5::PreparedPrompt& prompt,
-              std::vector<ninfer::TokenId> tokens, bool streamed) {
-    auto session =
-        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
-    tokens.push_back(kEosId);
+              std::vector<ninfer::TokenId> tokens, bool streamed, bool cut = false,
+              const std::vector<std::string>& stops = {}) {
+    ninfer::StopPolicy policy;
+    for (const std::string& text : stops) { policy.strings.push_back({.text = text}); }
+    auto session = frontend.make_output_session(prompt, policy,
+                                                ninfer::OutputOptions{.tool_name_max_length = 64});
+    // `cut`: the output limit ends the output, not the model.
+    if (!cut) { tokens.push_back(kEosId); }
     Turn turn;
     const auto commit = [&] {
         for (const ninfer::OutputDelta& delta : session.commit_preview()) {
@@ -452,10 +489,10 @@ Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
                 delta.text;
         }
     };
-    const auto budget = static_cast<std::uint32_t>(tokens.size() + 8);
+    auto budget = static_cast<std::uint32_t>(tokens.size() + (cut ? 0 : 8));
     if (streamed) {
         for (const ninfer::TokenId token : tokens) {
-            (void)session.preview_model(std::span(&token, 1), budget,
+            (void)session.preview_model(std::span(&token, 1), budget--,
                                         ninfer::FinishReason::OutputLimit);
             commit();
         }
@@ -582,6 +619,76 @@ void test_prompt_and_output() {
     }
     const std::string call = R"({"name":"get_weather","args":{"city":"Paris","days":3}})";
     {
+        // A call that a text block writes in the XML notation of agent harnesses.
+        auto input = user_prompt("Weather in Paris?");
+        input.options.tool_jsons.push_back(kTool);
+        const auto tools      = frontend.prepare(std::move(input));
+        const std::string xml = "<function_calls>\n<invoke name=\"get_weather\">\n<parameter "
+                                "name=\"city\">Paris</parameter>\n<parameter name=\"days\">3"
+                                "</parameter>\n</invoke>\n</function_calls>";
+        for (const bool streamed : {false, true}) {
+            Turn turn = generate(
+                frontend, tools,
+                joined({{kModelId, kTextId}, bytes("Checking.\n" + xml), {kEndId}}), streamed);
+            expect(turn.content == "Checking." && turn.calls.size() == 1 &&
+                       turn.calls[0].name == "get_weather" &&
+                       Json::parse(turn.calls[0].arguments_json) ==
+                           Json({{"city", "Paris"}, {"days", 3}}),
+                   "an XML call: [" + turn.content + "] " + std::to_string(turn.calls.size()));
+            // Beside a call of its own it is text.
+            turn = generate(frontend, tools,
+                            joined({{kModelId, kTextId},
+                                    bytes(xml),
+                                    {kEndId, kModelId},
+                                    bytes("get_weather"),
+                                    {kCallId},
+                                    bytes(call),
+                                    {kEndId}}),
+                            streamed);
+            expect(turn.content == xml && turn.calls.size() == 1,
+                   "an XML call beside a JSON one: [" + turn.content + "] " +
+                       std::to_string(turn.calls.size()));
+        }
+    }
+    {
+        // The openers of blocks inside a call and inside inline code are text.
+        auto input = user_prompt("Weather in Paris?");
+        input.options.tool_jsons.push_back(kTool);
+        const auto tools = frontend.prepare(std::move(input));
+        for (const bool streamed : {false, true}) {
+            const Turn turn = generate(frontend, tools,
+                                       joined({{kModelId, kTextId},
+                                               bytes("Use `"),
+                                               {kThinkingId},
+                                               bytes("` or `"),
+                                               {kTextId},
+                                               bytes("`."),
+                                               {kEndId, kModelId},
+                                               bytes("get_weather"),
+                                               {kCallId},
+                                               bytes(R"({"name":"get_weather","args":{"city":"a)"),
+                                               {kThinkingId},
+                                               bytes("b"),
+                                               {kTextId},
+                                               bytes(R"(c"}})"),
+                                               {kEndId}}),
+                                       streamed);
+            expect(turn.reasoning.empty() &&
+                       turn.content == "Use `<|content_thinking|>` or `<|content_text|>`." &&
+                       turn.calls.size() == 1 &&
+                       Json::parse(turn.calls[0].arguments_json) ==
+                           Json({{"city", "a<|content_thinking|>b<|content_text|>c"}}),
+                   "shown block openers: [" + turn.reasoning + "] [" + turn.content + "] " +
+                       std::to_string(turn.calls.size()));
+        }
+        const Turn plain = generate(
+            frontend, prompt,
+            joined({{kModelId, kTextId}, bytes("Use `"), {kThinkingId}, bytes("`."), {kEndId}}),
+            false);
+        expect(plain.reasoning.empty() && plain.content == "Use `<|content_thinking|>`.",
+               "a shown opener without tools: [" + plain.reasoning + "] [" + plain.content + "]");
+    }
+    {
         // Calls after the reasoning and a text block: the text, the calls structured.
         auto input = user_prompt("Weather in Paris?");
         input.options.tool_jsons.push_back(kTool);
@@ -608,6 +715,65 @@ void test_prompt_and_output() {
                            Json({{"city", "Paris"}, {"days", 3}}) &&
                        turn.calls[1].arguments_json == "{}",
                    "tool call output: [" + turn.reasoning + "] [" + turn.content + "]");
+            // Markdown code ends with its block: a fence left open there quotes no later call.
+            const Turn open = generate(frontend, tools,
+                                       joined({{kModelId, kTextId},
+                                               bytes("Run:\n```\nls"),
+                                               {kEndId, kModelId},
+                                               bytes("get_weather"),
+                                               {kCallId},
+                                               bytes(call),
+                                               {kEndId}}),
+                                       streamed);
+            expect(open.content == "Run:\n```\nls" && open.calls.size() == 1,
+                   "a call block after an open fence: [" + open.content + "]");
+            const Turn shown = generate(frontend, tools,
+                                        joined({{kModelId, kTextId},
+                                                bytes("```\n"),
+                                                {kCallId},
+                                                bytes(call),
+                                                {kEndId},
+                                                bytes("\n```")}),
+                                        streamed);
+            expect(shown.content == "```\n" + std::string(fi::kInklingCallOpen) + call +
+                                        std::string(fi::kInklingEnd) + "\n```" &&
+                       shown.calls.empty(),
+                   "a call that the answer only shows: [" + shown.content + "]");
+            // A call without its block's end, or the last bracket of its JSON too, ends with its
+            // message: the next one keeps its own text and call.
+            for (const std::string& body : {call, call.substr(0, call.size() - 1)}) {
+                const Turn unclosed = generate(frontend, tools,
+                                               joined({{kModelId},
+                                                       bytes("get_weather"),
+                                                       {kCallId},
+                                                       bytes(body),
+                                                       {kModelId, kTextId},
+                                                       bytes("And"),
+                                                       {kEndId, kModelId},
+                                                       bytes("get_weather"),
+                                                       {kCallId},
+                                                       bytes(call),
+                                                       {kEndId}}),
+                                               streamed);
+                expect(unclosed.content == "And" && unclosed.calls.size() == 2 &&
+                           unclosed.calls[0].arguments_json == unclosed.calls[1].arguments_json,
+                       "a call that ends with its message: [" + unclosed.content + "] " +
+                           std::to_string(unclosed.calls.size()));
+            }
+            // The output limit right behind the call, or in the next header: a call.
+            for (const std::vector<ninfer::TokenId>& rest :
+                 {std::vector<ninfer::TokenId>{}, std::vector<ninfer::TokenId>{kModelId}}) {
+                const Turn cut = generate(frontend, tools,
+                                          joined({{kModelId, kTextId},
+                                                  bytes("```\n"),
+                                                  {kCallId},
+                                                  bytes(call),
+                                                  {kEndId},
+                                                  rest}),
+                                          streamed, true);
+                expect(cut.content == "```\n" && cut.calls.size() == 1,
+                       "a call block that the output limit follows: [" + cut.content + "]");
+            }
         }
     }
     {
@@ -758,11 +924,12 @@ std::shared_ptr<const fi::ToolCallOutputContract> weather_contract(std::string_v
     return fi::build_tool_call_output_contract(tools, true, forced);
 }
 
+// `ended`: the model ended the turn, not the output limit.
 fi::InklingToolCallDecoder::Terminal run(const std::string& text, std::string& streamed,
-                                         std::string_view forced = {}) {
+                                         std::string_view forced = {}, bool ended = true) {
     fi::InklingToolCallDecoder decoder(weather_contract(forced));
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
-    auto terminal = decoder.finish();
+    auto terminal = decoder.finish(ended);
     streamed += terminal.content;
     return terminal;
 }
@@ -820,11 +987,26 @@ void test_tool_calls() {
                        "repaired call arguments: " + terminal.tool_calls[0].arguments_json);
             }
         }
-        // The same JSON cut off before the model closed the call stays content: generation
-        // stopped, so its arguments may be incomplete.
         std::string streamed;
+        for (const std::string bare : {R"({"name":"get_weather","args":{city":"Oslo"}})",
+                                       R"({"name":"get_weather", "args": { city":"Oslo"})"}) {
+            // The opening quote of a declared parameter is supplied as well.
+            streamed.clear();
+            const auto terminal = run(open + bare + close, streamed);
+            expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                       terminal.tool_calls[0].arguments_json == R"({"city":"Oslo"})" &&
+                       terminal.diagnostics.recovered_call_count == 1,
+                   "a call without a name's opening quote is read: " + streamed);
+        }
+        const std::string other = open + R"({"name":"get_weather","args":{town":"Oslo"}})" + close;
+        streamed.clear();
+        expect(run(other, streamed).tool_calls.empty() && streamed == other,
+               "an undeclared name stays as written: " + streamed);
+        // The same JSON cut off at the output limit stays content: its arguments may be
+        // incomplete.
+        streamed.clear();
         const std::string cut = body.substr(0, body.size() - 1);
-        const auto terminal   = run(open + cut, streamed);
+        const auto terminal   = run(open + cut, streamed, {}, false);
         expect(terminal.tool_calls.empty() && streamed == open + cut,
                "a call cut off before its close is not repaired: " + streamed);
         // A complete call reads strictly, with no recovery recorded.
@@ -882,9 +1064,9 @@ std::string words_digest(std::span<const std::uint16_t> words) {
 
 void test_image_processing() {
     const OrderedJson cases = OrderedJson::parse(read_fixture("image_cases.json"));
-    const fi::InklingMediaOptions options;
+    const fi::ImageGridOptions options;
     for (const OrderedJson& c : cases.at("plans")) {
-        const auto plan = fi::inkling_image_plan(c[0], c[1], options, c[2]);
+        const auto plan = fi::image_grid_plan(c[0], c[1], options, c[2]);
         expect(plan.width == c[3] && plan.height == c[4] && plan.grid_w == c[5] &&
                    plan.grid_h == c[6] && plan.cells(options.merge) <= c[2].get<std::uint64_t>(),
                "image plan of " + c.dump());
@@ -893,7 +1075,7 @@ void test_image_processing() {
     const int width = synthetic["width"], height = synthetic["height"];
     const std::vector<std::uint8_t> rgb = synthetic_image(width, height);
     for (const OrderedJson& c : synthetic.at("patches")) {
-        const auto plan = fi::inkling_image_plan(width, height, options, c["budget"]);
+        const auto plan = fi::image_grid_plan(width, height, options, c["budget"]);
         expect(plan.width == c["size"][0] && plan.height == c["size"][1] &&
                    plan.grid_w == c["grid"][0] && plan.grid_h == c["grid"][1],
                "synthetic plan at budget " + c["budget"].dump());
@@ -921,6 +1103,7 @@ void test_image_prompt() {
         picture.media.kind       = ninfer::MediaKind::Image;
         picture.media.bytes      = std::move(png);
         picture.media.media_type = "image/png";
+        const ninfer::MessagePart last_picture = picture;
         input.messages.push_back(
             {.role  = ninfer::ChatRole::User,
              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "A"},
@@ -952,6 +1135,35 @@ void test_image_prompt() {
         expect(data.token_ids == expected, label + "the image's cells among the prompt's tokens");
         expect(!item.token_spans.empty() && item.token_spans.front().begin == begin,
                label + "the cells start after <|content_image|>");
+
+        // A cache boundary after a message's last part that is the picture (OpenAI's automatic
+        // boundary) lands at the end of its cells: the template writes nothing to close them.
+        ninfer::PromptInput last;
+        last.messages.push_back(
+            {.role  = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "A"}, last_picture}});
+        last.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        last.options.enable_thinking = false;
+        last.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+            .after_message_count      = 1,
+            .kind                     = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+            .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+            .after_message_part_count = 2});
+        const auto last_prompt = frontend.prepare(std::move(last));
+        const auto& last_data  = ninfer::models::qwen3_5::FrontendTestAccess::inspect(last_prompt);
+        const auto marked      = std::find_if(
+            last_data.context_cache.opportunities.begin(),
+            last_data.context_cache.opportunities.end(), [](const auto& opportunity) {
+                return ninfer::has_shared_candidate_evidence(
+                    opportunity.evidence, ninfer::SharedCandidateEvidence::ExplicitBoundary);
+            });
+        expect(marked != last_data.context_cache.opportunities.end() &&
+                   last_data.vision_items.size() == 1 &&
+                   last_data.vision_items.front().token_spans.size() == 1 &&
+                   marked->frontier ==
+                       last_data.vision_items.front().token_spans.front().begin +
+                           last_data.vision_items.front().token_spans.front().count,
+               label + "a boundary after the last part, a picture, follows its cells");
     }
     // A video is refused: Inkling 2 reads images only.
     const auto frontend = inkling_frontend(true);

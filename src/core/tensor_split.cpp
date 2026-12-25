@@ -66,6 +66,14 @@ std::vector<std::uint64_t> split_shares(std::uint64_t total, std::span<const std
     return out;
 }
 
+std::vector<std::uint64_t> split_experts(std::uint64_t total, std::span<const double> weights) {
+    const bool empty_root = weights.size() > 1 && weights.front() == 0.0;
+    auto ends =
+        split_shares(total, unit_positions(total, 1), empty_root ? weights.subspan(1) : weights);
+    if (empty_root) { ends.insert(ends.begin(), 0); }
+    return ends;
+}
+
 std::vector<std::uint64_t> unit_positions(std::uint64_t total, std::uint64_t unit) {
     if (unit == 0) { throw std::invalid_argument("a share unit must be positive"); }
     std::vector<std::uint64_t> out;
@@ -145,22 +153,24 @@ std::vector<double> fill_shares(std::span<const double> speed, std::span<const d
     }
 }
 
-std::vector<double> delivery_shares(std::span<const double> room, std::span<const double> bus,
-                                    double bytes, std::span<const double> speed) {
+std::vector<double>
+delivery_shares(std::span<const double> room, double bytes,
+                const std::function<std::vector<double>(DeliveryBandwidth)>& measure) {
     const std::size_t ranks = room.size();
-    if (ranks == 0 || bus.size() != ranks || speed.size() != ranks) {
-        throw std::invalid_argument("delivery shares need one room, bus and speed per rank");
-    }
+    if (!ranks) { throw std::invalid_argument("delivery shares need at least one rank"); }
     if (!std::isfinite(bytes) || bytes <= 0.0) {
         throw std::invalid_argument("delivery shares need the experts' bytes");
     }
-    require_positive(bus, "rank bus speeds");
     for (const double held : room) {
         if (!std::isfinite(held) || held < 0.0) {
             throw std::invalid_argument("rank cache rooms must be finite and not negative");
         }
     }
     const double held = std::accumulate(room.begin(), room.end(), 0.0);
+    const auto speed = measure(held >= bytes ? DeliveryBandwidth::Device : DeliveryBandwidth::Bus);
+    if (speed.size() != ranks) {
+        throw std::invalid_argument("delivery shares need one speed per rank");
+    }
     if (held >= bytes) {
         std::vector<double> capacity(ranks);
         for (std::size_t rank = 0; rank < ranks; ++rank) { capacity[rank] = room[rank] / bytes; }
@@ -168,6 +178,8 @@ std::vector<double> delivery_shares(std::span<const double> room, std::span<cons
     }
     // Rank r copies share[r] * bytes - room[r]; equal times over the buses leave each rank its room
     // plus `time` seconds of its bus, and the shares add up to every expert.
+    const auto& bus = speed;
+    require_positive(bus, "rank bus speeds");
     const double time = (bytes - held) / std::accumulate(bus.begin(), bus.end(), 0.0);
     std::vector<double> out(ranks);
     for (std::size_t rank = 0; rank < ranks; ++rank) {

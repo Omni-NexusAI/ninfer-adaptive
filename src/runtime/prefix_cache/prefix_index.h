@@ -112,11 +112,18 @@ struct MatchCandidate {
     std::uint32_t frontier         = 0;
     std::uint32_t path_blocks      = 0; // full blocks up to and including the anchor
     std::uint32_t host_only_blocks = 0; // path blocks without a device copy (needing H2D)
-    std::uint32_t filling_blocks   = 0; // path blocks another admission is already restoring
+    std::uint32_t filling_blocks   = 0; // path blocks another restore is still copying
     bool tail                      = false;
     bool tail_on_device            = false;
+    bool tail_filling              = false; // another restore is still copying the tail
     bool image_on_device           = false;
-    std::uint64_t restore_bytes    = 0;
+    std::uint64_t restore_bytes    = 0; // what resuming from it copies from the Host tier
+    // What other restores copy before its own copies run and before it can be resumed: its blocks
+    // and tail among them, or those restores as a whole where the caller knows their size.
+    std::uint64_t landing_bytes = 0;
+
+    // Whether part of it still arrives: it can be resumed once that restore has landed.
+    [[nodiscard]] bool filling() const noexcept { return filling_blocks != 0 || tail_filling; }
 };
 
 struct MatchResult {
@@ -284,6 +291,10 @@ public:
     std::uint32_t evict_backed_device_blocks(std::uint32_t blocks);
     [[nodiscard]] std::uint32_t device_evictable_blocks() const noexcept;
     [[nodiscard]] std::uint32_t device_backed_evictable_blocks() const noexcept;
+    // Admission may also reclaim a slot image together with its tail after the LRU runs out.
+    // Opportunistic cache writes and prefetch keep those pairs intact.
+    [[nodiscard]] std::uint32_t admission_reclaimable_blocks() const noexcept;
+    [[nodiscard]] bool evict_slot_tail();
 
     // ---- host residency (§9.3)
     // ------------------------------------------------------------------- Allocates a slab for a
@@ -462,6 +473,14 @@ private:
     void refresh_node(std::uint32_t node);
     void refresh_tail(std::uint32_t snapshot);
 
+    struct SlotVictims {
+        std::uint32_t superseded = kNoId;
+        std::uint32_t backed     = kNoId;
+        std::uint32_t unbacked   = kNoId;
+    };
+    [[nodiscard]] bool reclaimable_tail(std::uint32_t slot) const noexcept;
+    [[nodiscard]] SlotVictims slot_victims(bool tails_only) const;
+    void drop_device_image(std::uint32_t slot);
     std::uint32_t evict_device_entries(std::uint32_t blocks, bool unbacked);
     void lru_remove(std::uint32_t entry);
     void lru_append(std::uint32_t entry, std::uint8_t list);

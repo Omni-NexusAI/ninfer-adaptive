@@ -1,19 +1,23 @@
 # Field reports
 
-Measurements that users took on their own machines and sent as GitHub issues. Each report keeps
-its reporter's setup, method and caveats. The methods differ from the
-[project's methods](../performance.md), so these numbers are not read against the project's tables
+Measurements that users took on their own machines and sent as GitHub issues or in a model's
+Hugging Face discussions. Each report keeps its reporter's setup, method and caveats. The methods differ from the
+[project's methods](https://iamwavecut.github.io/ninfer-all/docs/performance.html), so these numbers are not read against the project's tables
 or against each other as a benchmark. [Send a report](#send-a-report) to add a card or a workload.
 
 | Card | OS | Model | Workload | Report |
 |---|---|---|---|---|
 | RTX 5070 Ti, 16 GB | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | single requests to 104K tokens, against llama.cpp | [RTX 5070 Ti](#rtx-5070-ti-windows-11) |
+| RTX 5070 Ti, 16 GB | Windows | Ternary Bonsai 2.5 27B PQ2_0 | a 9,329-token prompt and a 9,962-token answer with MTP 3 in a 200,000-token window | [RTX 5070 Ti: Bonsai 2.5](#rtx-5070-ti-ternary-bonsai-25) |
 | RTX 5080, 16 GB | Windows 11, WSL2 | Qwen3.8-27B GSQ-RCO IQ3_S | single requests to 160K tokens, largest windows | [RTX 5080](#rtx-5080-wsl2) |
+| RTX 4090, 24 GB | Windows | Qwen4 Heretic V2 | draft heads in three coding tasks and two power limits | [RTX 4090 Qwen4](#rtx-4090-qwen4-heretic-v2) |
+| RTX 4090, 48 GB (modified) | Windows 11 | Qwen4-35B-A3B FP8 | `--ada-fp8` against exact A16 with experts on disk, ~116K-token prompts; disk, host and device experts | [RTX 4090: Qwen4 FP8](#rtx-4090-48-gb-qwen4-35b-a3b-fp8-with-ada-fp8) |
 | RTX 4090, 24 GB | Windows | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | Qwen Code sessions with DFlash2 5 and 7 | [RTX 4090: DFlash2](#rtx-4090-qwen-code-with-dflash2) |
 | RTX 4090, 24 GB | Windows | Swift Qwen3.8 GSQ-RCO IQ3_S | agent traffic with MTP 3, four lanes and the hybrid prefix cache | [RTX 4090: MTP 3](#rtx-4090-agent-traffic-with-mtp-3-and-the-hybrid-prefix-cache) |
 | RTX 4080 and RTX 4090 | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S | Hermes Desktop | [RTX 4080 and 4090](#rtx-4080-and-rtx-4090-windows-11) |
 | RTX 4090, 24 GB | not given | Qwen3.8-27B UD-Q3_K_XL, GSQ-RCO IQ3_S | llmprobe's hard suite, 50 questions | [RTX 4090: llmprobe](#rtx-4090-llmprobe-hard-suite) |
 | RTX 5060 Ti, 16 GB, two and four | Linux | Qwen3.8-27B NVFP4 | `--tensor-parallel` prompts to 28.8K tokens, KV capacity | [RTX 5060 Ti](#rtx-5060-ti-two-and-four-cards) |
+| RTX 5060 Ti, 16 GB, two | Linux | Qwen4-35B-A3B UD-Q4_K_XL | `--tensor-parallel` without peer access, DFlash2: decode over restarts and releases | [RTX 5060 Ti: Qwen4-35B-A3B](#rtx-5060-ti-qwen4-35b-a3b-on-two-cards) |
 | Tesla T10, 16 GB, two | Linux | Inkling 2 Mini UD-IQ4_XS | `--tensor-parallel` without peer access, retrieval prompts to 261,760 tokens, against llama.cpp | [Tesla T10](#tesla-t10-two-cards) |
 | RTX 3070 Ti, 8 GB | Windows 11 | Inkling 2 Mini UD-IQ4_XS | experts in host memory, the largest context with `rk4v4`, a 168K-token retrieval prompt | [RTX 3070 Ti](#rtx-3070-ti-windows-11) |
 | RTX 3060, 12 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ2_S | a 3,038-token prompt with experts in host memory, two releases | [RTX 3060](#rtx-3060-wsl2) |
@@ -22,8 +26,14 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4080 SUPER, 16 GB | Linux | Inkling 2 Mini UD-Q3_K_XL | no speculation, DSpark and DFlash2 with 512- and 4,096-token prompts | [RTX 4080 SUPER](#rtx-4080-super-inkling-2-speculation) |
 | RTX 4090 D, 48 GB; RTX 5090, 32 GB | Windows | Edge0-145B NVFP4 | experts in host memory with and without CUDA Graphs, two expert-cache sizes | [RTX 4090 D and RTX 5090](#rtx-4090-d-and-rtx-5090-edge0-under-windows) |
 | Tesla T4, 16 GB | not given | none (synthetic BF16 inputs) | the grouped BF16 GEMV of #602 before and after: 576 cases against an FP64 dot, kernel times | [Tesla T4](#tesla-t4-grouped-bf16-gemv) |
-| RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | experts in host memory with and without CUDA Graphs over two releases | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
+| RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | host experts, CUDA Graphs and a second card with prefix reuse | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
 | RTX 5070, 12 GB | Linux | Qwen4-35B-A3B GSQ-RCO IQ3_S | experts in host memory without drafts, with DFlash2 and with MTP, two releases | [RTX 5070: Qwen4-35B-A3B](#rtx-5070-qwen4-35b-a3b-with-host-experts) |
+| RTX 4060, 8 GB and GTX 1080 Ti, 11 GB | Linux | Gemma 4 26B-A4B-it UD-IQ4_XS | 64K INT8 KV, with expert compute on both GPUs in the reporter's build | [RTX 4060 and GTX 1080 Ti](#rtx-4060-and-gtx-1080-ti-gemma-4) |
+| Tesla V100-SXM2, 16 GB | Windows 11, WDDM | Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS | one 169-token request with and without DFlash2, F16 KV, a 16,384-token window | [Tesla V100: Muse Glimmer](#tesla-v100-muse-glimmer-under-windows) |
+| RTX 3090 and RTX 5090 | not given | Inkling 2 Mini UD-IQ4_XS | admission and shared KV at 131,072 tokens | [Inkling 2](#inkling-2-on-rtx-3090-and-rtx-5090) |
+| RTX 5090, 32 GB | Linux | Mistral 5 Nano Preview MXFP4 | experts in host memory, four 262,144-token sequences: prompts to 128K with and without MTP 2, concurrent sessions, a coding eval | [RTX 5090: Mistral 5 Nano](#rtx-5090-mistral-5-nano-with-host-experts) |
+| RTX PRO 6000 Blackwell Workstation Edition, 96 GB | Windows 11, WSL2 | Mistral 5 Nano Uncensored MXFP4 | per-slot and paired CUDA graphs, two concurrent requests and a million-token prompt | [Mistral 5 Nano on RTX PRO 6000](#mistral-5-nano-on-rtx-pro-6000) |
+| RTX 3090, 24 GB | not given | DeepSeek-V4.1-Flash 1214 Q2_K-Fast | host experts and DSpark: no loop adapter, 0xMagnus's, early exit, Jason Titus's | [RTX 3090: DeepSeek-V4.1 loop adapters](#rtx-3090-deepseek-v41-loop-adapters) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -80,7 +90,46 @@ for the stock model (completion tokens over wall time).
 **Conversion without CUDA.** A PyTorch without CUDA converts with `--device cpu`; the converter's
 error message names the option.
 
+## RTX 5070 Ti: Ternary Bonsai 2.5
+
+Reported by Mecki77 in the
+[artifact's Hugging Face discussion](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all/discussions/2),
+6 December 2026.
+
+- NInfer-all `2026-12-06.2+bd95713` on an RTX 5070 Ti 16 GB under Windows. Mecki77 did not
+  report the driver version, the power limit or other workloads on the card.
+- [WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all),
+  with the Vision tower resident.
+
+The settings that decide memory and speed, from the reporter's configuration file:
+
+```ini
+max-context          = 200000
+kv-capacity          = 200000
+kv-dtype             = rk8v4
+max-concurrency      = 1
+gdn-state-fp16       = true
+host-cache-mib       = 0
+prefill-chunk        = 2048
+spec                 = mtp
+draft-tokens         = 3
+mtp-attention-window = 60000
+vision               = true
+vision-residency     = resident
+vision-max-merged    = 4096
+```
+
+One run of an IT forensics task with temperature 1.0, top-k 20 and top-p 0.95, without prefix
+reuse:
+
+| Prompt tokens | Output tokens | Prompt | Decode | Accepted drafts | VRAM in Task Manager |
+|---:|---:|---:|---:|---:|---:|
+| 9,329 | 9,962 | 3,780.13 tok/s (2.47 s) | 169.72 tok/s (58.69 s) | 5,906 of 12,168 (48.54%) | 14.8 GB |
+
 ## RTX 5080, WSL2
+
+The project also measured the RTX 5080 on Linux with [IQ3_S](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-27b)
+and [Inkling with host experts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini). This WSL2 report uses a different host and workload.
 
 Reported by @dzaurov in [iamwavecut/ninfer-all#270](https://github.com/iamwavecut/ninfer-all/issues/270),
 7 November 2026. The server runs daily as a Claude Code backend (`ANTHROPIC_BASE_URL`).
@@ -90,7 +139,7 @@ Reported by @dzaurov in [iamwavecut/ninfer-all#270](https://github.com/iamwavecu
 - Windows 11 Pro (build 26300), Core i7-14700, 32 GB of RAM; WSL2 (kernel 6.18) with Ubuntu 24.04,
   given 24 GB and 24 threads.
 - `master` at `bdb141f4`, a `120a` build with CUDA 13.3 and GCC 13 from
-  [the Linux instructions](../build-linux.md).
+  [the Linux instructions](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html).
 - ISTA-DASLab `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf`, converted with
   `--recipe qwen3_8_27b_gguf --components text,vision,mtp,dflash2 --proposal`.
 
@@ -152,7 +201,71 @@ started. The reporter puts WSL2's pinned-memory ceiling at about 13 to 14 GiB, w
 `ulimit -l` nor `LimitMEMLOCK=infinity` moves. Since
 [PR #559](https://github.com/iamwavecut/ninfer-all/pull/559) a part the host refuses gives up to
 4 GiB of the experts' pins back, and the context cache keeps what it could pin
-([Windows build](../build-windows.md#build)).
+([Windows build](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)).
+
+## RTX 4090 Qwen4 Heretic V2
+
+Reported by @spk-c in [#675](https://github.com/iamwavecut/ninfer-all/issues/675), December 2026.
+The reporter used an unlocked RTX 4090 and experimental SM89 kernels on Windows. The results
+describe that fork and hardware configuration. They do not isolate a change in a stock build.
+
+With UD-IQ4_XS, INT8 KV, CUDA 13.4, a Ryzen 9 9950X3D, 64 GB DDR5-6000 and a 450 W limit,
+all four variants passed the same three coding tasks at xhigh reasoning effort.
+
+| Drafter | Decode (tok/s) | Time (s) |
+|---|---:|---:|
+| Original MTP Q5_K | 235.1 | 43.47 |
+| MTP1207 Q5_K | 259.3 | 40.25 |
+| MTP1207 Q8_0 | 255.3 | 40.50 |
+| DFlash2 K6 | 306.8 | 34.38 |
+
+In a separate context sweep with two MTP drafts and min-p 0.9, the new Q5_K head decoded
+2.3% slower at 16K and 0.4% to 3.6% faster at 64K, 128K and 200K. With device experts and
+DFlash2 the two MTP versions gave 488.9 and 488.7 tok/s.
+
+For GSQ-RCO IQ3_S, DFlash2 Q8_0 K6, a Q8_0 table, INT8 KV and device experts, the reporter
+compared 450 W and 500 W in separate sessions. Across 10K, 50K, 100K, 150K and 200K, mean
+prefill rose from 9,171.9 to 9,385.4 tok/s and mean decode from 606.0 to 616.6 tok/s. Decode
+fell from 676.4 to 673.6 tok/s at 100K. An append to a cached 200K context took 641 and
+578 ms. All 15 pairs matched output tokens and acceptance. Sampled power averaged 425.2 and
+453.8 W with different sampling intervals.
+
+## RTX 4090 48 GB: Qwen4-35B-A3B FP8 with Ada FP8
+
+Reported by @lededev in [#949](https://github.com/iamwavecut/ninfer-all/issues/949),
+17 December 2026, after [#830](https://github.com/iamwavecut/ninfer-all/pull/830). The card is a
+modified RTX 4090 with 48 GB and the E4M3 rate unlocked, so these numbers do not describe a stock
+24 GB card. Windows 11 (WDDM, the card also drives the desktop), 128 GB of RAM, release
+`2026-12-17.3` (`2fe8401`, CUDA 13.4), yyrgzn's
+[Qwen4-35B-A3B FP8](https://huggingface.co/yyrgzn/Qwen4-35B-A3B-FP8-ninfer-v3) conversion with the
+BF16 [n-gram table](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all), and the
+release's disk recipe:
+
+```bash
+ninfer-serve Qwen4-35B-A3B-FP8-bf16src-ninfer-v3.ninfer --expert-residency disk \
+  --expert-cache-mib 30720 --kv-dtype fp8 --max-context 524288 --prefill-chunk 4096 \
+  --max-concurrency 2 --concurrent-prefill --spec mtp --draft-tokens 3 --draft-min-p 0.5 \
+  --no-cuda-graph --vision --default-reasoning-effort xhigh [--ada-fp8]
+```
+
+Each launch ran ten greedy probes at xhigh effort first (five MATH-500 and five C-Eval), then eight
+prompts of about 116K tokens built from nonce-unique chunks, so nothing was reused. The rates are
+the engine's own request lines.
+
+| Experts on disk | `--ada-fp8` (A8) | no flag (stored E4M3, exact A16) |
+|---|---:|---:|
+| Prompt, mean of 8 | 5,697 tok/s | 4,264 tok/s |
+| First token, mean | 20.5 s | 27.3 s |
+| Decode, mean of 10 probes | 144.3 tok/s | 144.4 tok/s |
+| MTP acceptance | 72.5% | 70.7% |
+
+The activation-policy line confirmed both routes (A8 kept for 322 uses with the flag, 322 demoted
+to A16 without it). Both gave the same final answer on 10 of 10 probes. The first prompt of a cold
+launch ran at 2,110 tok/s; the decode probes first warm the expert and OS caches.
+
+An earlier run read the prompts first, so its disk arm was measured cold. With `--ada-fp8` it gave
+4,110, 5,843 and 7,843 tok/s of prompt and 171.5, 172.8 and 174.4 tok/s of decode with the experts
+on disk, in host memory and on the GPU.
 
 ## RTX 4090: Qwen Code with DFlash2
 
@@ -161,7 +274,7 @@ and its [follow-up](https://github.com/iamwavecut/ninfer-all/issues/96#issuecomm
 17 to 20 October 2026: Qwen Code sessions with tool calls on an RTX 4090 (24 GB) under Windows.
 Both setups below name `--derive-session-keys` and `--auto-long-anchors`, which select the
 checkpoint catalog instead of the default hybrid prefix cache
-([`--use-alt-prefix-caching`](../serving.md#server-options)).
+([`--use-alt-prefix-caching`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#server-options)).
 
 ### DFlash2 5, Qwen3.8-27B IQ3_S
 
@@ -237,7 +350,7 @@ Code 0.25.3, a 176,128-token window, `rk4v4` with `--kv-capacity auto`, `--host-
   the template's default effort, `xhigh` for the Qwen3.8 template. In one session of 4 h 42 min,
   1,416,104 of 1,712,734 output tokens (82.7%) were thinking, with 23 compactions.
   `--default-reasoning-effort medium` sets the effort of every request that names none
-  ([reasoning effort](../serving.md#openai-chat-completions)).
+  ([reasoning effort](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions)).
 
 ## RTX 4090: agent traffic with MTP 3 and the hybrid prefix cache
 
@@ -302,12 +415,12 @@ A single cold prefill takes the same time with either cache.
   acceptance at 120K fell from 0.607 to 0.482.
 - **Concurrency.** Four lanes keep the same window and KV pool as one, and 2 to 4 of them were in
   use. Without `--default-max-tokens`, a request's output limit follows its lane's share of the
-  pool ([default output limit](../serving.md#default-output-limit)): a 60K prompt received 5,983
+  pool ([default output limit](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#default-output-limit)): a 60K prompt received 5,983
   tokens at four lanes and 71,519 at two, and long agent turns ended with
   `finish_reason=length`.
 - **Slow turns.** The request log attributes a slow turn: `prefix_reuse_path`,
   `prefix_cache_hit_tokens`, `computed_prefill_tokens` and the prefill, decode and first-token
-  times ([request log](../serving.md#structured-request-log)). `root` on an otherwise unchanged
+  times ([request log](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html#structured-request-log)). `root` on an otherwise unchanged
   long conversation marks a rewritten prefix: a compaction or summary, a changed system prompt or
   tool schema, or a client that serializes the history differently.
 
@@ -329,7 +442,7 @@ artifacts. llmprobe reports the decode rate and the time to the first token for 
 | Artifact | Decode | First token | Correct | Out of tokens | Tokens in / out | Wall time |
 |---|---:|---:|---:|---:|---:|---:|
 | Unsloth's UD-Q3_K_XL, converted by the reporter with `tools.convert` | 143.6 tok/s | 85 ms | 41 / 50 | 2 | 129,258 / 590,283 | 70 min 51 s |
-| `Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3` | 153.8 tok/s | 81 ms | 38 / 50 | 7 | 129,296 / 785,371 | 86 min 7 s |
+| `Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all` | 153.8 tok/s | 81 ms | 38 / 50 | 7 | 129,296 / 785,371 | 86 min 7 s |
 
 Three questions (6 points) separate the two scores; the standard error of the difference between
 two independent 50-question scores at these rates is about 8 points, and the report has no
@@ -387,6 +500,33 @@ at 6,441 tok/s; engine and artifact differ, so the reporter does not read it as 
 weights. Four cards hold 262,144 tokens with `--kv-capacity auto`, with 7.16, 4.04, 4.33 and
 4.33 GiB of weights; the startup report lists 5.25 GiB free.
 
+## RTX 5060 Ti: Qwen4-35B-A3B on two cards
+
+Reported by @Vidub2001 in [iamwavecut/ninfer-all#829](https://github.com/iamwavecut/ninfer-all/issues/829),
+14 and 15 December 2026: two RTX 5060 Ti 16 GB without peer access, a Ryzen 9 9900X, 64 GB of RAM,
+Linux, driver 620.73.04, the `cuda13.4` images. The model is a conversion of Unsloth's UD-Q4_K_XL
+with a Q8_0 n-gram table and RadixArk's DFlash2 drafter (Q8_0 projections).
+
+```bash
+ninfer-serve MODEL.ninfer --devices 0,1 --tensor-parallel --max-context 262144 --kv-dtype int8 \
+  --spec dflash2 --draft-tokens 4 --draft-min-p 0.7
+```
+
+| Release | Decode |
+|---|---:|
+| 2026-12-08.1 (`758baa4`) | 195.7 and 195.8 tok/s |
+| 2026-12-13.5 (`beb43bf`) | 206 or 193.5 tok/s by start, the lower in 7 of 8 starts on 15 December |
+| 2026-12-14.3 (`8b736a7`) | 188.7 and 188.8 tok/s, the exchange route not logged |
+| 2026-12-15.1 (`f657014`) | 204.8, 204.9 and 205.1 tok/s over three starts |
+
+Before `f657014` the startup measurement could keep either of two exchange routes, so the rate on
+`8b736a7` may be the slower route's;
+[#845](https://github.com/iamwavecut/ninfer-all/pull/845) made the choice repeat. Prompts about
+things that do not exist got a made-up answer in 23 of 197 samples on `758baa4`, 29 of 198 on
+`8b736a7` and, on 15 December, 29 of 198 on `beb43bf` and 30 of 200 on `f657014`: no difference
+between the releases (Fisher p = 0.46 and 1.0). The reporter's agent benchmark passed 44 of 44 public
+and 42 of 44 sealed tasks on `f657014`, 43 and 42 before.
+
 ## Tesla T10, two cards
 
 Reported by @uos1231234 in
@@ -396,7 +536,7 @@ Reported by @uos1231234 in
   access (`cudaDeviceCanAccessPeer` returns 0 both ways). Driver 615.71.09.
 - Ubuntu 22.04, Xeon E5-2686 v4 (36 threads), 31,924 MiB of RAM.
 - Release 2026-11-23.5 (`64dec86e`), the Linux x64 CUDA 13.4 package.
-- [WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-v3](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-v3/tree/50d6ad60cfcd170633ead778e3a09958fc1e7887),
+- [WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all),
   `Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer` (16,494,910,976 bytes).
 
 ```bash
@@ -450,7 +590,7 @@ ninfer-serve Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer --model-id inkling-2-mini
 
 The build measured here ran Inkling 2's passes with host experts eagerly under WDDM, without CUDA
 Graphs, and kept no memory free beside them. Inkling 2 now keeps its CUDA Graphs there
-([Windows build](../build-windows.md#build)) and the 320 MiB it keeps free for them, about 37,400
+([Windows build](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)) and the 320 MiB it keeps free for them, about 37,400
 tokens of `rk4v4` context (8.75 KiB a token) below the ceiling measured here.
 
 - **Largest context.** On the 128-token grid the largest `--max-context` that started was 243,200
@@ -490,7 +630,7 @@ One 3,038-token prompt, nothing reused, one request at a time:
 | `2a981ff602aa` + the same patch | 883 | 3.44 | 112 |
 
 The newer build delivers host experts with CUDA Graphs under WSL2, its copies running as a kernel
-([Windows build](../build-windows.md#build)); the older one ran those passes eagerly with the copy
+([Windows build](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)); the older one ran those passes eagerly with the copy
 engine. The runs were short and not interleaved, so the reporter treats the percentages as
 approximate.
 
@@ -530,7 +670,7 @@ The artifact was downloaded again between the runs (16,494,910,976 bytes, then 1
 the added drafter), and the device expert cache differed (5,378 and 5,694 MiB), so the reporter
 does not read it as a controlled comparison. 2026-11-27.5 copied host experts with a kernel under
 WDDM also without graphs; since [PR #557](https://github.com/iamwavecut/ninfer-all/pull/557) the
-eager path copies with the copy engine again ([Windows build](../build-windows.md#build)).
+eager path copies with the copy engine again ([Windows build](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)).
 
 **The window and the prompt chunk.** AbdulrahmanHashem's 13.2K-token agent prompts with DSpark 3
 (the default), mxfp8 KV, one sequence:
@@ -619,7 +759,7 @@ The RTX 5090's decode is that of the first request and of the last. With `NINFER
 the RTX 5090 decoded at 142 / 154 tok/s with graphs and the automatic cache, 103 / 146 with graphs
 and a 14,877 MiB cache, and 68 / 68 without graphs at that cache. No run hung or reported a device
 wait; `CUDA graphs ready` took 0.6 to 3.1 s. Edge0 keeps CUDA Graphs on Windows without
-`--cuda-graph` ([Windows build](../build-windows.md#build)), so the rows with `--cuda-graph` are the
+`--cuda-graph` ([Windows build](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)), so the rows with `--cuda-graph` are the
 default.
 
 ## RTX 4080 SUPER: Inkling 2 speculation
@@ -630,7 +770,7 @@ Reported by @phyrexia in
 - RTX 4080 SUPER 16 GB on a PCIe Gen3 x4 link, Linux, driver 580.196.07.
 - [Release 2026-11-29.6](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-11-29.6)
   (`427692bbc0f0`), the Linux CUDA 12.9 package.
-- [WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-v3](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-v3/tree/1bfa39d6ca13e2499b982ef0bd2ef303896d66eb),
+- [WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-all](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-all),
   the same target weights in every run.
 
 ```bash
@@ -654,7 +794,7 @@ At 4,096 tokens the three DFlash2 decode samples ranged from 304.77 to 305.92 to
 6.4% faster than DSpark at 512 tokens and 5.2% faster at 4,096, with 160 MiB more memory. At
 4,096 tokens both drafters measured 11.4-11.8% less prefill than no speculation; at 512 the three
 are within 0.7%. One workload of synthetic text at one sampling setting; the
-[Inkling 2 guide](../inkling2.md#dflash2) has where each drafter leads.
+[Inkling 2 guide](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#dflash2) has where each drafter leads.
 
 ## Tesla T4: grouped BF16 GEMV
 
@@ -709,13 +849,26 @@ ninfer-serve Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer --model-id qwen4 --max-con
 `--no-cuda-graph` served. 2026-12-05.6 serves with graphs
 ([#638](https://github.com/iamwavecut/ninfer-all/pull/638)): the UD-IQ4_XS artifact, experts in
 host memory, MTP with two drafts, the table in RAM; `CUDA graphs ready` took 751 ms and the server
-loaded in 28 to 52 s, also with a [loop adapter](../looped-qwen.md) of three passes. The reporter
+loaded in 28 to 52 s, also with a [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html) of three passes. The reporter
 gives ranges over their requests, without prompt lengths:
 
 | Release | CUDA Graphs | Decode (tok/s) | Prompt (tok/s) |
 |---|---|---:|---:|
 | 2026-12-05.1 | `--no-cuda-graph` | 56 to 61 | about 1,600 to 1,700 |
 | 2026-12-05.6 | on | 64 to 79 | about 1,600 to 1,700 |
+
+### RTX 3060 and RTX A2000 with prefix reuse
+
+In [#628](https://github.com/iamwavecut/ninfer-all/issues/628), @brettcampbell22 also ran the
+RTX 3060 with an RTX A2000 (8 GB, PCIe x4) without peer access. Release 2026-12-05.1 failed on
+the first request with a device allocation error. After [#725](https://github.com/iamwavecut/ninfer-all/pull/725),
+the reporter tested 2026-12-10.4 with UD-IQ4_XS, a 40,960-token context, `--devices 0,1`,
+experts in host memory, the IQ4_NL table in RAM, MTP with two drafts and prefix reuse on.
+
+All seven requests (25 to 33K prompt tokens) completed at 440 to 495 prompt tok/s and 64 to
+73 decode tok/s. After 60 seconds idle, the server reused 14,313 of 14,319 tokens and returned
+the first token in 0.76 s against 29 s cold. A different question on the same document reused
+13,568 tokens. The reporter saw no allocation or host-unregister errors in this run.
 
 ## RTX 5070: Qwen4-35B-A3B with host experts
 
@@ -740,8 +893,214 @@ mean of two runs:
 
 The loss without drafts comes from the hyper-connection reads, which 2026-12-07.4 moved to
 thread-block clusters on every Blackwell card: on this card they are slower at one token. The card's
-[device profile](../device-profiles.md#what-is-calibrated) now names the earlier launches where they
+[device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated) now names the earlier launches where they
 measured faster. The loss with drafts did not appear on two rented RTX 5070s.
+
+The reporter's [follow-up traces](https://github.com/iamwavecut/ninfer-all/issues/693#issuecomment-7510774309)
+show that copies submitted by the host wait in the CUDA queue during the last verification graph,
+which grew from 3 layers to 21. On a single Blackwell GPU, verification that waits on host-submitted
+expert copies now uses graphs of at most six layers.
+
+On a rented RTX 5070 at 250 W, shorter graphs increased decode throughput under a competing CUDA
+context by 75–81% with DFlash2 and 78–85% with MTP over three prompts. The idle changes were −0.9%
+to +2.4%. On an RTX PRO 6000 Blackwell Server Edition at 600 W, MTP went from 49.8–85.3 to
+79.9–133.6 tok/s under the competing context, a 53–60% gain, and changed by 1.0–1.7% at idle.
+Greedy token IDs matched for each prompt in both graph layouts. The RTX 5070 used GSQ IQ3_XXS and
+a BF16 n-gram table, and the RTX PRO 6000 used Q8_0 for both. The rented-host tests used a CUDA
+workload to compete for GPU time. The reporter's Wayland run used the released graph layout.
+
+## RTX 4060 and GTX 1080 Ti: Gemma 4
+
+Reported by @drgf2y7cb7-afk in
+[iamwavecut/ninfer-all#661](https://github.com/iamwavecut/ninfer-all/issues/661), 6 December 2026.
+
+The reporter ran a local build based on `cd09a9043d63` with CUDA 12.9.86 and GCC 14.2 on Linux,
+with a Ryzen 7 3700X. The RTX 4060 handled wide prefill. Both GPUs and eight CPU expert threads
+computed narrow calls and decode. The GTX 1080 Ti used the expert weights as stored. The server used
+65,536 positions of INT8 KV, a 4 GiB host prefix cache, one request at a time and no speculation.
+
+All 92 full-vocabulary logit comparisons matched exactly between the configurations. The report
+also records 46 replay comparisons per configuration. An installed-system check processed a
+63,000-token prompt and generated 32 tokens without truncation, with the Vision helper resident.
+
+| Workload | RTX 4060 only | RTX 4060 + GTX 1080 Ti |
+|---|---:|---:|
+| Saved 22.7K-token request, with no tool execution | 12.00 s | 11.17 s |
+| Cached 12K-token follow-up | 1.75 s | 1.42 s |
+| 11 input tokens, 128 generated tokens | 2.77 s | 2.91 s |
+
+These are single runs on the same host, binary, artifact and requests. The single-GPU run used
+a fixed 768 MiB expert cache. The two-GPU run used automatic expert caches and workspace reuse.
+The times measure the complete configurations. The Pascal path in this test was local to the
+reporter's build.
+
+## Tesla V100: Muse Glimmer under Windows
+
+Reported by @yugarbar in
+[iamwavecut/ninfer-all#1251](https://github.com/iamwavecut/ninfer-all/issues/1251), 23 December 2026.
+
+- Tesla V100-SXM2 16 GB (300 W, PCIe 3.0 x16), driver 581.57 in WDDM mode, the display on the
+  processor's integrated graphics; Windows 11 Pro (build 26300), Ryzen 7 5700GE, 64 GB of DDR4.
+- Release `2026-12-23.1`, the Windows package for CUDA 12.9, and
+  `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer`.
+
+```powershell
+.\ninfer.exe .\models\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer `
+  --embedding-residency host --kv-dtype fp16 --max-context 16384 `
+  --temperature 0 --reasoning-effort low --max-new 256 `
+  --prompt "Write a thread-safe bounded ring buffer in C++20 and explain its memory ordering."
+```
+
+| | DFlash2 7 (that release's default) | `--spec none` |
+|---|---:|---:|
+| Decode | 66.2 tok/s | 56.0 tok/s |
+| Prefill, 169 tokens | 288.1 tok/s | 295.8 tok/s |
+| Whole request, 256 tokens | 4.4 s | 5.1 s |
+| Weights on the GPU | 10.8 GiB | 9.24 GiB |
+| Planned device total | 12.2 GiB | 10.3 GiB |
+| Free after startup | 2.23 GiB | 4.17 GiB |
+
+DFlash2 accepted 128 of 287 drafts (44.6%), 2.35 tokens a round. The model loaded in 4.2 s. One run
+of each; a prompt this short does not show the card's prefill rate on longer ones.
+
+## Inkling 2 on RTX 3090 and RTX 5090
+
+@volkermauel reported the admission limit and measured a prototype in
+[#449](https://github.com/iamwavecut/ninfer-all/issues/449) and
+[#487](https://github.com/iamwavecut/ninfer-all/pull/487#issuecomment-7203968340).
+The 32 GiB RTX 5090 ran CUDA 13.x with driver 595.71. With Inkling 2 Mini UD-IQ4_XS,
+`rk4v4`, DSpark, eight slots and a 131,072-token context, the separate caches and drafter
+needed 16,351 MiB plus 512 MiB of workspace and graphs. Only 16,543 MiB was free.
+
+With paging, eight rounds of eight requests finished on the RTX 5090. The workload used
+275 of 16,416 groups. With speculation off, the reporter measured 1.2%, 2.8% and 4.2% less
+throughput than separate caches at one, four and eight clients, and 3.9% faster long prefill.
+
+On the contributor's four-slot build, one client decoded at 115.3 tokens/s with separate
+caches and 114.5 with paging on the RTX 3090, and at 193.2 and 201.8 on the RTX 5090. The
+reporter put the latter difference within run variation. Seven prompts gave identical output
+bytes on each card. These measurements cover the contributor's builds. The integrated
+[shared pool](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-kv-page-pool) uses a single budget and the engine's queue.
+
+## Mistral 5 Nano on RTX PRO 6000
+
+@lirexxx linked [the measurements and patches](https://github.com/kim-opensourcer/mistral-nano-cuda-graphs/tree/c95286f38616498f937e73186bddf16cd00bd3b2)
+in [#1170](https://github.com/iamwavecut/ninfer-all/issues/1170). The test ran the Uncensored v2
+MXFP4 artifact on one 96 GB RTX PRO 6000 Blackwell Workstation Edition at 600 W, with Docker
+under WSL2 on Windows 11, CUDA 13.4.3 and `sm_120a`. Both slots had a 1,048,576-token BF16
+cache. Experts and vision weights stayed on the GPU. The server used 8,192-token prompt
+chunks, two MTP drafts and an eight-token lookup.
+
+Both builds started from [2a09a2a47](https://github.com/iamwavecut/ninfer-all/commit/2a09a2a47c817749c933f63f0f14568b1c89aaac).
+E2 already captured CUDA graphs for each slot. B2 also captured verification of one draft
+per request in both slot orders. The rates below count both requests over their shared wall
+time, with ten pairs per workload. The prompts had 39 and 52 tokens. In each build, 36 of
+40 requests reused a prefix.
+
+| Workload | E2 tok/s | B2 tok/s |
+|---|---:|---:|
+| Prose | 268.11 | 393.40 |
+| Code | 233.75 | 421.09 |
+| Combined | 261.07 | 398.20 |
+
+Both builds generated 37,469 tokens and all 40 visible answer hashes matched. The paired
+runs took 143.519 s with E2 and 94.096 s with B2. With only one request active, the mean
+server decode rate over 12 requests was 327.64 tok/s with B2 and 326.24 and 327.97 tok/s
+in the two E2 controls. The reporter estimated about 10 MiB for the extra pair graphs.
+
+In a separate B2 test with an empty cache, a 1,000,207-token prompt took 94.29 s to process.
+The first token arrived at 94.65 s and the answer finished at 95.78 s. Both million-token
+prompts in the concurrent cold test finished in 192.31 s together. The reporter observed
+only one request ready to decode at a time in that test.
+
+## RTX 5090: Mistral 5 Nano with host experts
+
+Reported by @sersol-ai in [#955](https://github.com/iamwavecut/ninfer-all/issues/955),
+17 December 2026: one RTX 5090 32 GB at a 500 W limit (the default is 575 W), driver 620.73.04,
+PCIe 5.0 x16, no display; Ubuntu 26.04.1, a Ryzen 7 9800X3D and 64 GB of DDR5-6000. Release
+`2026-12-17.5` (`bc820f9`, CUDA 13.4, `120a`) with the published
+[Preview MXFP4](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all) file.
+
+```bash
+ninfer-serve NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
+  --expert-residency host --max-context 262144 --max-concurrency 4 \
+  [--spec mtp --draft-tokens 2] [--no-thinking]
+```
+
+For four sequences of 262,144 positions the engine kept 11,954 MiB of state and a 4,811 MiB expert
+cache on the GPU. Single requests at temperature 0, a nonce and filler, 256 tokens out, the median
+of three runs from the server's own timings, with `--no-thinking` (the model still reasons, about
+147 of the 256 tokens):
+
+| Drafts | Decode 4K / 32K / 128K | Prompt 4K / 32K / 128K | First token 4K / 32K / 128K |
+|---|---:|---:|---:|
+| MTP 2 | 109.5 / 105.0 / 99.8 tok/s | 4,203 / 6,854 / 6,645 tok/s | 1.02 / 4.83 / 19.31 s |
+| none | 100.6 / 99.6 / 93.8 tok/s | 4,341 / 6,930 / 6,697 tok/s | 0.97 / 4.76 / 19.15 s |
+
+MTP accepted 66, 61 and 63% of the drafts. With MTP 2, sessions started together, each with its
+own ~23K-token prompt and 512 tokens out over two turns:
+
+| Sessions | Total | Decode per session (p50) | First token p50 / max |
+|---:|---:|---:|---:|
+| 1 | 85.5 tok/s | 136.3 tok/s | 3.79 s |
+| 4 | 80.8 tok/s | 65.0 tok/s | 21.0 / 40.0 s |
+| 8 | 80.2 tok/s | 61.1 tok/s | 32.2 / 86.0 s |
+
+Two ~124K-token requests started together read their prompts one after the other, about 21 s
+each; the second one's first token came at about 43 s. With thinking on and MTP 2, 24 of 24
+samples of 12 coding problems passed their unit tests, and two single-file canvas pages of 83.8K
+and 83.9K tokens decoded at 125.3 and 137.3 tok/s and ran without errors.
+
+The 44.6 GiB of pinned experts and the default 8 GiB host KV tier left 1.2-2.9 GiB of the RAM
+free; swap did not grow. A request with tools was refused on this release:
+[#958](https://github.com/iamwavecut/ninfer-all/pull/958) added Mistral 5 tool calls in
+`2026-12-18.1`, and the published files carry the template since 18 December 2026.
+
+## RTX 3090: DeepSeek-V4.1 loop adapters
+
+Reported by @Dave3991 in [#1186](https://github.com/iamwavecut/ninfer-all/issues/1186#issuecomment-7956643888),
+22 December 2026: one RTX 3090 24 GB (420 W, PCIe 4.0 x16), an EPYC 7R13 with 48 cores and DDR4-3200, release
+`2026-12-22.5` with the built-in RTX 3090 device profile. The model was the reporter's own Q2_K-Fast
+conversion of DeepSeek-V4.1-Flash 1214 with some edited dense weights, the loop adapters the published
+overlays ([DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html)). Every expert was pinned in host memory, with two
+contexts of 524,288 tokens, `--spec dspark --draft-experts 64 --prefill-chunk 4096 --vision` and the Engram
+table. Greedy, one run per column, without an expert profile, tok/s:
+
+| | No adapter | 0xMagnus | 0xMagnus, `--loop-early-exit on` | Jason Titus |
+|---|---:|---:|---:|---:|
+| Decode, short code prompts (median of 3) | 59.1 | 36.6 | 51.1 | 48.4 |
+| Decode, thinking | 46.3 | 30.3 | 38.1 | 39.5 |
+| Decode after a 9,642-token prompt | 39.6 | 23.5 | 29.6 | 33.7 |
+| Prompt of 9,642 tokens | 535 | 257 | 258 | 422 |
+| Two requests at once, each | 21.3 | 13.6 | 18.7 | 17.5 |
+| Expert cache at start | 4,644 MiB | 3,524 MiB | 3,524 MiB | 3,860 MiB |
+
+DSpark's acceptance was 68-71% on average over 16 maths prompts in every column, and all four solved the
+16 questions. Tool calls, a JSON schema and an image input worked. Since `2026-12-22.7` a profile recorded
+on the base model works with `--loop-adapter`, and `--loop-scope thinking` runs one pass outside the
+reasoning; this report predates both.
+
+### Loops inside the reasoning only
+
+Reported by @Dave3991 in [#1222](https://github.com/iamwavecut/ninfer-all/issues/1222#issuecomment-8027282468),
+24 December 2026: one RTX 3090, release `2026-12-23.1`, the Q2_K-Fast conversion with every expert in host
+memory, DSpark drafts and two contexts of 524,288 tokens, Jason Titus's adapter with
+`--loop-scope thinking`. One answer a question at temperature 0, high reasoning effort and a thinking
+budget of 16,384 tokens:
+
+| | No adapter | Jason Titus |
+|---|---:|---:|
+| SuperGPQA, hard science, 98 questions | 64 | 63 |
+| LiveCodeBench, hard, 49 questions | 39 | 38 |
+| Output | 806,149 tokens | 671,793 tokens |
+| Time | 282 min | 302 min |
+| Decode over these answers | 49.4 tok/s | 38.7 tok/s |
+| Decode of code without thinking | 58.5 tok/s | 56.1 tok/s |
+| Prompt of 9,642 tokens | 587 tok/s | 460 tok/s |
+
+Six of the 147 questions differ, two in favour of the adapter and four against it: −1.4 points with a 95%
+interval of −4.6 to +1.9. In three of those four both columns used the whole thinking budget. The 294 long
+answers ran without errors.
 
 ## Send a report
 

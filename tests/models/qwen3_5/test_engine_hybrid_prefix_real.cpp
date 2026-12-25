@@ -701,12 +701,12 @@ int exercise_full_pool(const char* artifact) {
         std::uint32_t budget = 0;
         ninfer::GenerationResult result;
     };
-    const auto run = [&] {
+    const auto run = [&](std::uint32_t limit = 0) {
         ninfer::PreparedPrompt prompt = engine.prepare(conversation(messages));
         Run out{.budget = engine.concurrent_output_budget(prompt), .result = {}};
         CancelAfterTokensSink sink(kBlock + 16U);
         out.result = engine
-                         .submit(std::move(prompt), greedy(out.budget),
+                         .submit(std::move(prompt), greedy(limit == 0 ? out.budget : limit),
                                  ninfer::OutputConsumerMode::Streaming,
                                  ninfer::GenerationObservationOptions{.live_timings = true})
                          .wait(&sink, ninfer::CancellationView([&sink] { return sink.reached(); }));
@@ -740,6 +740,14 @@ int exercise_full_pool(const char* artifact) {
         std::cerr << "full-pool: taps=" << stats.hybrid_taps_created
                   << " skipped=" << stats.hybrid_taps_skipped
                   << " hits=" << stats.hybrid_snapshot_hits << '\n';
+        ++failures;
+    }
+    // An explicit limit may need every page, including the cached opener's tail. It must
+    // start even if that means foregoing the hit, and produce the same greedy prefix.
+    const Run full = run(context - n);
+    if (first.result.generated_token_ids.empty() || full.result.generated_token_ids.empty() ||
+        full.result.generated_token_ids.front() != first.result.generated_token_ids.front()) {
+        std::cerr << "full-pool: an explicit full-context request failed to resume generation\n";
         ++failures;
     }
     return failures;
@@ -1121,6 +1129,48 @@ int exercise_vision(const char* artifact) {
     if (first.generated_token_ids.size() != 4 || other.generated_token_ids.size() != 4) {
         std::cerr << "vision: generation did not complete\n";
         ++failures;
+    }
+
+    // An image takes fewer rotary positions than tokens, so the text after it goes on at a position
+    // short of its index. A turn that resumes behind the image keeps that offset, also where a turn
+    // of another conversation without an image ran in between.
+    const auto next_turn = [&](bool reuse) {
+        ninfer::PromptInput input = prompt(first_image, "Describe the image.");
+        input.messages.push_back(text_message(ninfer::ChatRole::Assistant,
+                                              "Diagonal stripes run from dark blue to pale green."));
+        input.messages.push_back(text_message(
+            ninfer::ChatRole::User, "Name the darkest colour of the picture and where it lies."));
+        ninfer::RequestOptions options       = greedy(1);
+        options.execution.allow_prefix_reuse = reuse;
+        options.execution.logprobs           = true;
+        options.execution.readout_tokens     = {9, 13, 220, 1000, 4000};
+        return engine.generate(engine.prepare(input), options);
+    };
+    const ninfer::GenerationResult cold = next_turn(false);
+    for (const bool interleaved : {false, true}) {
+        if (interleaved) {
+            (void)engine.generate(
+                engine.prepare(conversation({text_message(ninfer::ChatRole::User, "Say hello.")})),
+                greedy(1));
+        }
+        const ninfer::GenerationResult warm = next_turn(true);
+        const ninfer::TokenLogprob& a       = cold.content_logprobs.at(0);
+        const ninfer::TokenLogprob& b       = warm.content_logprobs.at(0);
+        float worst = a.readout.size() == 5 && b.readout.size() == 5 ? 0.0F : INFINITY;
+        for (std::size_t k = 0; worst != INFINITY && k < a.readout.size(); ++k) {
+            worst = std::max(worst, std::fabs(a.readout[k] - b.readout[k]));
+        }
+        std::cout << "vision: the next turn reused " << warm.reused_prompt_tokens << " of "
+                  << warm.prompt.prompt_tokens << " tokens, largest log probability change " << worst
+                  << '\n';
+        // Two BF16 steps of a logit between 32 and 64: the chunks round differently.
+        if (warm.reused_prompt_tokens + 64U < first.prompt.prompt_tokens || a.id != b.id ||
+            !(worst <= 0.51F)) {
+            std::cerr << "vision: the next turn gave token " << b.id << " (logprob " << b.logprob
+                      << ") from the cache, token " << a.id << " (logprob " << a.logprob
+                      << ") without it\n";
+            ++failures;
+        }
     }
 
     // A media item shorter than a block: a single-frame clip after a paragraph of the user's text,

@@ -9,11 +9,13 @@
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/weights.h"
 #include "ninfer/ops/weight_input.h"
+#include "ninfer/types_fwd.h"
 
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace ninfer::models::qwen3_5 {
 
@@ -24,6 +26,10 @@ struct InstanceInfo {
     std::string metadata_json;
     std::string provenance_json;
     artifact::ArtifactId artifact_id{};
+    // The artifact's own identity, whatever overlays are attached (artifact::Reader): the one a
+    // routing profile names, since an overlay leaves the text layers' routed experts as they are.
+    artifact::ArtifactId base_artifact_id{};
+    std::vector<std::vector<std::uint64_t>> expert_counts;
 };
 
 class LoadPlan;
@@ -131,6 +137,7 @@ public:
 private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
                                                     const StartupObserver*,
+                                                    const DiagnosticObserver*,
                                                     const artifact::MaterializeOptions&);
     Model(Config config, LoadOptions options, ModelWeights weights, std::vector<BoundWeight> bound,
           AuxiliaryReplicas replicas, FrontendResources resources, InstanceInfo info,

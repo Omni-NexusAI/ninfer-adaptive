@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 
 #include "core/expert_route_bias.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -239,6 +240,20 @@ void index_scores(const ScoreArgs& args, cudaStream_t stream);
 void candidate_lists(const std::uint32_t* mask, int words, int tokens, int group, int capacity,
                      std::int32_t* list, std::int32_t* counts, cudaStream_t stream);
 
+// A split selection (select_candidates, select_topk): `parts` CTAs a row, each of a part of the
+// row's values, the last of them to finish selecting among the parts' choices `chosen`
+// [T][parts][k], with a counter a row, `done` [T], zero before each call and after it. One part
+// selects each row in one CTA. The result is the one CTA's.
+struct SelectSplit {
+    int parts            = 1;
+    std::int32_t* chosen = nullptr;
+    unsigned* done       = nullptr;
+};
+// The parts of a split selection of each of `count` rows' k of at most n values on a device of
+// `multiprocessors` SMs: about sqrt(n / k), where the parts' and the choices' selections take as
+// long; 1 below three parts and where the rows alone fill half the SMs.
+int select_parts(int n, int k, int count, int multiprocessors);
+
 // The candidate blocks of each row (scores [T][width] of its visible positions): the `keep` blocks
 // of `block` positions with the highest maximum score, the block of its last visible position
 // always among them, blocks without a finite score never (lower block first among equal maxima);
@@ -246,7 +261,8 @@ void candidate_lists(const std::uint32_t* mask, int words, int tokens, int group
 // `stride` is at least the blocks of `width` positions.
 void select_candidates(const float* scores, int width, int tokens, const std::int32_t* positions,
                        int ratio, int block, int keep, std::uint32_t* mask, int words,
-                       float* scratch, int stride, cudaStream_t stream);
+                       float* scratch, int stride, cudaStream_t stream,
+                       const SelectSplit& split = {});
 
 // The k highest finite scores of each row's visible positions (lower position first among equal
 // scores), as positions in ascending order, -1 past the row's count: out [T][k].
@@ -262,7 +278,7 @@ struct ListedRows {
 };
 void select_topk(const float* scores, int width, int tokens, const std::int32_t* positions,
                  int ratio, int k, const ListedRows& listed, std::int32_t* out,
-                 cudaStream_t stream);
+                 cudaStream_t stream, const SelectSplit& split = {});
 
 // Sparse attention of each row's heads over its window (positions p - window_size + 1 .. p, none
 // below window_floor, from slot position % ring of the window cache, window_size at most the ring
@@ -312,17 +328,23 @@ void route(const float* logits, const float* bias, int tokens, int experts, int 
 
 // out[r][i] = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)) for rows of [g (width);
 // u (width)] FP32 x, `x_stride` apart, g and u first multiplied by scale[r / per_token] (when
-// given) and rounded to BF16; out rows `out_stride` apart.
+// given) and rounded to BF16; out rows `out_stride` apart. With `split`, x holds the g rows of
+// every row and then their u rows, `rows` rows of x_stride values each.
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream);
-// The same middles of `pairs` rows (x_stride = 2 width, per_token pairs a token) as the down
-// product's matrix activation `out` of plan `plan` (gguf::moe_matrix_activation of the down type
-// over width): the bytes gguf::quantize_moe_matrix_activation writes from them in `routing`'s
-// order.
+                    cudaStream_t stream, bool split = false);
+// The same middles of `pairs` rows (x_stride = 2 width, or width with `split`; per_token pairs a
+// token) as the down product's matrix activation `out` of plan `plan` (gguf::moe_matrix_activation
+// of the down type over width): the bytes gguf::quantize_moe_matrix_activation writes from them in
+// `routing`'s order.
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           bool split = false);
+// Fused clamped_swiglu + quantize_vector_activation (non-transposed planar q8_1) for decode.
+void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                           const float* scale, int per_token, void* out_q8, cudaStream_t stream,
+                           bool split = false);
 
 // y[t] += the routed experts' output: sum_k weights[t * top_k + k] rows[t * top_k + k], or the
 // 2^-32 fixed-point sums fixed[t].
@@ -341,9 +363,6 @@ void moe_combine(const MoeCombineArgs& args, cudaStream_t stream);
 // theirs, modulo 2^64.
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,
                std::int64_t n, cudaStream_t stream);
-
-// IQ4_NL rows of 256 values (144 bytes each) as BF16.
-void engram_rows(const std::uint8_t* rows, int count, __nv_bfloat16* out, cudaStream_t stream);
 
 // The Engram's addition to each stream: key[s] and value from bf16(kv[t]) ([S][H] keys, then H
 // values),
@@ -376,6 +395,19 @@ void unscale_columns(__nv_bfloat16* out, std::int64_t out_stride, int out_rows, 
 // one of dst_ring (position p in slot p % ring of each).
 void ring_copy(const std::uint8_t* src, int src_ring, std::uint8_t* dst, int dst_ring, int begin,
                int end, cudaStream_t stream);
+
+// Every sequence's rings of one visit, and those of another that take rows of them.
+struct RingPair {
+    const std::uint8_t* from = nullptr;
+    std::uint8_t* to         = nullptr;
+};
+
+// `rows` decode rows' window rows (row r in slot positions[r] % ring of sequences[r]'s ring, the
+// rings `stride` bytes apart), copied from each pair's rings to its other's. With `flags` (one a
+// row) only the rows whose flag is not 0.
+void ring_mirror(std::span<const RingPair> pairs, int ring, std::int64_t stride,
+                 const std::int32_t* sequences, const std::int32_t* positions,
+                 const std::int32_t* flags, int rows, cudaStream_t stream);
 
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream);
 

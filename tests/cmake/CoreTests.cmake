@@ -16,6 +16,7 @@ ninfer_add_test(ninfer_multi_gpu_test
           "${CMAKE_CURRENT_LIST_DIR}/../test_stage_plan.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../test_tensor_split.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../test_peer_preflight.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/../test_gpu_socket.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../test_kv_cache_ranks.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../test_stage_link.cu"
           "${CMAKE_CURRENT_LIST_DIR}/../test_tensor_parallel.cu"
@@ -69,6 +70,14 @@ set_tests_properties(
 
 ninfer_add_test(ninfer_disk_kv_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_disk_kv_store.cpp"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_snapshot_file_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_snapshot_file.cpp"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_file_read_pool_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_file_read_pool.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_file_read_queue_test
@@ -127,8 +136,16 @@ ninfer_add_test(ninfer_decode_graph_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../t
 ninfer_add_test(ninfer_tensor_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tensor.cpp"
   LIBRARIES ninfer_core)
 
-ninfer_add_test(ninfer_arena_test        SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena.cpp"
+# Keep the registration and allocation failure cases local to this executable.
+ninfer_add_test(ninfer_arena_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena.cpp"
   LIBRARIES ninfer_core)
+if(NOT MSVC)
+  target_compile_definitions(ninfer_arena_test PRIVATE NINFER_TEST_LINK_WRAP=1)
+  target_link_options(ninfer_arena_test PRIVATE
+    "LINKER:--wrap=cudaHostRegister"
+    "LINKER:--wrap=cudaHostAlloc")
+endif()
 
 ninfer_add_test(ninfer_layout_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_layout.cpp"
   LIBRARIES ninfer_core)
@@ -138,6 +155,10 @@ ninfer_add_test(ninfer_materialization_budget_test SOURCES "${CMAKE_CURRENT_LIST
 
 ninfer_add_test(ninfer_kv_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_cache.cpp"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_device_readback_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_readback.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_state_store_test
@@ -153,6 +174,7 @@ set_tests_properties(
   ninfer_decode_graph_test
   ninfer_arena_test
   ninfer_kv_cache_test
+  ninfer_device_readback_test
   ninfer_state_store_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -163,7 +185,7 @@ ninfer_add_test(ninfer_host_timing_test
 # Standalone: the chat-template test runs it as an executable path.
 ninfer_add_test(ninfer_jinja_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_jinja.cpp"
-  LIBRARIES ninfer_jinja ninfer::json)
+  LIBRARIES ninfer_jinja ninfer_text ninfer::json)
 
 add_test(NAME ninfer_chat_templates_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_chat_templates.py
@@ -173,8 +195,16 @@ ninfer_add_test(ninfer_structured_output_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_structured_output.cpp"
   LIBRARIES ninfer_text ninfer::json)
 
+ninfer_add_test(ninfer_exact_json_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_exact_json.cpp"
+  LIBRARIES ninfer_text ninfer::json)
+
 ninfer_add_test(ninfer_bad_words_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_bad_words.cpp"
+  LIBRARIES ninfer_text)
+
+ninfer_add_test(ninfer_banned_scripts_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_banned_scripts.cpp"
   LIBRARIES ninfer_text)
 
 ninfer_add_test(ninfer_unicode_scalar_output_test

@@ -30,7 +30,9 @@ void require_string_hint(const Json& body, const char* key, std::size_t max_byte
     }
 }
 
-std::string require_function_name(const Json& object, const char* param) {
+// The charset binds definitions and references (`definition`). A call of the history keeps the name
+// the model wrote, which any reply may hold.
+std::string require_function_name(const Json& object, const char* param, bool definition = true) {
     if (!object.contains("name") || !object.at("name").is_string()) {
         bad_request("function name must be a string, got " +
                         std::string(object.contains("name")
@@ -39,7 +41,8 @@ std::string require_function_name(const Json& object, const char* param) {
                     param);
     }
     const std::string name = object.at("name").get<std::string>();
-    if (!valid_tool_name(name, kMaximumToolNameLength)) {
+    if (name.empty()) { bad_request("function name must not be empty", param); }
+    if (definition && !valid_tool_name(name, kMaximumToolNameLength)) {
         bad_request("function name '" + ascii_preview(name) + "' (" +
                         std::to_string(name.size()) + " bytes) must match [A-Za-z0-9_-]{1," +
                         std::to_string(kMaximumToolNameLength) + "}",
@@ -83,19 +86,20 @@ std::string require_namespace_tool_name(const Json& object) {
     return name;
 }
 
-OpenAIResponsesFunctionIdentity function_identity(const Json& object, const char* param) {
-    return OpenAIResponsesFunctionIdentity{.name = require_function_name(object, param),
+OpenAIResponsesFunctionIdentity function_identity(const Json& object, const char* param,
+                                                  bool definition = true) {
+    return OpenAIResponsesFunctionIdentity{.name = require_function_name(object, param, definition),
                                            .wire_namespace =
                                                optional_namespace_name(object, param)};
 }
 
 std::string lower_function_identity(
     const OpenAIResponsesFunctionIdentity& identity,
-    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities,
-    const char* param) {
+    std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities, const char* param,
+    bool definition = true) {
     const std::string engine_name =
         identity.wire_namespace ? *identity.wire_namespace + "__" + identity.name : identity.name;
-    if (!valid_tool_name(engine_name, kMaximumToolNameLength)) {
+    if (definition && !valid_tool_name(engine_name, kMaximumToolNameLength)) {
         bad_request("flattened function identity '" + engine_name +
                         "' exceeds the Engine tool-name contract [A-Za-z0-9_-]{1," +
                         std::to_string(kMaximumToolNameLength) + "}",
@@ -363,7 +367,7 @@ ParsedMessage parse_message_item(const Json& item, std::size_t index,
     return parsed;
 }
 
-std::string parse_reasoning_item(const Json& item, Json& canonical) {
+std::string parse_reasoning_item(const Json& item, Json& canonical, bool lenient) {
     const bool has_encrypted =
         item.contains("encrypted_content") && !item.at("encrypted_content").is_null();
     if (has_encrypted && !item.at("encrypted_content").is_string()) {
@@ -391,11 +395,22 @@ std::string parse_reasoning_item(const Json& item, Json& canonical) {
         text += part.at("text").get<std::string>();
         content.push_back(Json{{"type", "reasoning_text"}, {"text", part.at("text")}});
     }
-    if (text.empty() &&
+    // This server's own mirror of the text stands in for a client that keeps nothing else.
+    if (text.empty() && has_encrypted) {
+        const std::string& mirror = item.at("encrypted_content").get_ref<const std::string&>();
+        if (mirror.starts_with(kReasoningMirror) && mirror.size() > kReasoningMirror.size()) {
+            text    = mirror.substr(kReasoningMirror.size());
+            content = Json::array({Json{{"type", "reasoning_text"}, {"text", text}}});
+        }
+    }
+    // A client may replay only the display summary or another server's encrypted_content. In
+    // lenient mode those fields stay on the canonical Item. Only raw reasoning enters the prompt.
+    if (!lenient && text.empty() &&
         (has_encrypted || (item.contains("summary") && !item.at("summary").is_null() &&
                            !item.at("summary").empty()))) {
-        bad_request("reasoning Items require raw reasoning_text; summary or encrypted content "
-                    "cannot reconstruct the model context",
+        bad_request("reasoning Items require raw reasoning_text or the encrypted_content this "
+                    "server wrote; a summary or other encrypted content cannot reconstruct the "
+                    "model context",
                     "input", "reasoning_content_not_supported");
     }
 
@@ -449,12 +464,13 @@ ToolCall parse_function_call_item(
         bad_request("function_call must contain a non-empty call_id", "input");
     }
     call.id                                        = item.at("call_id").get<std::string>();
-    const OpenAIResponsesFunctionIdentity identity = function_identity(item, "input");
-    call.name = lower_function_identity(identity, identities, "input");
+    const OpenAIResponsesFunctionIdentity identity = function_identity(item, "input", false);
+    call.name = lower_function_identity(identity, identities, "input", false);
     if (!item.contains("arguments") || !item.at("arguments").is_string()) {
         bad_request("function_call arguments must be a JSON string", "input");
     }
-    call.arguments_json  = item.at("arguments").get<std::string>();
+    call.arguments_json = item.at("arguments").get<std::string>();
+    refuse_deep_json(call.arguments_json, "function_call arguments", "input");
     const Json arguments = Json::parse(call.arguments_json, nullptr, false);
     if (arguments.is_discarded() || !arguments.is_object()) {
         bad_request("function_call arguments must encode a JSON object", "input");
@@ -516,8 +532,9 @@ ChatTurn parse_function_call_output_item(
     }
     std::optional<OpenAIResponsesFunctionIdentity> asserted_identity;
     if (has_name) {
-        asserted_identity     = function_identity(item, "input");
-        turn.tool_result_name = lower_function_identity(*asserted_identity, identities, "input");
+        asserted_identity = function_identity(item, "input", false);
+        turn.tool_result_name =
+            lower_function_identity(*asserted_identity, identities, "input", false);
     }
     if (item.at("output").is_string()) {
         turn.content.push_back(
@@ -539,6 +556,13 @@ ChatTurn parse_function_call_output_item(
                 part.kind     = ContentKind::Image;
                 part.type_raw = type;
                 part.source   = parse_image_source(value, part);
+                apply_shared_breakpoint(part, value, breakpoint_count);
+                turn.content.push_back(std::move(part));
+            } else if (type == "input_video") {
+                ContentPart part;
+                part.kind     = ContentKind::Video;
+                part.type_raw = type;
+                part.source   = parse_video_source(value);
                 apply_shared_breakpoint(part, value, breakpoint_count);
                 turn.content.push_back(std::move(part));
             } else if (type == "input_file") {
@@ -583,6 +607,7 @@ struct AssistantInputRun {
     explicit AssistantInputRun(bool lenient) : lenient_(lenient) { reset(); }
 
     void append_reasoning(std::string reasoning, std::size_t index) {
+        if (lenient_ && reasoning.empty()) { return; }
         switch (phase) {
         case AssistantInputPhase::Empty:
             turn.reasoning_content = std::move(reasoning);
@@ -694,7 +719,8 @@ void parse_input(const Json& input, OpenAIResponsesPromptRequest& out,
                 out.input_turns.push_back(std::move(message.turn));
             }
         } else if (type == "reasoning") {
-            assistant.append_reasoning(parse_reasoning_item(item, canonical), index);
+            assistant.append_reasoning(
+                parse_reasoning_item(item, canonical, lenient_assistant_history), index);
         } else if (type == "function_call") {
             assistant.append_call(parse_function_call_item(item, canonical, identities));
         } else if (type == "function_call_output") {
@@ -1250,6 +1276,7 @@ void validate_common_top_level(const Json& body, bool create) {
     static const std::unordered_set<std::string> create_fields = {"access_programs",
                                                                   "background",
                                                                   "bad_words",
+                                                                  "banned_scripts",
                                                                   "chat_template_kwargs",
                                                                   "client_metadata",
                                                                   "context_management",
@@ -1343,6 +1370,7 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
     out.stream                  = optional_bool(body, "stream", false);
     out.prompt.generation.thinking_budget = parse_thinking_budget_field(body);
     out.prompt.generation.bad_words       = parse_bad_words_field(body);
+    out.prompt.generation.banned_scripts  = parse_banned_scripts_field(body);
     validate_metadata(body, out.metadata);
 
     // Codex attaches per-request tracing information here. It is an opaque client hint and has no

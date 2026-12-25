@@ -7,10 +7,25 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string_view>
 #include <vector>
 
 namespace ninfer::models {
+
+// What decides which host experts are pinned when the host cannot pin every one
+// (models::order_pinned_experts).
+struct ExpertPinning {
+    // An empty --expert-profile path selects embedded counts, then the family profile.
+    std::filesystem::path profile;
+    // --expert-cache-mib, the device memory asked for the expert cache; unset: automatic.
+    std::optional<std::uint64_t> cache_bytes;
+    // What the run pins after the weights at a size somebody asked for, which the experts leave
+    // free (artifact::MaterializeOptions::later_pins_bytes).
+    std::uint64_t later_pins_bytes = 0;
+
+    bool operator==(const ExpertPinning&) const = default;
+};
 
 struct LoadOptions {
     EnginePurpose purpose          = EnginePurpose::Generation;
@@ -31,6 +46,9 @@ struct LoadOptions {
     // Host as Device.
     EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
     ExpertResidency expert_residency = ExpertResidency::Device;
+    ExpertPinning expert_pinning;
+    std::optional<std::uint32_t> experts_per_token;
+    bool expert_token_alpha = false;
     // Execution selection carried with the instance: admit the integer small-T gate_up route at
     // verify widths (see execution::DenseParameters::verify_gate_up_policy).
     bool mlp_a8_decode = false;
@@ -38,11 +56,16 @@ struct LoadOptions {
     bool prefill_a8 = true;
     // Admit the NVFP4 W4A8 (int8-activation) family; see EngineOptions::nvfp4_w4a8_int.
     bool nvfp4_w4a8_int = false;
+    // See EngineOptions::fp8_fuse_rmsnorm / fp8_fuse_gated_norm: the FP8 A8 producer-norm fusions.
+    bool fp8_fuse_rmsnorm = false;
+    bool fp8_fuse_gated_norm = false;
+    // Admit the FP8 A8 routes on sm_89 ranks; see EngineOptions::ada_fp8.
+    bool ada_fp8 = false;
     // Prefer the dequantising NVFP4 A16 routes over a native-FP4 card's A4 permission; see
     // EngineOptions::nvfp4_w4a16.
     bool nvfp4_w4a16 = false;
     // See EngineOptions::prefill_cublas: hands wide prefill GEMMs to cuBLAS, a further quality
-    // trade on top of prefill_a8 and therefore off unless asked for.
+    // trade on top of prefill_a8 and therefore off unless asked for (or EngineOptions::fast_prefill).
     bool prefill_cublas = false;
     // See EngineOptions::prefill_cublas_projections.
     bool prefill_cublas_projections = true;
@@ -132,6 +155,8 @@ struct LoadOptions {
             return "dflash2";
         case SpeculativeBackend::DSpark:
             return "dspark";
+        case SpeculativeBackend::DMtp:
+            return "dmtp";
         case SpeculativeBackend::DSpine:
             return "dspine";
         }
@@ -167,6 +192,21 @@ struct LoadOptions {
     return head == ProposalHead::Optimized ? ProposalHead::Optimized : ProposalHead::Full;
 }
 
+// How the run pins its host experts. A host tier of the context cache or of the KV cache with a size
+// somebody asked for (--host-cache-mib N, --kv-host-mib N) or that cannot shrink (the hybrid
+// cache's default) is pinned after them, so they leave it free; an automatic one and the default of
+// the families with a core of their own take what is left.
+[[nodiscard]] inline ExpertPinning expert_pinning(const EngineOptions& options) {
+    const ContextCacheOptions& cache = options.context_cache;
+    const std::uint64_t context      = cache.enabled && !cache.host_cache_auto
+                                           ? cache.host_cache_budget_bytes.value_or(0)
+                                           : 0;
+    const std::uint64_t kv = options.kv_host_tier.automatic ? 0 : options.kv_host_tier.bytes;
+    return {.profile          = options.hybrid_experts.routing_profile,
+            .cache_bytes      = options.expert_cache_bytes,
+            .later_pins_bytes = context + kv};
+}
+
 [[nodiscard]] inline LoadOptions load_options(const EngineOptions& options) noexcept {
     return {.purpose        = options.purpose,
             .vision         = options.enable_vision,
@@ -180,11 +220,17 @@ struct LoadOptions {
             .mtp_experts_q4 = options.mtp_experts_q4,
             .embedding_residency = options.embedding_residency,
             .expert_residency = options.expert_residency,
+            .expert_pinning = expert_pinning(options),
+            .experts_per_token = options.hybrid_experts.experts_per_token,
+            .expert_token_alpha = options.hybrid_experts.token_alpha,
             .mlp_a8_decode  = options.mlp_a8_decode,
             .prefill_a8     = options.prefill_a8,
             .nvfp4_w4a8_int = options.nvfp4_w4a8_int,
+            .fp8_fuse_rmsnorm = options.fp8_fuse_rmsnorm,
+            .fp8_fuse_gated_norm = options.fp8_fuse_gated_norm,
+            .ada_fp8        = options.ada_fp8,
             .nvfp4_w4a16    = options.nvfp4_w4a16,
-            .prefill_cublas = options.prefill_cublas,
+            .prefill_cublas = options.prefill_cublas || options.fast_prefill,
             .prefill_cublas_projections = options.prefill_cublas_projections,
             .gdn_state_fp16 = options.gdn_state_fp16,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,

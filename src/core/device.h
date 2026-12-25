@@ -135,6 +135,8 @@ struct DeviceContext {
     void activate_rank(std::size_t rank);
     void synchronize_rank(std::size_t rank) const;
     void synchronize() const;
+    // The same wait, returning the first error instead of ending the process.
+    [[nodiscard]] cudaError_t try_synchronize() const noexcept;
     // Submits every rank's queued work without waiting for it. On a batched driver model (WDDM) a
     // launch can otherwise sit in the command buffer until the next blocking call or launch.
     void flush() const;
@@ -309,6 +311,8 @@ public:
     void record(RankStreams streams);
     // Makes rank r's stream wait for rank r's event.
     void wait(RankStreams streams) const;
+    // Makes one stream, on any rank, wait for every rank's event.
+    void wait_all(cudaStream_t stream) const;
     [[nodiscard]] bool ready() const;
     void synchronize() const;
 

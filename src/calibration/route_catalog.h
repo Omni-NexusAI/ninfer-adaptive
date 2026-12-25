@@ -2,9 +2,8 @@
 
 // The route catalog: every device-profile route key calibration measures, with the candidate
 // schedules it times for that key, for a card of one code tier (ops/common/device_tier.h): the
-// routes a card can take follow its tier, whatever other architectures the binary carries.
-// device_calibration.cu takes its candidates from here, so the catalog is exactly what this binary
-// can calibrate on the card.
+// candidates come from the code tier, with hardware-specific exclusions for compatibility builds.
+// device_calibration.cu takes its candidates from here.
 //
 // Its digest is stamped into every calibrated profile entry. A stored entry whose digest differs
 // from the running binary's for the card's tier was measured over another set of keys or schedules
@@ -13,9 +12,14 @@
 
 #include "ops/common/device_tier.h"
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace ninfer::ops {
+struct DeviceRouteProfile;
+}
 
 namespace ninfer::calibration {
 
@@ -33,7 +37,19 @@ struct RouteCatalogEntry {
 [[nodiscard]] const std::vector<std::string>& calibration_candidates(std::string_view key,
                                                                      ops::DeviceTier tier);
 
-// 64-bit FNV-1a over the tier's catalog keys and candidate names, as 16 lowercase hex digits.
-[[nodiscard]] const std::string& calibration_route_catalog_digest(ops::DeviceTier tier);
+// 64-bit FNV-1a over the catalog keys and candidate names. Pass the target device's
+// compute capability (major * 10 + minor) for stored profiles; zero names the whole tier.
+[[nodiscard]] const std::string& calibration_route_catalog_digest(ops::DeviceTier tier,
+                                                                  int compute_capability = 0);
+
+// The keys that a full calibration measures on a card of `compute_capability` running the code of
+// `tier`, and how many of them `profile` does not name: those keep the compiled routes.
+struct RouteCoverage {
+    std::size_t measured = 0;
+    std::size_t lacking  = 0;
+};
+
+[[nodiscard]] RouteCoverage route_coverage(const ops::DeviceRouteProfile& profile,
+                                           ops::DeviceTier tier, int compute_capability);
 
 } // namespace ninfer::calibration

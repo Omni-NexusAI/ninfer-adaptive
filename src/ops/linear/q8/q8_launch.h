@@ -57,13 +57,15 @@ void launch_q8_a16_rows_w4_r4(const Tensor&, const Weight&, Tensor&, cudaStream_
 struct Q8RowsProduct {
     const Weight* weight = nullptr;
     Tensor* out          = nullptr;
+    std::int32_t row     = 0; // the first of out's rows it writes
 };
 
 void launch_q8_a16_rows_together(const Tensor& x, std::span<const Q8RowsProduct> list,
                                  cudaStream_t stream);
 
-// The same products on tensor cores (q8_a16_tile.cuh), K a multiple of 1024: the faster form from
-// kQ8TileColumns columns on. Its sums differ from the rows kernel's in their last bits.
+// The tile kernel takes the same products with K a multiple of 1024. q8_tile_route selects it
+// on Blackwell from kQ8TileColumns columns through kQ8RowsColumns. The tensor-core reduction
+// can differ from the rows kernel in the last bits.
 inline constexpr std::int32_t kQ8TileColumns = 5;
 void launch_q8_a16_tiles(const Tensor& x, std::span<const Q8RowsProduct> list, cudaStream_t stream);
 void launch_q8_a16_sliced_r16_t16_w8_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
