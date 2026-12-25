@@ -408,7 +408,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     {device, parameters, work, state_images->linear(0),
                      replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
                      proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-                     mtp_attention_window, experts.get(), steering.get()},
+                     mtp_attention_window, experts.get(), steering.get(), paged_kv_stream_ptrs},
                     text_kv_view(sequence),
                     mtp_kv_view(sequence),
                     decoder->text_kv,

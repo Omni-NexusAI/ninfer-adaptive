@@ -1,4 +1,4 @@
-#include "models/qwen3_5/program/structured_round.h"
+﻿#include "models/qwen3_5/program/structured_round.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
@@ -49,6 +49,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         card.set_read_ahead(state.execution.read_ahead);
         card.set_weight_read_ahead(state.execution.weight_ahead);
         card.set_steering(state.execution.steering);
+        card.set_paged_kv_streams(state.execution.kv_streams);
         card.set_rope_yarn(state.execution.rope_yarn);
         if (state.mtp_cache != nullptr) {
             card.set_mtp_attention_window(state.execution.mtp_attention_window);
@@ -541,7 +542,7 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
         {device, parameters, work, state_images->linear(0),
          replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
          proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, mtp_attention_window,
-         experts.get(), steering.get()},
+         experts.get(), steering.get(), paged_kv_stream_ptrs},
         *dflash};
     mark_workspace_usage(workspace_plan.dflash_context);
     execution::dflash_append_context(state, features, positions, device_counts,
@@ -722,8 +723,8 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), read_ahead.get(),
-             weight_ahead.get()},
+             mtp_attention_window, experts.get(), steering.get(), paged_kv_stream_ptrs,
+             read_ahead.get(), weight_ahead.get()},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -950,7 +951,8 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
+             mtp_attention_window, experts.get(), steering.get(), paged_kv_stream_ptrs, nullptr,
+             weight_ahead.get()},
             decoder->text_kv,
             *decoder->mtp_cache(),
             frame,
@@ -1246,7 +1248,8 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
+             mtp_attention_window, experts.get(), steering.get(), paged_kv_stream_ptrs, nullptr,
+             weight_ahead.get()},
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,

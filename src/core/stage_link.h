@@ -61,6 +61,9 @@ struct StageLinkOptions {
     std::size_t slots      = 2;
     // Use the staged protocol even when both ranks share a physical device.
     bool force_staged = false;
+    // Staged transfers of at most these many bytes copy with a kernel on the sender (device to the
+    // host slot) or the receiver, beside whatever that device's copy queue holds.
+    std::size_t kernel_send_bytes = 0, kernel_recv_bytes = 0;
 };
 
 // How many pieces an eager transfer is split into so the D2H of one piece overlaps the H2D of the
@@ -128,6 +131,7 @@ private:
     LinkTransport transport_     = LinkTransport::StagedHost;
     std::size_t slots_           = 0;
     std::size_t slot_bytes_      = 0;
+    std::size_t kernel_send_bytes_ = 0, kernel_recv_bytes_ = 0;
     std::vector<Slot> ring_;
 };
 

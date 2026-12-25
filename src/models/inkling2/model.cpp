@@ -9,6 +9,8 @@
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/load/bindings.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -255,6 +257,20 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                     "several with --tensor-parallel");
     }
     std::vector<std::array<artifact::ParameterReference, 2>> expert_references;
+    std::vector<std::array<std::string, 2>> cold_names;
+    // A cold bank belongs to the first rank, so it needs expert parallelism and fewer experts than
+    // that rank holds.
+    if (options.cold_experts != 0 && owners.empty()) {
+        throw std::invalid_argument("--cold-experts needs --tensor-parallel");
+    }
+    if (options.cold_experts != 0 && !owners.empty()) {
+        const std::size_t first = owners.empty() ? 0 : owners[0].size();
+        if (options.cold_experts >= first) {
+            throw std::invalid_argument("--cold-experts needs fewer experts than the first "
+                                        "device's share (" +
+                                        std::to_string(first) + ")");
+        }
+    }
     const std::uint64_t h    = config.hidden_size;
     const std::uint64_t d    = config.head_dim;
     const std::uint64_t kv   = config.num_key_value_heads;
@@ -341,6 +357,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                     b.piece(m + "down", {e * h, w}, {m + "product"}, {}, r, down));
                 tail(b, moe.down_shares.back());
                 tail(b, moe.gate_up_shares.back());
+            }
+            if (options.cold_experts != 0) {
+                cold_names.push_back({m + "gate_up", m + "down"});
             }
         } else {
             moe.gate_up = b.parameter(m + "gate_up", {e * 2 * w, h}, {m + "input"});
@@ -564,12 +583,68 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                         {0, 0}, {0, w * bank.gate_up_row_bytes}, {0, 0}, {1, 0}};
         expert_banks.push_back(std::move(bank));
     }
+    std::unique_ptr<HostPages> cold_pages;
+    std::vector<ColdBank> cold_banks;
+    if (!cold_names.empty()) {
+        struct Region {
+            std::uint64_t offset = 0, bytes = 0, at = 0;
+        };
+        std::vector<std::array<Region, 2>> regions;
+        std::uint64_t total = 0;
+        for (const auto& names : cold_names) {
+            std::array<Region, 2> both;
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> shapes{{{2 * w, h}, {h, w}}};
+            for (std::size_t s = 0; s < 2; ++s) {
+                const auto found = reader.directory().bindings.find(names[s]);
+                if (found == reader.directory().bindings.end() || found->second.parts.size() != 1) {
+                    throw artifact::ArtifactError(names[s] + ": expert bank must be one stored region");
+                }
+                const auto& part  = found->second.parts.front();
+                const auto handle = part.object;
+                const auto& geometry = reader.geometry(handle);
+                const auto [rows, k] = shapes[s];
+                if ((!is_gguf(geometry.format) && geometry.format != QType::BF16) ||
+                    geometry.shape.size() != 2 || geometry.shape[1] != k || part.begin % k) {
+                    throw artifact::ArtifactError(names[s] + ": experts must be stored GGUF block rows "
+                                                             "or BF16 rows");
+                }
+                std::uint64_t row = k * 2;
+                if (geometry.format != QType::BF16) {
+                    const auto block = gguf_block_shape(geometry.format);
+                    row              = k / block.elements * block.bytes;
+                }
+                reader.validate_object(handle);
+                both[s].offset = reader.directory().tensor(handle).offset + part.begin / k * row;
+                both[s].bytes  = std::uint64_t(options.cold_experts) * rows * row;
+                both[s].at     = total;
+                total += (both[s].bytes + kRowTail + 4095) / 4096 * 4096;
+            }
+            regions.push_back(both);
+        }
+        cold_pages = std::make_unique<HostPages>(std::size_t(total));
+        for (const auto& both : regions) {
+            for (const Region& r : both) {
+                reader.read_into(r.offset, {cold_pages->data() + r.at, std::size_t(r.bytes)});
+            }
+        }
+        cold_pages->pin(true);
+        void* alias = nullptr;
+        if (cudaHostGetDevicePointer(&alias, cold_pages->data(), 0) != cudaSuccess) {
+            throw std::runtime_error("Inkling 2: the cold experts' device address");
+        }
+        for (const auto& both : regions) {
+            cold_banks.push_back({options.cold_experts, static_cast<const std::byte*>(alias) + both[0].at,
+                                  static_cast<const std::byte*>(alias) + both[1].at});
+        }
+    }
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
     model->expert_residency_ = options.experts;
     model->expert_owners_    = std::move(owners);
     model->expert_banks_     = std::move(expert_banks);
+    model->cold_             = std::move(cold_pages);
+    model->cold_banks_       = std::move(cold_banks);
     model->vision_config_    = std::move(vision_config);
     model->vision_           = std::move(vision_weights);
     model->vision_placement_ = options.vision;
