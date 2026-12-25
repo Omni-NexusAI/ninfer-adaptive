@@ -855,6 +855,13 @@ __device__ __forceinline__ int active_splits(int keys, int splits) {
     return min(splits, max(1, (keys + kSplitTiles * kTile - 1) / (kSplitTiles * kTile)));
 }
 
+// The splits a row with `keys` keys uses: as many as its keys need, or with fixed splits (Adaptive
+// KV) those its keys reach.
+__device__ __forceinline__ int used_splits(const AttentionArgs& a, int keys) {
+    return a.split_size == 0 ? active_splits(keys, a.splits)
+                             : min(a.splits, max(1, (keys + a.split_size - 1) / a.split_size));
+}
+
 // Group g's rows [t0, t1): consecutive rows of one sequence, at most `group_rows` of them, the
 // groups in row order (group_rows 1: row g alone). False: the call has fewer groups.
 __device__ __forceinline__ bool row_group_bounds(const Rows& r, int group_rows, int g, int& t0,
@@ -962,8 +969,10 @@ __device__ __forceinline__ bool split_keys(const AttentionArgs& a, int t0, int t
     key_range(a, t0, t1, lo, hi);
     lo               = max(lo, from);
     const int keys   = hi + 1 - lo;
-    const int active = split_rows ? active_splits(keys, a.splits) : 1;
-    const int chunk  = ((keys + active - 1) / active + kTile - 1) / kTile * kTile;
+    const int active = split_rows ? used_splits(a, keys) : 1;
+    const int chunk  = split_rows && a.split_size != 0
+                           ? a.split_size
+                           : ((keys + active - 1) / active + kTile - 1) / kTile * kTile;
     begin            = lo + split * chunk;
     end              = min(hi + 1, begin + chunk);
     return split < active;
@@ -1203,7 +1212,7 @@ __global__ void attention_combine_kernel(AttentionArgs a) {
     const std::int64_t first = (std::int64_t(t) * a.query_heads + head) * a.splits;
     int lo = 0, hi = 0;
     key_range(a, t, t + 1, lo, hi);
-    const int active = active_splits(hi + 1 - lo, a.splits);
+    const int active = used_splits(a, hi + 1 - lo);
     __shared__ float weight[kMaxSplits];
     __shared__ float max_s, inv_l;
     float ms[kMaxSplits / kCombineThreads];
@@ -1302,10 +1311,19 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
     const int g       = blockIdx.x * (Groups * kFarRows);
     const int end0    = far_end(a, g);
     const int end1    = Groups == 2 && g + kFarRows < a.rows.tokens ? far_end(a, g + kFarRows) : 0;
-    const int end     = max(end0, end1);
+    // A later part of the history than a group's far field reaches still ends the states that the
+    // parts before it left (a.far_last), so clamp the group's end with a.far_stop.
+    const int end0c   = a.far_stop != 0 ? min(end0, a.far_stop) : end0;
+    const int end1c   = a.far_stop != 0 ? min(end1, a.far_stop) : end1;
+    const int end     = max(end0c, end1c);
     if (end == 0) { return; }
     const int quarter   = warp % (2 * Groups);
-    const int own_tiles = (quarter < 2 ? end0 : end1) / kFarKeys; // this warp's group's tiles
+    const int own_end   = quarter < 2 ? end0c : end1c; // this warp's group's keys
+    const int own_tiles = own_end / kFarKeys;          // ... and its tiles
+    // A later part of the history than this warp's group reaches still ends the states that the
+    // parts before it left (a.far_last).
+    const bool reads = own_end > a.far_first;
+    if (!reads && !(a.far_lanes != nullptr && a.far_last)) { return; }
     const int head      = kv_head * Group + warp / (2 * Groups);
     const int r0        = g + 16 * quarter;
     const int sequence  = row_sequence(a.rows, g);
@@ -1379,11 +1397,30 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
     for (int n = 0; n < kD / 8; ++n) { o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f; }
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
 
-    const int tiles = end / kFarKeys;
-    fetch(0);
-    put(0);
+    const int tiles = end / kFarKeys, tile0 = a.far_first / kFarKeys;
+    const std::int64_t far_n = std::int64_t(a.rows.tokens) * a.query_heads;
+    if (a.far_lanes != nullptr && a.far_first > 0) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int row = r0 + gid + 8 * i;
+            if (row >= a.rows.tokens) { continue; }
+            const std::int64_t at = std::int64_t(row) * a.query_heads + head;
+#pragma unroll
+            for (int nt = 0; nt < kD / 8; ++nt) {
+                const float2 v = *reinterpret_cast<const float2*>(a.far + at * kD + 8 * nt + 2 * tid4);
+                o[nt][2 * i]     = v.x;
+                o[nt][2 * i + 1] = v.y;
+            }
+            m[i] = a.far[far_n * kD + 2 * at];
+            l[i] = a.far_lanes[4 * at + tid4];
+        }
+    }
+    if (reads) {
+        fetch(tile0);
+        put(tile0 & 1);
+    }
     __syncthreads();
-    for (int tile = 0; tile < tiles; ++tile) {
+    for (int tile = tile0; tile < tiles; ++tile) {
         const int buffer = tile & 1;
         if (tile + 1 < tiles) { fetch(tile + 1); }
         if (tile < own_tiles) { // this warp's group reads this tile
@@ -1875,10 +1912,31 @@ __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArg
             __syncthreads();
         }
     }
+    const bool keep_lanes = a.far_lanes != nullptr && !a.far_last;
+    if (!keep_lanes) {
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        l[i] += __shfl_xor_sync(0xFFFFFFFFu, l[i], 1);
-        l[i] += __shfl_xor_sync(0xFFFFFFFFu, l[i], 2);
+        for (int i = 0; i < 2; ++i) {
+            l[i] += __shfl_xor_sync(0xFFFFFFFFu, l[i], 1);
+            l[i] += __shfl_xor_sync(0xFFFFFFFFu, l[i], 2);
+        }
+    }
+    if (keep_lanes) {
+        // A multi-part far field: keep the summed lane for the parts after this one. The quad's
+        // sums are summed here so the stored lane holds the whole quad's; the far states were
+        // written by the last far field part and only need m and l kept with them.
+        const std::int64_t n = std::int64_t(a.rows.tokens) * a.query_heads;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            l[i] += __shfl_xor_sync(0xFFFFFFFFu, l[i], 1);
+            const int row = r0 + gid + 8 * i;
+            if (row >= a.rows.tokens) { continue; }
+            const std::int64_t at = std::int64_t(row) * a.query_heads + head;
+            if (tid4 == 0) {
+                a.far_lanes[4 * at + tid4] = l[i];
+                a.far[n * kD + 2 * at]     = m[i];
+                a.far[n * kD + 2 * at + 1] = l[i];
+            }
+        }
     }
     // The rows' outputs, as attention_kernel writes them: the sink, the gate, BF16 or q8_1.
     const int width = a.query_heads * kD;
@@ -2072,7 +2130,7 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
     const int gid = lane >> 2, tid4 = lane & 3;
     const int octet = warp / kOctetWarps, phase = warp % kOctetWarps;
     const int group   = a.query_heads / a.kv_heads;
-    const int kv_head = blockIdx.y, split = int(blockIdx.z);
+    const int kv_head = blockIdx.y, split = int(blockIdx.z) + a.split_first;
     int t0 = 0, t1 = 0;
     if (!row_group_bounds(a.rows, a.row_group, int(blockIdx.x), t0, t1)) { return; }
     // Row r of the octet: row t[r], its keys [begin, end) of this split; the lane's head tid4.
@@ -3469,8 +3527,9 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     }
     if (args.rows.chunk) {
         if (args.splits != 1) { throw std::invalid_argument("inkling2 attention: chunk splits"); }
-        if (args.far != nullptr) {
-            if (args.window != 0 || args.ring != 0) {
+        if (args.far != nullptr && args.far_field) {
+            if (args.window != 0 || (args.ring != 0 && !args.paged) || args.far_first % kFarKeys != 0 ||
+                args.far_stop % kFarKeys != 0) {
                 throw std::invalid_argument("inkling2 attention: a far field is a full visit's");
             }
             // Two groups of 32 rows a block; on Volta, whose products are emulated, one group a
@@ -3511,6 +3570,7 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #endif
             check_launch("far_attention");
         }
+        if (!args.near_field) { return; }
         // The near field on tensor cores for the release's three query heads per KV head; Pascal,
         // Volta, and other groups, on the SIMT kernel.
         bool tensor = group == 3;
@@ -3538,7 +3598,8 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
         return;
     }
     if (args.row_group < 1 || args.row_group > kMaxRowGroup ||
-        (args.row_group > 1 && (args.window != 0 || args.ring != 0)) || args.row_groups < 0) {
+        (args.row_group > 1 && (args.window != 0 || (args.ring != 0 && !args.paged))) ||
+        args.row_groups < 0 || args.split_size % kTile != 0) {
         throw std::invalid_argument("inkling2 attention: row groups of 1..4 rows, a full visit's");
     }
     const int groups = args.row_group == 1 || args.row_groups == 0 ? t : std::min(t, args.row_groups);
@@ -3560,7 +3621,8 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     // Single rows (decode) take one row an octet; verification groups two.
     const int rows_per_octet = args.row_group == 1 ? 1 : 2;
     const int octets = (args.row_group + rows_per_octet - 1) / rows_per_octet;
-    const dim3 grid(unsigned(groups), unsigned(args.kv_heads), unsigned(args.splits));
+    const int split_count = args.split_count != 0 ? args.split_count : args.splits - args.split_first;
+    const dim3 grid(unsigned(groups), unsigned(args.kv_heads), unsigned(split_count));
     const unsigned threads = 32u * kOctetWarps * unsigned(octets);
     const std::size_t fold_bytes = std::size_t(octets) * (kOctetWarps - 1) * rows_per_octet *
                                    kMaxGroup * (kD + 2) * sizeof(float);
@@ -3575,7 +3637,9 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
                                      decode_attention_kernel<K, V, 2>, args);
         }
     };
-    if (kc == KvCoding::F16 && vc == KvCoding::F16) {
+    if (!args.partials || split_count <= 0) {
+        // merges only
+    } else if (kc == KvCoding::F16 && vc == KvCoding::F16) {
         launch(Codings<KvCoding::F16, KvCoding::F16>{});
     } else if (kc == KvCoding::Mxfp8 && vc == KvCoding::Mxfp8) {
         launch(Codings<KvCoding::Mxfp8, KvCoding::Mxfp8>{});
@@ -3599,7 +3663,7 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
         throw std::invalid_argument("inkling2 attention: K and V planes of a --kv-dtype this family builds");
     }
     check_launch("attention");
-    if (args.splits > 1) {
+    if (args.splits > 1 && args.combine) {
         ninfer::pdl::launch_arch(dim3(args.query_heads, t, 1), kCombineThreads, 0, stream,
                                  attention_combine_kernel, args);
         check_launch("attention_combine");
@@ -3844,6 +3908,67 @@ void spark_take(const SparkStepArgs& a, cudaStream_t stream) {
 void spark_step(const SparkStepArgs& a, cudaStream_t stream) {
     spark_score(a, stream);
     spark_take(a, stream);
+}
+
+namespace {
+
+// Thread e: whether a pair of the call routes to cold expert e, its slot, and its pointers.
+__global__ void __launch_bounds__(128) cold_assign_kernel(ColdFetchArgs a) {
+    __shared__ int flag[128];
+    const int e = threadIdx.x;
+    int found   = 0;
+    if (e < a.cold) {
+        for (int p = 0; p < a.pairs; ++p) { found |= a.ids[p] == e ? 1 : 0; }
+    }
+    flag[e] = found;
+    __syncthreads();
+    int slot = 0, total = 0;
+    for (int i = 0; i < 128; ++i) {
+        if (i < e) { slot += flag[i]; }
+        total += flag[i];
+    }
+    if (found != 0 && slot < a.max_slots) { a.assigned[slot] = e; }
+    if (e < a.max_slots && e >= total) { a.assigned[e] = -1; }
+    if (e >= a.experts) { return; }
+    const bool staged = found != 0 && slot < a.max_slots;
+    const unsigned char* at = a.slots + std::int64_t(slot) * a.slot_bytes;
+    const std::int64_t down = (a.gate_up_bytes + kColdTail + 255) / 256 * 256;
+    a.dynamic[e]                 = staged ? at : a.table[e];
+    a.dynamic[a.experts + e]     = staged ? at + a.gate_up_bytes / 2 : a.table[a.experts + e];
+    a.dynamic[2 * a.experts + e] = staged ? at : a.table[2 * a.experts + e];
+    a.dynamic[3 * a.experts + e] = staged ? at + down : a.table[3 * a.experts + e];
+}
+
+constexpr int kColdThreads = 256, kColdBlocks = 16;
+
+// Blocks (slot, b) copy a slot's expert from the host, 16-byte words dealt out over the blocks.
+__global__ void __launch_bounds__(kColdThreads) cold_copy_kernel(ColdFetchArgs a) {
+    const int e = a.assigned[blockIdx.y];
+    if (e < 0) { return; }
+    unsigned char* to       = a.slots + std::int64_t(blockIdx.y) * a.slot_bytes;
+    const std::int64_t down = (a.gate_up_bytes + kColdTail + 255) / 256 * 256;
+    for (int part = 0; part < 2; ++part) {
+        const auto* from = static_cast<const uint4*>(a.table[(2 + part) * a.experts + e]);
+        auto* out        = reinterpret_cast<uint4*>(to + (part == 0 ? 0 : down));
+        const std::int64_t words =
+            ((part == 0 ? a.gate_up_bytes : a.down_bytes) + kColdTail) / 16;
+        for (std::int64_t w = std::int64_t(blockIdx.x) * kColdThreads + threadIdx.x; w < words;
+             w += std::int64_t(gridDim.x) * kColdThreads) {
+            out[w] = from[w];
+        }
+    }
+}
+
+} // namespace
+
+void cold_fetch(const ColdFetchArgs& args, cudaStream_t stream) {
+    if (args.experts > 128 || args.cold > 128 || args.max_slots < 1 || args.max_slots > 64) {
+        throw std::invalid_argument("inkling2 cold experts: at most 128 experts and 64 slots");
+    }
+    cold_assign_kernel<<<1, 128, 0, stream>>>(args);
+    check_launch("cold_assign");
+    cold_copy_kernel<<<dim3(kColdBlocks, unsigned(args.max_slots)), kColdThreads, 0, stream>>>(args);
+    check_launch("cold_copy");
 }
 
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,

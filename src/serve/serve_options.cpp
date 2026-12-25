@@ -1009,6 +1009,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.api_key = require_value("--api-key");
             continue;
         }
+        if (arg == "--api-key-env") {
+            // The key from an environment variable, so it stands on no command line.
+            const char* name  = require_value("--api-key-env");
+            const char* value = std::getenv(name);
+            if (value == nullptr || *value == 0) {
+                throw std::invalid_argument(std::string("--api-key-env: ") + name + " is not set");
+            }
+            options.api_key = value;
+            continue;
+        }
         if (arg == "--admin-token") {
             options.admin_token = require_value("--admin-token");
             if (options.admin_token.empty()) {
@@ -1573,12 +1583,20 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                               [&] { return require_value(arg.c_str()); })) {
             continue;
         }
+        if (product::parse_adaptive_kv_option(arg, options,
+                                              [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
         if (product::parse_kv_resident_option(arg, options.kv_resident_positions,
                                               [&] { return require_value(arg.c_str()); })) {
             continue;
         }
+        if (product::parse_kv_stream_option(arg, options,
+                                            [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
         if (product::parse_loop_kv_option(arg, options.loop_kv,
-                                          [&] { return require_value(arg.c_str()); })) {
+                                           [&] { return require_value(arg.c_str()); })) {
             continue;
         }
         if (product::parse_loop_depth_option(arg, options.loop_depth,
@@ -2254,6 +2272,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         hybrid_cache_selected || (!original_cache_selected && catalog_option == nullptr)
             ? ContextCacheMode::Hybrid
             : ContextCacheMode::Legacy;
+    if (options.kv_stream && !kv_capacity_explicit) {
+        throw std::invalid_argument("--kv-stream requires explicit --kv-capacity");
+    }
     if (!kv_capacity_explicit) {
         // The hybrid cache turns every Device page no active request holds into block cache, so
         // it sizes the KV pool to free VRAM unless a capacity is given. The checkpoint catalog
@@ -2497,7 +2518,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             "--unconstrained-response-format conflicts with --structured-output");
     }
     product::apply_default_draft_widths(options.speculative, draft_width_explicit,
-                                        ngram_width_explicit);
+                                        ngram_width_explicit || options.kv_stream);
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     product::validate_speculative_cli_options(options.speculative);

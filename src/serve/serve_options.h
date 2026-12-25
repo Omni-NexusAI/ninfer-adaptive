@@ -116,6 +116,10 @@ struct ServeOptions {
     std::uint32_t kv_page_budget_mib = 0;
     QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32; // Flash-Next: --qsa-indexer-dtype
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
+    std::uint64_t kv_staging_bytes = 0; // Inkling 2 (kv_resident_options.h)
+    bool kv_stream      = false; // Qwen3.5: --kv-stream (kv_resident_options.h)
+    std::optional<std::uint32_t> kv_home_device; // Qwen3.5 --kv-stream: --kv-home-device
+    std::uint32_t draft_window = 0, cold_experts = 0;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
     LoopKvCache loop_kv                    = LoopKvCache::PerPass; // Inkling 2: --loop-kv

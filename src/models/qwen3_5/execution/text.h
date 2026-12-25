@@ -37,6 +37,7 @@ class WeightReadAhead;
 namespace ninfer::models::qwen3_5::execution {
 
 class NativeExpertRuntime;
+class PagedKvStream;
 class ExpertReadAhead;
 
 using Phase = qwen3_5::TextPhase;
@@ -167,6 +168,10 @@ public:
     // lanes' columns() columns, four at most, reads each layer's weights into L2 at the layer's
     // start (BlockParameters::read_ahead).
     void set_weight_read_ahead(WeightReadAhead* lanes) noexcept { weight_ahead_ = lanes; }
+
+    void set_paged_kv_streams(std::span<PagedKvStream* const> streams) noexcept {
+        kv_streams_ = streams;
+    }
 
     TextContext(const TextContext&)            = delete;
     TextContext& operator=(const TextContext&) = delete;
@@ -625,6 +630,16 @@ private:
     // heads, T] for attn_merge_output, in place of the output projection.
     float* attention_partial_ = nullptr;
     Tensor* attention_gate_   = nullptr;
+    // The host-backed (streamed) paged KV cache: one PagedKvStream per rank, indexed by the
+    // layer's rank; empty when the cache is resident. `active_*` members describe the single-
+    // sequence prefill chunk currently being staged.
+    std::span<PagedKvStream* const> kv_streams_;
+    std::int32_t active_chunk_first_pos_ = -1;
+    std::int32_t active_chunk_tokens_    = 0;
+    std::int32_t active_next_full_layer_ = -1;
+    // Set during run_staged() when StageRuntime::remote_attention is active: points to the
+    // kControlTensors (7) control-tensor array residing in home_rank's device memory.
+    const std::array<const Tensor*, 7>* active_home_control_ = nullptr;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

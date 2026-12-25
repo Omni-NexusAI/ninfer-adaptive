@@ -1,4 +1,4 @@
-#include "core/mapped_host_copy.h"
+﻿#include "core/mapped_host_copy.h"
 
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
@@ -22,6 +22,23 @@ namespace {
 
 constexpr unsigned kThreads = 256;
 constexpr std::size_t kMaximumBlocks = 4096;
+
+constexpr unsigned kWordThreads = 128;
+
+// AdaptiveKV streaming: word-granular copy of a mapped-host segment (ours' copy_words
+// kernel, renamed to avoid colliding with the copy_words<Word> device helper below).
+__global__ void copy_word_kernel(uint4* destination, const uint4* source,
+                                 std::size_t words, unsigned char* tail_to,
+                                 const unsigned char* tail_from, int tail) {
+    const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+    for (std::size_t at = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; at < words;
+         at += stride) {
+        destination[at] = source[at];
+    }
+    if (blockIdx.x == 0 && int(threadIdx.x) < tail) {
+        tail_to[threadIdx.x] = tail_from[threadIdx.x];
+    }
+}
 
 __global__ void copy_mapped_bytes(unsigned char* destination, const unsigned char* source,
                                   std::size_t bytes) {
@@ -179,6 +196,24 @@ __global__ void __launch_bounds__(kCopyThreads)
 }
 
 } // namespace
+
+// AdaptiveKV streaming: word-granular copy between device memory and pinned host memory
+// (ours' copy_with_kernel, restored over master's version of this file; the kernel is
+// renamed to avoid colliding with the copy_words<Word> device helper above).
+void copy_with_kernel(void* destination, const void* source, std::size_t bytes,
+                       cudaStream_t stream) {
+    if (bytes == 0) { return; }
+    const std::size_t words = bytes / 16;
+    const int tail          = int(bytes % 16);
+    const auto blocks = static_cast<unsigned>(
+        std::clamp<std::size_t>((words + kWordThreads - 1) / kWordThreads, 1, 256));
+    copy_word_kernel<<<blocks, kWordThreads, 0, stream>>>(
+        static_cast<uint4*>(destination), static_cast<const uint4*>(source), words,
+        static_cast<unsigned char*>(destination) + words * 16,
+        static_cast<const unsigned char*>(source) + words * 16, tail);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 
 bool serialized_copy_queue() noexcept {
 #ifdef _WIN32

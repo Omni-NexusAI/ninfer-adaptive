@@ -80,6 +80,8 @@ struct Options {
     ninfer::HybridExpertOptions hybrid_experts;
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident;
+    std::uint64_t kv_staging_bytes = 0;
+    std::uint32_t draft_window = 0, cold_experts = 0;
     ninfer::LoopKvCache loop_kv = ninfer::LoopKvCache::PerPass; // Inkling 2: --loop-kv
     ninfer::LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-*
 #if defined(NINFER_SM8X_COMPAT)
@@ -372,6 +374,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                        option, out.ngram_table, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_prompt_route_option(
                        option, out.prompt_routes, [&] { return value(option.data()); }, false)) {
+        } else if (ninfer::product::parse_adaptive_kv_option(
+                       option, out, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_kv_resident_option(
                        option, out.kv_resident, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_loop_kv_option(
@@ -577,6 +581,9 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.hybrid_experts.route_bias_prompts = options.hybrid_experts.route_bias > 0;
     engine_options.ngram_table                   = options.ngram_table;
     engine_options.kv_resident_positions         = options.kv_resident;
+    engine_options.kv_staging_bytes              = options.kv_staging_bytes;
+    engine_options.draft_window                  = options.draft_window;
+    engine_options.cold_experts                  = options.cold_experts;
     engine_options.max_context      = options.context;
     engine_options.qsa_indexer_dtype = options.qsa_indexer_dtype;
     engine_options.kv_cache         = options.kv;

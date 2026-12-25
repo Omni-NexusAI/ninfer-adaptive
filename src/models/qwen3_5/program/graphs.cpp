@@ -336,6 +336,7 @@ void ProgramImpl::prepare_graphs() {
                                         rope_yarn,
                                         fast_prefill_kernel,
                                         mtp_attention_window, experts.get(), steering.get(),
+                                        paged_kv_stream_ptrs,
                                         read_ahead.get(), weight_ahead.get()};
     };
 

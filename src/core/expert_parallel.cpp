@@ -47,7 +47,7 @@ void destroy_ev(cudaEvent_t& ev) noexcept {
 
 ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
                                                std::size_t input_bytes, std::size_t part_bytes,
-                                               bool force_staged)
+                                               bool force_staged, std::size_t kernel_copy_bytes)
     : root_device_(context.size() > 0 ? context.rank(0).device : 0), input_bytes_(input_bytes),
       part_bytes_(part_bytes) {
     if (context.size() < 2) {
@@ -67,14 +67,19 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
         Peer& peer  = peers_[r];
         peer.device = devices[r];
         if (!shared_ || (devices[r] == root_device_ && !force_staged)) {
-            peer.down = std::make_unique<StageLink>(context, 0, r,
-                                                    StageLinkOptions{.slot_bytes   = input_bytes,
-                                                                     .slots        = 2,
-                                                                     .force_staged = force_staged});
+            peer.down = std::make_unique<StageLink>(
+                context, 0, r,
+                StageLinkOptions{.slot_bytes        = input_bytes,
+                                 .slots             = 2,
+                                 .force_staged      = force_staged,
+                                 .kernel_send_bytes = kernel_copy_bytes});
         }
         peer.up = std::make_unique<StageLink>(
             context, r, 0,
-            StageLinkOptions{.slot_bytes = part_bytes, .slots = 2, .force_staged = force_staged});
+            StageLinkOptions{.slot_bytes        = part_bytes,
+                             .slots             = 2,
+                             .force_staged      = force_staged,
+                             .kernel_recv_bytes = kernel_copy_bytes});
         {
             RankBinding bind(context, r);
             peer.input = DeviceBuffer(input_bytes);

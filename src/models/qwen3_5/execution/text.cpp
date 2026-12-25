@@ -7,6 +7,7 @@
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/workspace.h"
+#include "models/qwen3_5/execution/paged_kv_stream.h"
 #include "models/weight_read_ahead.h"
 
 #include "core/graph_branch.h"
@@ -48,6 +49,7 @@
 #include "ninfer/ops/silu_mul.h"
 #include "ninfer/ops/softmax_attention.h"
 
+#include <exception>
 #include <optional>
 #include <cuda_runtime.h>
 
@@ -949,6 +951,20 @@ void TextContext::mtp_forward_core(const Tensor& ids, const Tensor& hidden, cons
                                    ops::CausalAttentionExecutionEnvelope envelope,
                                    Tensor& mtp_hidden, const Tensor* input_embeddings) {
     if (batch_mtp_kv_ == nullptr) { throw std::runtime_error("MTP forward is not enabled"); }
+    if (batch_mtp_kv_->page_pool().has_host_backed_planes()) {
+        const std::int32_t batch = active_sequence_batch_ != 0 ? active_sequence_batch_ : 1;
+        const std::int32_t width =
+            active_sequence_batch_ != 0 ? active_sequence_width_ : ids.ne[0];
+        const ops::AttentionHeadGeometry geometry{
+            dimension(config_.attention->head_dim),
+            dimension(config_.attention->num_attention_heads),
+            dimension(config_.attention->num_key_value_heads)};
+        if (ops::causal_softmax_attention_route_family(
+                geometry, batch_mtp_kv_->batch_layer_view(0, 0).storage, envelope, batch, width) !=
+            0) {
+            throw std::logic_error("host-backed MTP KV requires route-0 attention");
+        }
+    }
     nvtx::ScopedRange forward_range(nvtx::Name::MtpForward, nvtx::Category::Mtp,
                                     static_cast<std::uint64_t>(ids.numel()));
     auto scratch_scope = work_.scope();
@@ -1788,6 +1804,91 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     }
     const Tensor& kv_table_rows =
         active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
+    // Host-backed (streamed) KV: narrow route-0/route-2 calls read the host planes directly; wide
+    // (prompt) calls stage their prefix through the rank's PagedKvStream and write the new tokens
+    // back into the host planes. When `--kv-home-device` is enabled on another rank, `attn_mix`
+    // sends packed [qn, kn, v] to `home_rank`, executes attention against the host pool there, and
+    // receives ungated `a` back before applying the output gate and residual projection.
+    const bool host_kv       = batch_text_kv_->page_pool().has_host_backed_planes();
+    const std::size_t src_rank = ctx_.active_rank();
+    const bool remote_attn =
+        host_kv && stage_runtime_ != nullptr && stage_runtime_->remote_attention.has_value() &&
+        stage_runtime_->remote_attention->home_rank != src_rank;
+    std::size_t layer_rank = 0;
+    PagedKvStream* kv_stream = nullptr;
+    if (host_kv) {
+        layer_rank = batch_text_kv_->layer_rank(static_cast<std::uint32_t>(fidx));
+        kv_stream  = layer_rank < kv_streams_.size() ? kv_streams_[layer_rank] : nullptr;
+        if (kv_stream == nullptr) {
+            throw std::logic_error(
+                "host-backed KV requires a PagedKvStream for the layer's rank");
+        }
+        if (remote_attn) {
+            const auto& ra = *stage_runtime_->remote_attention;
+            if (layer_rank != ra.home_rank || active_home_control_ == nullptr ||
+                src_rank >= ra.to_home.size() || !ra.to_home[src_rank].has_value() ||
+                !ra.from_home[src_rank].has_value()) {
+                throw std::logic_error("remote attention hop state is incomplete");
+            }
+        }
+    }
+    const ops::AttentionHeadGeometry head_geometry{
+        dimension(config.attention->head_dim),
+        dimension(config.attention->num_attention_heads),
+        dimension(config.attention->num_key_value_heads)};
+    const float attn_scale =
+        static_cast<float>(1.0 / std::sqrt(static_cast<double>(config.attention->head_dim)));
+    const auto run_local_wide_staged = [&](const Tensor& local_qn, const Tensor& local_kn,
+                                           const Tensor& local_v, const Tensor& local_cache_pos,
+                                           const PagedKVBatchLayerView& view, Tensor& local_a,
+                                           const Tensor* local_gate, cudaStream_t stream) {
+        if (positions) {
+            throw std::logic_error("host-backed KV does not support position-split attention");
+        }
+        if (active_chunk_first_pos_ < 0 || active_chunk_tokens_ != T || !kv_.valid() ||
+            (active_kv_table_rows_ != nullptr && active_kv_table_rows_->numel() != 1)) {
+            throw std::logic_error(
+                "host-backed KV staged attention requires an active single-sequence "
+                "prefill chunk");
+        }
+        const auto shadow     = batch_text_kv_->execution_tables().shadow_row(kv_.row_index());
+        const auto first_pos  = static_cast<std::uint32_t>(active_chunk_first_pos_);
+        const auto tokens_u32 = static_cast<std::uint32_t>(T);
+        kv_stream->stage_prefix(static_cast<std::uint32_t>(fidx), view, shadow, first_pos,
+                                tokens_u32, stream, /*fence_compute=*/true);
+        kv_stream->wait_staged(stream);
+        ops::causal_softmax_attention(
+            local_qn, local_kn, local_v, local_cache_pos, Tensor{}, kv_stream->zero_table_row(),
+            head_geometry, attn_scale, kv_stream->staging_view(), envelope, work_, local_a,
+            stream, local_gate, nullptr);
+        kv_stream->write_back(view, shadow, first_pos, tokens_u32, stream);
+        if (active_next_full_layer_ >= 0 && !kv_only) {
+            const auto next_fidx = static_cast<std::uint32_t>(active_next_full_layer_);
+            if (batch_text_kv_->layer_rank(next_fidx) == layer_rank) {
+                kv_stream->stage_prefix(next_fidx,
+                                        batch_text_kv_->batch_layer_view(next_fidx, kv_rank),
+                                        shadow, first_pos, tokens_u32, stream,
+                                        /*fence_compute=*/false);
+            }
+        }
+    };
+    const std::array<const Tensor**, 6> control_slots = {
+        &active_cache_positions_,           &active_rope_positions_,
+        &active_kv_table_rows_,             &active_valid_columns_,
+        &active_linear_state_source_slots_, &active_linear_state_destination_slots_};
+    const auto snapshot_control = [&] {
+        std::array<const Tensor*, 6> out{};
+        for (std::size_t i = 0; i < out.size(); ++i) { out[i] = *control_slots[i]; }
+        return out;
+    };
+    const auto bind_home_control = [&] {
+        for (std::size_t i = 0; i < control_slots.size(); ++i) {
+            *control_slots[i] = (*active_home_control_)[i];
+        }
+    };
+    const auto restore_control = [&](const std::array<const Tensor*, 6>& saved) {
+        for (std::size_t i = 0; i < control_slots.size(); ++i) { *control_slots[i] = saved[i]; }
+    };
     if (kv_only) {
         // The rows the attention call would append, through the same launch on its prompt route;
         // a call on a small-T route appends inside its kernels, so it runs whole below and its
@@ -1795,18 +1896,166 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         if (active_sequence_batch_ != 0 || !active_segments_.empty()) {
             throw std::logic_error("a K/V-only layer runs one prompt chunk");
         }
-        const ops::AttentionHeadGeometry geometry{dimension(config.attention->head_dim),
-                                                  dimension(config.attention->num_attention_heads),
-                                                  dimension(config.attention->num_key_value_heads)};
-        const PagedKVBatchLayerView view = chunk_view();
-        if (ops::causal_softmax_attention_route_family(geometry, view.storage, envelope, 1, T) ==
-            2) {
+        const PagedKVBatchLayerView view = host_kv ? batch_text_kv_->batch_layer_view(fidx, kv_rank)
+                                                   : chunk_view();
+        if (ops::causal_softmax_attention_route_family(head_geometry, view.storage, envelope, 1,
+                                                       T) == 2) {
+            if (remote_attn) {
+                auto& ra                     = *stage_runtime_->remote_attention;
+                const std::uint32_t hop_slot = ra.next_slot;
+                ra.next_slot =
+                    (hop_slot + 1U) % static_cast<std::uint32_t>(ra.to_home[src_rank]->slots());
+                const auto k_elems = static_cast<std::int32_t>(kn.numel());
+                const auto v_elems = static_cast<std::int32_t>(v.numel());
+                {
+                    auto hop_scope = work_.scope();
+                    Tensor kv_pack = work_.alloc(DType::BF16, {k_elems + v_elems});
+                    CUDA_CHECK(cudaMemcpyAsync(kv_pack.data, kn.data, kn.bytes(),
+                                               cudaMemcpyDeviceToDevice, s));
+                    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(kv_pack.data) + kn.bytes(),
+                                               v.data, v.bytes(), cudaMemcpyDeviceToDevice, s));
+                    ra.to_home[src_rank]->send(kv_pack.data, kv_pack.bytes(), hop_slot, s);
+                }
+                const auto saved_ctrl = snapshot_control();
+                try {
+                    ScopedDeviceRank home_device_guard(ctx_, layer_rank);
+                    ScopedArenaRank home_arena_guard(work_, layer_rank);
+                    auto home_scope = work_.scope();
+                    bind_home_control();
+                    const cudaStream_t home_s = ctx_.stream;
+                    Tensor home_kv            = work_.alloc(DType::BF16, {k_elems + v_elems});
+                    ra.to_home[src_rank]->recv(home_kv.data, home_kv.bytes(), hop_slot, home_s);
+                    Tensor home_kn = home_kv.slice(0, 0, k_elems)
+                                         .view({dimension(config.attention->head_dim),
+                                                dimension(config.attention->num_key_value_heads),
+                                                T});
+                    Tensor home_v  = home_kv.slice(0, k_elems, v_elems)
+                                         .view({dimension(config.attention->head_dim),
+                                                dimension(config.attention->num_key_value_heads),
+                                                T});
+                    const Tensor& home_pos =
+                        active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
+                    const Tensor& home_rows =
+                        active_kv_table_rows_ != nullptr ? *active_kv_table_rows_
+                                                         : io_.text_kv_table_row;
+                    kv_stream->sync_writebacks(home_s);
+                    ops::causal_softmax_attention_append(home_kn, home_v, home_pos, Tensor{},
+                                                         home_rows, head_geometry, view, envelope,
+                                                         work_, home_s);
+                    kv_stream->record_append_only_call();
+                } catch (...) {
+                    restore_control(saved_ctrl);
+                    throw;
+                }
+                restore_control(saved_ctrl);
+                return;
+            }
+            if (host_kv) {
+                kv_stream->sync_writebacks(s);
+            }
             ops::causal_softmax_attention_append(kn, v, cache_positions, Tensor{}, kv_table_rows,
-                                                 geometry, view, envelope, work_, s);
+                                                 head_geometry, view, envelope, work_, s);
+            if (host_kv) {
+                kv_stream->record_append_only_call();
+            }
             return;
         }
     }
-    if (active_sequence_batch_ != 0) {
+    if (remote_attn) {
+        if (!active_segments_.empty()) {
+            throw std::logic_error("host-backed KV does not support segmented attention");
+        }
+        auto& ra                     = *stage_runtime_->remote_attention;
+        const std::uint32_t hop_slot = ra.next_slot;
+        ra.next_slot =
+            (hop_slot + 1U) % static_cast<std::uint32_t>(ra.to_home[src_rank]->slots());
+        const auto head_dim    = dimension(config.attention->head_dim);
+        const auto query_heads = dimension(config.attention->num_attention_heads);
+        const auto kv_heads    = dimension(config.attention->num_key_value_heads);
+        const auto q_elems     = static_cast<std::int32_t>(qn.numel());
+        const auto k_elems     = static_cast<std::int32_t>(kn.numel());
+        const auto v_elems     = static_cast<std::int32_t>(v.numel());
+        {
+            auto hop_scope  = work_.scope();
+            Tensor qkv_pack = work_.alloc(DType::BF16, {q_elems + k_elems + v_elems});
+            CUDA_CHECK(cudaMemcpyAsync(qkv_pack.data, qn.data, qn.bytes(),
+                                       cudaMemcpyDeviceToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(qkv_pack.data) + qn.bytes(),
+                                       kn.data, kn.bytes(), cudaMemcpyDeviceToDevice, s));
+            CUDA_CHECK(
+                cudaMemcpyAsync(static_cast<std::byte*>(qkv_pack.data) + qn.bytes() + kn.bytes(),
+                                v.data, v.bytes(), cudaMemcpyDeviceToDevice, s));
+            ra.to_home[src_rank]->send(qkv_pack.data, qkv_pack.bytes(), hop_slot, s);
+        }
+        const auto saved_ctrl = snapshot_control();
+        try {
+            ScopedDeviceRank home_device_guard(ctx_, layer_rank);
+            ScopedArenaRank home_arena_guard(work_, layer_rank);
+            auto home_scope = work_.scope();
+            bind_home_control();
+            const cudaStream_t home_s = ctx_.stream;
+            Tensor home_qkv = work_.alloc(DType::BF16, {q_elems + k_elems + v_elems});
+            ra.to_home[src_rank]->recv(home_qkv.data, home_qkv.bytes(), hop_slot, home_s);
+            Tensor home_qn = home_qkv.slice(0, 0, q_elems).view({head_dim, query_heads, T});
+            Tensor home_kn = home_qkv.slice(0, q_elems, k_elems).view({head_dim, kv_heads, T});
+            Tensor home_v =
+                home_qkv.slice(0, q_elems + k_elems, v_elems).view({head_dim, kv_heads, T});
+            Tensor home_a = work_.alloc(DType::BF16, {head_dim, query_heads, T});
+            const PagedKVBatchLayerView view =
+                batch_text_kv_->batch_layer_view(static_cast<std::uint32_t>(fidx), kv_rank);
+            const Tensor& home_pos =
+                active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
+            const Tensor& home_rows =
+                active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
+            if (active_sequence_batch_ != 0) {
+                const std::int32_t width = active_sequence_width_;
+                if (width <= 0 || width * active_sequence_batch_ != T) {
+                    throw std::logic_error(
+                        "Text sequence batch binding does not match aggregate columns");
+                }
+                if (ops::causal_softmax_attention_route_family(head_geometry, view.storage,
+                                                               envelope, active_sequence_batch_,
+                                                               width) != 0) {
+                    throw std::logic_error("host-backed batched KV attention requires route 0");
+                }
+                const Tensor valid =
+                    active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+                Tensor q_batch =
+                    home_qn.view({head_dim, query_heads, width, active_sequence_batch_});
+                Tensor k_batch =
+                    home_kn.view({head_dim, kv_heads, width, active_sequence_batch_});
+                Tensor v_batch =
+                    home_v.view({head_dim, kv_heads, width, active_sequence_batch_});
+                Tensor a_batch =
+                    home_a.view({head_dim, query_heads, width, active_sequence_batch_});
+                Tensor pos_batch = home_pos.view({width, active_sequence_batch_});
+                kv_stream->sync_writebacks(home_s);
+                ops::causal_softmax_attention(q_batch, k_batch, v_batch, pos_batch, valid,
+                                              home_rows, head_geometry, attn_scale, view, envelope,
+                                              work_, a_batch, home_s, nullptr, nullptr);
+                kv_stream->record_direct_call();
+            } else {
+                const int route = ops::causal_softmax_attention_route_family(
+                    head_geometry, view.storage, envelope, 1, T);
+                if (route == 0) {
+                    kv_stream->sync_writebacks(home_s);
+                    ops::causal_softmax_attention(home_qn, home_kn, home_v, home_pos, Tensor{},
+                                                  home_rows, head_geometry, attn_scale, view,
+                                                  envelope, work_, home_a, home_s, nullptr, nullptr);
+                    kv_stream->record_direct_call();
+                } else {
+                    run_local_wide_staged(home_qn, home_kn, home_v, home_pos, view, home_a,
+                                          nullptr, home_s);
+                }
+            }
+            ra.from_home[src_rank]->send(home_a.data, home_a.bytes(), hop_slot, home_s);
+        } catch (...) {
+            restore_control(saved_ctrl);
+            throw;
+        }
+        restore_control(saved_ctrl);
+        ra.from_home[src_rank]->recv(a.data, a.bytes(), hop_slot, s);
+    } else if (active_sequence_batch_ != 0) {
         const std::int32_t width = active_sequence_width_;
         if (width <= 0 || width * active_sequence_batch_ != T) {
             throw std::logic_error("Text sequence batch binding does not match aggregate columns");
@@ -1828,6 +2077,15 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                                            active_sequence_batch_});
         Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+        if (host_kv) {
+            const PagedKVBatchLayerView view =
+                batch_text_kv_->batch_layer_view(static_cast<std::uint32_t>(fidx), kv_rank);
+            if (ops::causal_softmax_attention_route_family(head_geometry, view.storage, envelope,
+                                                           active_sequence_batch_, width) != 0) {
+                throw std::logic_error("host-backed batched KV attention requires route 0");
+            }
+            kv_stream->sync_writebacks(s);
+        }
         // The gate rides along with the attention call: where the route can, the reduce epilogue
         // applies it at the store, and every other route applies it inside the Op. One contract
         // either way, and the same bytes the standalone multiply produced. A rotated output
@@ -1841,8 +2099,14 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(config.attention->head_dim))),
             cache_view(active_linear_state_destination_slots_, 0), envelope, work_, a_batch, s,
             rotated_output || positions ? nullptr : &gate_batch, positions ? &partial : nullptr);
+        if (host_kv) {
+            kv_stream->record_direct_call();
+        }
     } else if (!active_segments_.empty()) {
         // Each segment attends over its own sequence exactly as its prefill alone would.
+        if (host_kv) {
+            throw std::logic_error("host-backed KV does not support segmented attention");
+        }
         for (const SegmentBinding& segment : active_segments_) {
             auto scope           = work_.scope();
             Tensor a_segment     = a.slice(2, segment.column, segment.columns);
@@ -1871,9 +2135,10 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
             {dimension(config.attention->head_dim),
              dimension(config.attention->num_attention_heads),
              dimension(config.attention->num_key_value_heads)},
-            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config.attention->head_dim))),
-            chunk_view(), envelope, work_, a, s, rotated_output || positions ? nullptr : &gate,
-            positions ? &partial : nullptr);
+            static_cast<float>(1.0 /
+                               std::sqrt(static_cast<double>(config.attention->head_dim))),
+            chunk_view(), envelope, work_, a, s,
+            rotated_output || positions ? nullptr : &gate, positions ? &partial : nullptr);
     }
     if (kv_only) { return; }
     if (positions) {
@@ -1915,6 +2180,9 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         project_residual(gated, p.output, x, InputBasis::Rotated, wide, output_vector);
         loop_output_finish(update, x);
         return;
+    }
+    if (remote_attn) {
+        ops::sigmoid_mul(gate, a, s);
     }
     LoopOutput update = loop_output_begin(gated, output_update);
     project_residual(gated, p.output, x, InputBasis::Primal, wide);
@@ -2702,6 +2970,43 @@ template <class Tap>
 void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& tap) {
     const bool prefill      = ph == Phase::Prefill;
     const std::uint32_t end = parameters_.text.stage_end(stage);
+    // The staged KV write-back and the next full layer's prefetch join/leave with the stage: a
+    // throw still fences the copy stream, a clean exit still drains it.
+    PagedKvStream* stage_kv_stream =
+        stage < kv_streams_.size() ? kv_streams_[stage] : nullptr;
+    struct StageKvGuard {
+        std::int32_t& next_full_layer;
+        PagedKvStream* stream;
+        cudaStream_t compute;
+        DeviceContext& ctx;
+        std::optional<std::size_t> remote_home_rank;
+        PagedKvStream* remote_stream;
+        int initial_exceptions;
+        ~StageKvGuard() noexcept(false) {
+            next_full_layer = -1;
+            if (std::uncaught_exceptions() != initial_exceptions) { return; }
+            if (stream != nullptr) { stream->sync_writebacks(compute); }
+            if (remote_home_rank.has_value() && remote_stream != nullptr &&
+                remote_stream != stream) {
+                ScopedDeviceRank home_guard(ctx, *remote_home_rank);
+                remote_stream->sync_writebacks(ctx.stream);
+            }
+        }
+    } stage_kv_guard{
+        active_next_full_layer_,
+        stage_kv_stream,
+        ctx_.stream,
+        ctx_,
+        (stage + 1 == parameters_.text.rank_count && stage_runtime_ != nullptr &&
+         stage_runtime_->remote_attention.has_value())
+            ? std::optional<std::size_t>(stage_runtime_->remote_attention->home_rank)
+            : std::nullopt,
+        (stage + 1 == parameters_.text.rank_count && stage_runtime_ != nullptr &&
+         stage_runtime_->remote_attention.has_value() &&
+         stage_runtime_->remote_attention->home_rank < kv_streams_.size())
+            ? kv_streams_[stage_runtime_->remote_attention->home_rank]
+            : nullptr,
+        std::uncaught_exceptions()};
     // The adapters' measures start from the residual the stage receives.
     steer(ops::SteerResidualStep::Measure, 0, -1, x);
     // A one-column pass guesses each MoE layer's experts from the residual before the layer.
@@ -2749,6 +3054,26 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
         const LoopVisitParameters* const visit = loop != nullptr ? &loop->visits[layer] : nullptr;
         const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;
         const auto compact = dimension(config_.compact_layer_indices[layer]);
+        // The next full-attention layer this stage will reach on this stream: when its host
+        // planes are staged, the wide attention stages its prefix ahead of time. Only when every
+        // earlier layer's host-cache event has arrived, so a prefetch is not keyed to a stale row.
+        if (full && layer_ready_.empty()) {
+            const std::size_t search_end =
+                (stage_runtime_ != nullptr && stage_runtime_->remote_attention.has_value())
+                    ? parameters_.text.layers.size()
+                    : static_cast<std::size_t>(end);
+            int next_full = -1;
+            for (std::uint32_t nl = layer + 1; nl < search_end; ++nl) {
+                if (config_.layer_types[nl] == MixerKind::FullAttention) {
+                    next_full = static_cast<int>(nl);
+                    break;
+                }
+            }
+            active_next_full_layer_ =
+                next_full >= 0 ? dimension(config_.compact_layer_indices[next_full]) : -1;
+        } else if (full) {
+            active_next_full_layer_ = -1;
+        }
         nvtx::ScopedRange layer_range(
             full ? (prefill ? nvtx::Name::PrefillLayerFull : nvtx::Name::VerifyLayerFull)
                  : (prefill ? nvtx::Name::PrefillLayerGdn : nvtx::Name::VerifyLayerGdn),
@@ -2964,6 +3289,36 @@ std::uint32_t TextContext::issue_stages(Tensor& x, Phase ph, Tap& tap, bool retu
         runtime.control[stage - 1].send(pack.data, control_bytes, slot, entry_stream);
     }
 
+    const bool has_remote_attn  = runtime.remote_attention.has_value();
+    const std::size_t home_rank = has_remote_attn ? runtime.remote_attention->home_rank : 0;
+    std::optional<WorkspaceArena::Scope> home_control_scope;
+    std::array<Tensor, kControlTensors> home_local{};
+    std::array<const Tensor*, kControlTensors> home_control{};
+    if (has_remote_attn) {
+        if (home_rank == 0) {
+            for (std::size_t i = 0; i < kControlTensors; ++i) {
+                home_control[i] = offset[i] < 0 ? nullptr : sources[i];
+            }
+        } else {
+            ScopedDeviceRank home_rank_guard(ctx_, home_rank);
+            ScopedArenaRank home_arena_guard(work_, home_rank);
+            home_control_scope.emplace(work_.scope());
+            Tensor ctrl = work_.alloc(DType::I32, {static_cast<std::int32_t>(total)});
+            runtime.control[home_rank - 1].recv(ctrl.data, control_bytes, slot, ctx_.stream);
+            for (std::size_t i = 0; i < kControlTensors; ++i) {
+                if (offset[i] < 0) { continue; }
+                home_local[i]      = *sources[i];
+                home_local[i].data = static_cast<std::int32_t*>(ctrl.data) + offset[i];
+                home_control[i]    = &home_local[i];
+            }
+        }
+    }
+    struct HomeControlGuard {
+        const std::array<const Tensor*, kControlTensors>*& ptr;
+        ~HomeControlGuard() { ptr = nullptr; }
+    } home_guard{active_home_control_};
+    active_home_control_ = has_remote_attn ? &home_control : nullptr;
+
     run_stage_layers(0, x, ph, tap);
     runtime.forward[0].send(x.data, x.bytes(), slot, entry_stream);
 
@@ -2975,15 +3330,19 @@ std::uint32_t TextContext::issue_stages(Tensor& x, Phase ph, Tap& tap, bool retu
         Tensor stage_x = work_.alloc(x.dtype, {x.ne[0], x.ne[1]});
         runtime.forward[stage - 1].recv(stage_x.data, stage_x.bytes(), slot, ctx_.stream);
 
-        Tensor control = work_.alloc(DType::I32, {static_cast<std::int32_t>(total)});
-        runtime.control[stage - 1].recv(control.data, control_bytes, slot, ctx_.stream);
         std::array<Tensor, kControlTensors> local{};
         std::array<const Tensor*, kControlTensors> replacement{};
-        for (std::size_t i = 0; i < kControlTensors; ++i) {
-            if (offset[i] < 0) { continue; }
-            local[i]      = *sources[i];
-            local[i].data = static_cast<std::int32_t*>(control.data) + offset[i];
-            replacement[i] = &local[i];
+        if (has_remote_attn && stage == home_rank) {
+            replacement = home_control;
+        } else {
+            Tensor control = work_.alloc(DType::I32, {static_cast<std::int32_t>(total)});
+            runtime.control[stage - 1].recv(control.data, control_bytes, slot, ctx_.stream);
+            for (std::size_t i = 0; i < kControlTensors; ++i) {
+                if (offset[i] < 0) { continue; }
+                local[i]       = *sources[i];
+                local[i].data  = static_cast<std::int32_t*>(control.data) + offset[i];
+                replacement[i] = &local[i];
+            }
         }
         ScopedControl bound(current, replacement, slots);
 
@@ -3744,6 +4103,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
 
         ScopedPositions scoped_cache(active_cache_positions_, pass.positions);
         ScopedPositions scoped_rope(active_rope_positions_, pass.rope_positions);
+        ScopedValue<std::int32_t> scoped_chunk_first(
+            active_chunk_first_pos_, active_kv_table_rows_ == nullptr ? base_i + pass.t0 : -1);
+        ScopedValue<std::int32_t> scoped_chunk_tokens(active_chunk_tokens_, len);
         ScopedEnvelope scoped_envelope(active_causal_attention_envelope_, pass.envelope);
         ScopedValue<bool> kv_only_guard(kv_only_pass_, pass.kv_only);
 
@@ -3800,6 +4162,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         }
         ScopedPositions scoped_cache(active_cache_positions_, pass.positions);
         ScopedPositions scoped_rope(active_rope_positions_, pass.rope_positions);
+        ScopedValue<std::int32_t> scoped_chunk_first(
+            active_chunk_first_pos_, active_kv_table_rows_ == nullptr ? base_i + pass.t0 : -1);
+        ScopedValue<std::int32_t> scoped_chunk_tokens(active_chunk_tokens_, len);
         ScopedEnvelope scoped_envelope(active_causal_attention_envelope_, pass.envelope);
         Tap& chunk_tap = *pass.tap;
         Tensor x       = pass.roots.residual;
@@ -4069,6 +4434,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
 
         run_head(pass);
         ++issued;
+
         t0 += len;
         if (overlapped) {
             // Later chunks continue the state this one wrote.

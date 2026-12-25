@@ -748,6 +748,20 @@ struct EngineOptions {
     // of the device memory to the expert cache. Unset: kDefaultKvResidentPositions with host or
     // disk experts, every position with device experts; 0 keeps every position.
     std::optional<std::uint32_t> kv_resident_positions;
+    // Qwen3.5 hybrid models: the full-attention layers' KV lives in pinned host memory instead of
+    // the device arenas, with a small per-rank staging buffer wide attention reads through, so a
+    // longer context costs VRAM only for the staging buffer. Requires an explicit --kv-capacity.
+    bool kv_stream = false;
+    // Qwen3.5 kv_stream only: the device the pinned planes home (the first device by default).
+    // Phase 2 (not yet enabled).
+    std::optional<std::uint32_t> kv_home_device;
+    // Inkling 2 (Adaptive KV, with kv_resident_positions): device memory of the staging slots the
+    // streamed history passes through (0: 16 slots), and the positions its drafter's full layer sees
+    // (0: all). Independently, --tensor-parallel: each layer's first experts that stay in pinned host
+    // memory, which the first device reads in place.
+    std::uint64_t kv_staging_bytes = 0;
+    std::uint32_t draft_window     = 0;
+    std::uint32_t cold_experts     = 0;
     std::uint32_t max_context          = 2048; // Logical ceiling of one request or score window.
     // Past the model's native window (max_position_embeddings), up to four times it: positions run
     // unscaled RoPE, or with rope_yarn the whole window takes Qwen's YaRN at factor

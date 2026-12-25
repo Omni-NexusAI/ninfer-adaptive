@@ -36,6 +36,7 @@
 #include "core/tensor.h"
 #include "models/expert_profile.h"
 #include "models/inkling2/kv_format.h"
+#include "models/inkling2/kv_stream.h"
 #include "models/inkling2/model.h"
 #include "models/score_rows.h"
 #include "ninfer/model_enums.h"
@@ -103,6 +104,9 @@ struct ExecutorOptions {
     // Drafts a drafter proposes per sequence a round (0: no drafter); a verification's rows, the
     // anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
+    // Adaptive KV (kv_stream.h): the full-attention visits' history in host memory behind a device
+    // ring. One sequence, a quantized cache of int8, rk8v4 or rk4v4.
+    KvStreamOptions kv_stream{};
     // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
     // no lookup). A verification takes the wider of the two.
     std::uint32_t lookup_tokens = 0;
@@ -150,6 +154,11 @@ struct ExecutorMemory {
     // The short convolutions' histories (and their checkpoints), inside kv_bytes.
     std::uint64_t history_bytes   = 0;
     std::uint64_t workspace_bytes = 0;
+    // Adaptive KV: positions of each full visit's device ring, its staging slots' bytes and what it
+    // has moved.
+    std::uint32_t kv_stream_slots = 0;
+    std::uint64_t kv_stream_staging = 0;
+    KvStreamStats kv_stream;
     // The vision tower: the scratch of one encode within workspace_bytes, and the device bytes the
     // tower's image buffers own beside the model's weights.
     std::uint64_t vision_encode_bytes = 0;

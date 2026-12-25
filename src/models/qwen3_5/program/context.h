@@ -48,6 +48,7 @@ struct ExecutionCore {
     NativeExpertRuntime* experts = nullptr;
     // Null without LoRA adapters or control vectors.
     const SteeringView* steering = nullptr;
+    std::span<execution::PagedKvStream* const> kv_streams;
     // Null unless an ordinary decode pass reads its experts ahead (ExpertReadAhead).
     ExpertReadAhead* read_ahead = nullptr;
     // Null unless a narrow decode or verification pass reads its weights ahead (WeightReadAhead).
