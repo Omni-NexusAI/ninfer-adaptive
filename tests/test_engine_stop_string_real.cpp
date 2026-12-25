@@ -17,7 +17,7 @@
 // not from the end of the prompt before it, and answers as it does after a turn that an output
 // limit ended at that position.
 //   NINFER_STOP_ARTIFACT       the artifact (skipped without one)
-//   NINFER_STOP_NGRAM_TABLE    a Qwen3.8-Flash-Next table artifact
+//   NINFER_STOP_NGRAM_TABLE    a Qwen3.8-Flash-Next table artifact, or off: without the table
 //   NINFER_STOP_SPECULATIVE    mtp | dflash | dflash2 | dspark | dspine | lookup: the reply decodes
 //                              in speculative rounds (NINFER_STOP_DRAFTS tokens, 4 by default)
 //   NINFER_STOP_DRAFT_MODEL    the DSpine drafter artifact (with dspine)
@@ -41,6 +41,8 @@
 //                              sends; it repeats the reply's tokens under any template)
 //   NINFER_STOP_BYTES          the stop string's bytes, 14 by default (more than a round of
 //                              drafts holds, so its match spans rounds)
+//   NINFER_STOP_CONCURRENCY    the Engine's --max-concurrency, 1 by default (past eight the
+//                              requests share eight stop-hold images)
 // The next prompt repeats the turn's tokens up to some position, which the test measures; a
 // family whose template renders the reply anew repeats none of it, and its reuse is only reported.
 namespace {
@@ -66,6 +68,11 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     options.max_concurrency       = 1;
     options.max_pending_requests  = 1;
     options.context_cache.enabled = true;
+    if (const auto concurrency = variable("NINFER_STOP_CONCURRENCY"); !concurrency.empty()) {
+        options.max_concurrency =
+            static_cast<std::uint32_t>(std::stoul(std::string(concurrency)));
+        options.max_pending_requests = options.max_concurrency;
+    }
     if (const auto devices = variable("NINFER_STOP_DEVICES"); !devices.empty()) {
         const std::string list(devices);
         for (std::size_t begin = 0; begin < list.size();) {
@@ -76,7 +83,9 @@ ninfer::EngineOptions engine_options(const char* artifact) {
         }
     }
     if (variable("NINFER_STOP_TENSOR_PARALLEL") == "1") { options.tensor_parallel = true; }
-    if (const auto table = variable("NINFER_STOP_NGRAM_TABLE"); !table.empty()) {
+    if (const auto table = variable("NINFER_STOP_NGRAM_TABLE"); table == "off") {
+        options.ngram_table.disabled = true;
+    } else if (!table.empty()) {
         options.ngram_table.path = std::string(table);
     }
     if (variable("NINFER_STOP_CONTEXT_CACHE") == "hybrid") {
@@ -95,16 +104,17 @@ ninfer::EngineOptions engine_options(const char* artifact) {
         const std::uint32_t count =
             drafts.empty() ? 4U : static_cast<std::uint32_t>(std::stoul(std::string(drafts)));
         if (backend == "lookup") {
-            options.speculative.lookup_ngram = 3;
+            options.speculative.lookup_ngram        = 3;
+            options.speculative.lookup_draft_tokens = count;
         } else {
             options.speculative.backend = backend == "mtp"       ? ninfer::SpeculativeBackend::Mtp
                                           : backend == "dflash"  ? ninfer::SpeculativeBackend::DFlash
                                           : backend == "dflash2" ? ninfer::SpeculativeBackend::DFlash2
                                           : backend == "dspine"  ? ninfer::SpeculativeBackend::DSpine
                                                                  : ninfer::SpeculativeBackend::DSpark;
-            options.speculative.draft_model = std::string(variable("NINFER_STOP_DRAFT_MODEL"));
+            options.speculative.draft_model  = std::string(variable("NINFER_STOP_DRAFT_MODEL"));
+            options.speculative.draft_tokens = count;
         }
-        options.speculative.draft_tokens = count;
     }
     return options;
 }

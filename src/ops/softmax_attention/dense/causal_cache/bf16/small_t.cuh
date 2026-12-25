@@ -305,6 +305,24 @@ __launch_bounds__(128, 2) __global__ void causal_attention_small_t_tc_partial_bf
             pos                             = sp.pos;
             input                           = sp.input;
             const std::int32_t* block_table = sp.block_table;
+            // Q rows in 16-byte chunks, issued before the page IDs are staged and all in flight
+            // at once: element loads paid one L2 round trip per few elements before the first key
+            // tile could start.
+#    pragma unroll 1
+            for (int chunk = tid; chunk < Br * (D / 8); chunk += Threads) {
+                const int row = chunk / (D / 8);
+                const int d   = (chunk - row * (D / 8)) * 8;
+                int q_head    = 0;
+                int token     = 0;
+                causal_small_t_tc_row_to_qt<Geometry>(row, tokens, kv_head, q_head, token);
+                __nv_bfloat16* dst = &qkv_s[row * D + causal_small_t_tc_swz(row, d)];
+                if (row < row_count && causal_valid_q_head<Geometry>(kv_head, q_head, kv_heads)) {
+                    ninfer::ops::cp_async<16>(dst, &q[causal_q_index(q_head, d, token, q_heads)]);
+                } else {
+                    store_vec(dst, make_int4(0, 0, 0, 0));
+                }
+            }
+            ninfer::ops::cp_commit();
             const int first_page            = first_tile >> kPagedKVPageShift;
             const int page_count    = ((split_end - 1) >> kPagedKVPageShift) - first_page + 1;
             const bool staged_pages = page_count <= PageIds;
@@ -324,18 +342,7 @@ __launch_bounds__(128, 2) __global__ void causal_attention_small_t_tc_partial_bf
                     causal_small_t_own_pages<Bc>(physical_pages_s, page_count, split_end, sp.partition);
             }
 
-            for (int idx = tid; idx < Br * D; idx += Threads) {
-                const int row = idx / D;
-                const int d   = idx - row * D;
-                int q_head    = 0;
-                int token     = 0;
-                causal_small_t_tc_row_to_qt<Geometry>(row, tokens, kv_head, q_head, token);
-                __nv_bfloat16 value = __float2bfloat16(0.0f);
-                if (row < row_count && causal_valid_q_head<Geometry>(kv_head, q_head, kv_heads)) {
-                    value = q[causal_q_index(q_head, d, token, q_heads)];
-                }
-                qkv_s[row * D + causal_small_t_tc_swz(row, d)] = value;
-            }
+            ninfer::ops::cp_wait<0>();
             __syncthreads();
 
             const int gid = lane >> 2;
@@ -574,18 +581,19 @@ __launch_bounds__(128, 2) __global__ void causal_attention_small_t_tc_partial_bf
                 }
                 __syncwarp();
 
+#    if __CUDA_ARCH__ >= 1200
                 // P's fragments do not depend on n: load them once per tile, not once per n.
                 unsigned pfk[PVKs][4];
-#    pragma unroll
+#        pragma unroll
                 for (int k = 0; k < PVKs; ++k) {
                     const int pcol = k * 16 + a_coloff;
                     ldmatrix_x4(pfk[k][0], pfk[k][1], pfk[k][2], pfk[k][3],
                                 smem_addr(&p_sw[a_rowoff * Bc +
                                                 causal_small_t_tc_swz32(a_rowoff, pcol)]));
                 }
-#    pragma unroll
+#        pragma unroll
                 for (int n = 0; n < PVNt; ++n) {
-#    pragma unroll
+#        pragma unroll
                     for (int k = 0; k < PVKs; ++k) {
                         const unsigned* pf = pfk[k];
                         unsigned vf[2];
@@ -598,6 +606,30 @@ __launch_bounds__(128, 2) __global__ void causal_attention_small_t_tc_partial_bf
                                  pf[3], vf[0], vf[1]);
                     }
                 }
+#    else
+                // P's fragments of key step k serve every n: one step's at a time, each n's
+                // products still in key order. Holding every step's fragments, as sm_120 does
+                // above, spills the Ampere and Ada kernels inside this loop.
+#        pragma unroll
+                for (int k = 0; k < PVKs; ++k) {
+                    unsigned pf[4];
+                    const int pcol = k * 16 + a_coloff;
+                    ldmatrix_x4(
+                        pf[0], pf[1], pf[2], pf[3],
+                        smem_addr(&p_sw[a_rowoff * Bc + causal_small_t_tc_swz32(a_rowoff, pcol)]));
+#        pragma unroll
+                    for (int n = 0; n < PVNt; ++n) {
+                        unsigned vf[2];
+                        const int vrow = k * 16 + b_koff + b_rin;
+                        const int vcol = n * 8;
+                        ldmatrix_x2_t(
+                            vf[0], vf[1],
+                            smem_addr(&v_s[vrow * D + causal_small_t_tc_swz(vrow, vcol)]));
+                        mma_bf16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], pf[0], pf[1], pf[2],
+                                 pf[3], vf[0], vf[1]);
+                    }
+                }
+#    endif
                 __syncthreads();
             }
 

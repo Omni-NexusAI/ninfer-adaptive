@@ -96,6 +96,7 @@ std::vector<ExpertBlob> expert_blobs(const artifact::Reader& reader,
             backing.pinned(part.object)) {
             const auto* parent = backing.pinned_parent(part.object).data;
             blob.pinned = parent + offset;
+            blob.pinned_device = backing.pinned_device_alias(blob.pinned, std::size_t(blob.bytes));
             blob.pinned_region = reinterpret_cast<std::uintptr_t>(parent);
         } else {
             const auto logical = reader.directory().tensor(part.object).offset + offset;
@@ -106,6 +107,51 @@ std::vector<ExpertBlob> expert_blobs(const artifact::Reader& reader,
         result.push_back(std::move(blob));
     }
     return result;
+}
+
+// The loop adapter's parameters under loop/ (tools/convert/deepseek_v41.py build_loop_overlay):
+// every entry slot's, and each core and coda block's updates of the projections its config names.
+LoopWeights bind_loop(Bindings& b, const TextConfig& c) {
+    const LoopConfig& loop = *c.loop;
+    const std::uint64_t h = c.hidden_size, width = std::uint64_t(c.hc_mult) * h;
+    const std::uint64_t r = loop.lora_rank, q = std::uint64_t(c.num_attention_heads) * c.head_dim;
+    const std::uint64_t w = c.moe_intermediate_size, groups = c.o_groups, o = c.o_lora_rank;
+    const auto fp32 = [&](const std::string& name, artifact::Shape shape) {
+        return b.direct("loop/" + name, std::move(shape), QType::FP32);
+    };
+    LoopWeights out;
+    for (std::uint32_t slot = 0; slot + 1 < loop.trained_passes; ++slot) {
+        const std::string p = "entry/" + std::to_string(slot) + "/";
+        out.entries.push_back({fp32(p + "state_gate", {width}), fp32(p + "mix_gate", {width}),
+                               fp32(p + "down", {loop.entry_rank, 2 * h}),
+                               fp32(p + "up", {h, loop.entry_rank})});
+    }
+    // An update the artifact stores: down [rank, inputs], up [outputs, rank].
+    const auto lora = [&](const std::string& name, std::uint64_t inputs,
+                          std::uint64_t outputs) -> std::optional<LoopLoraWeights> {
+        if (!b.binder.contains("loop/" + name + "down")) { return std::nullopt; }
+        return LoopLoraWeights{fp32(name + "down", {r, inputs}), fp32(name + "up", {outputs, r})};
+    };
+    for (std::uint32_t layer = loop.core_begin; layer < loop.coda_end; ++layer) {
+        const std::string p = "layers/" + std::to_string(layer) + "/";
+        LoopLayerWeights& l = out.layers.emplace_back();
+        l.query_a     = lora(p + "attention/query_a_lora/", h, c.q_lora_rank);
+        l.kv          = lora(p + "attention/kv_lora/", h, c.head_dim);
+        l.query_b     = lora(p + "attention/query_b_lora/", c.q_lora_rank, q);
+        l.output_b    = lora(p + "attention/output_b_lora/", groups * o, h);
+        l.shared_gate = lora(p + "moe/shared_gate_lora/", h, w);
+        l.shared_up   = lora(p + "moe/shared_up_lora/", h, w);
+        l.shared_down = lora(p + "moe/shared_down_lora/", w, h);
+        for (std::uint64_t g = 0; g < groups; ++g) {
+            auto group = lora(p + "attention/output_a_lora/" + std::to_string(g) + "/", q / groups, o);
+            if (!group) {
+                if (g != 0) { throw artifact::ArtifactError("loop: output_a updates of some groups"); }
+                break;
+            }
+            l.output_a.push_back(*group);
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -149,7 +195,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (!is_deepseek_v41(reader)) {
         throw artifact::ArtifactError("the artifact's text component is not DeepseekV41ForCausalLM");
     }
-    TextConfig config = parse_text_config(reader.directory().component("text").config);
+    TextConfig config = parse_text_config(reader.directory(), options.loop_depth);
     if (!options.dspine.empty()) {
         if (options.dspark) {
             throw std::invalid_argument("DeepSeek-V4.1 drafts with one drafter: its DSpark drafter "
@@ -302,6 +348,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         weights.layers.push_back(std::move(layer));
     }
+    if (config.loop) { weights.loop = bind_loop(b, config); }
     std::optional<DSparkConfig> dspark_config;
     std::optional<DSparkWeights> dspark;
     std::vector<std::vector<std::int32_t>> dspark_kept;
@@ -429,8 +476,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.artifact_id     = reader.artifact_id();
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
-    auto backing = artifact::materialize(reader, std::move(materialization), device, observer,
-                                         nullptr, {.files_after_bytes = options.expert_host_bytes});
+    auto backing         = artifact::materialize(
+        reader, std::move(materialization), device, observer, nullptr,
+        {.files_after_bytes    = options.expert_host_bytes,
+         .device_shortage_hint = qwen3_5::loading::device_experts_hint(options.experts, true)});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
     std::vector<ExpertBanks> expert_banks;
     for (const auto& reference : expert_references) {

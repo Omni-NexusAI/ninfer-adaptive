@@ -104,9 +104,12 @@ namespace ninfer::ops {
  * @param[in] policy Permitted private activation-compute profiles.
  * @param[in,out] workspace Caller-owned transient arena.
  * @param[in] stream CUDA stream on which execution is enqueued.
+ * @param[in] vector_input When given, x's GGUF q8_1 vector activation in the form
+ * gguf_vector_input names for `w`: a GGUF weight that reads it takes it instead of quantizing x.
+ * Other formats ignore it.
  */
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-            WorkspaceArena& workspace, cudaStream_t stream);
+            WorkspaceArena& workspace, cudaStream_t stream, const void* vector_input = nullptr);
 
 /**
  * @brief Applies the A16-only form of the bias-free matrix projection.
@@ -134,12 +137,26 @@ struct LinearInto {
  * @details Every `out` receives the bytes that `linear(x, *weight, *out, policy, workspace,
  * stream)` writes, under the same requirements on each problem. The BF16 problems whose own call
  * runs the runtime-shape route's GEMV form (no registered shape, T up to 16, K a multiple of 8, a
- * BF16 `out`) share one launch, four at a time, and every row runs that form's arithmetic; every
- * other problem takes a call of its own. The outputs must not overlap each other, `x` or any
- * weight plane. `workspace` is sized for the largest problem's linear_workspace_capacity_bytes().
+ * BF16 `out`) share one launch, four at a time, and every row runs that form's arithmetic; so do
+ * the Q8 problems of the rows route with a BF16 `out` and those of the tile route with outputs of
+ * one type. The GGUF problems without an input gather (off the sm_70 routes) of one block type,
+ * whose rows are all whole 128-row tiles or all not, quantize x once together and share the vector
+ * kernel's launches; every other problem takes a call of its own. The outputs must not overlap each
+ * other, `x` or any weight plane. `workspace` is sized for the largest problem's
+ * linear_workspace_capacity_bytes().
  */
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
                      cudaStream_t stream);
+
+// Whether one call of up to `columns` columns of `w`, into a BF16 or an FP32 `out`, reads the
+// weight once instead of once a column: the Q8 rows and tile routes on the calling thread's device
+// and BF16's runtime-shape GEMV form. A caller with that many one-column inputs then does better
+// with one call of them.
+[[nodiscard]] bool linear_columns_together(const Weight& w, std::int32_t columns);
+
+// Whether such a call also gives every column the bytes of a call of that column alone: not the Q8
+// tile route, which Blackwell takes from five columns on.
+[[nodiscard]] bool linear_columns_alone(const Weight& w, std::int32_t columns);
 
 // Whether Linear writes an FP32 `out` for `format` and takes it at runtime shapes: BF16, GGUF and
 // the RowSplit, FP8 and NVFP4 formats; a tensor-parallel rank's piece of a projection is one.
@@ -147,5 +164,14 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
 
 // LinearShareUnits (ninfer/ops/linear_policy.h) of a `format` matrix.
 [[nodiscard]] LinearShareUnits linear_share_units(QType format) noexcept;
+
+// The GGUF q8_1 vector activation of its input that a product of `w` over `tokens` columns reads
+// when the op producing the input writes it (ops::rmsnorm_quantize, gdn_norm_gating_proj, the
+// Hadamard producers): the `vector_input` of linear, linear_add, linear_swiglu and the input
+// projections' part forms. None for a product that quantizes its own (not GGUF, an input gather,
+// a width past its vector kernel, the sm_70 route); otherwise the planar form or PTQ1_0's
+// transposed one (gguf::vector_activation_transposed).
+enum class GgufVectorInput { None, Planar, Transposed };
+[[nodiscard]] GgufVectorInput gguf_vector_input(const Weight& w, std::int32_t tokens);
 
 } // namespace ninfer::ops

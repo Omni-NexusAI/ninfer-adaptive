@@ -11,22 +11,32 @@
 
 namespace ninfer::ops {
 
+// The output gate of a call of up to eight queries: BF16 in `out`'s layout, whose values the merge
+// multiplies `out` by as ops::sigmoid_mul does after it; `ready`, when given, is the event the
+// merge waits for before it reads them.
+struct AttentionGate {
+    const void* data  = nullptr;
+    cudaEvent_t ready = nullptr;
+};
+
 /**
- * Qwen3.8-Flash-Next's sparse attention for one sequence: query p attends only to the 4-token
- * blocks its indexer selected (qsa_indexer_select) and to its own incomplete block, positions
- * 4 floor((p + 1) / 4) .. p:
+ * The sparse attention of Qwen3.8-Flash-Next and Qwen4 for one sequence: query p attends
+ * only to the 4-token blocks its indexer selected (qsa_indexer_select) and to its own incomplete
+ * block, positions 4 floor((p + 1) / 4) .. p:
  *
- *   out[h] = sum_{j in S_p} softmax_j(scale * q[h] . k[kv(h), j]) v[kv(h), j],   kv(h) = h / 12
+ *   out[h] = sum_{j in S_p} softmax_j(scale * q[h] . k[kv(h), j]) v[kv(h), j],   kv(h) = h / G
  *
- * `q` is BF16 [256, 12 K, tokens] (normalised and rotated) for the consecutive positions
+ * with G query heads per KV head: 12 (Flash-Next, two KV heads), 8 (Qwen4-35B-A3B, two) or 6
+ * (dense Qwen4, four), the ratio of q's heads to the cache's, at most 24 query heads in all.
+ * `q` is BF16 [256, G K, tokens] (normalised and rotated) for the consecutive positions
  * `first_position` .., read from a device I32 word so that a call captured in a graph replays at
  * whatever position the word holds; `selected` I32 [512, tokens] and `counts` I32 [tokens] are the
- * indexer's blocks; `cache` is the sequence's paged KV layer of K heads of 256 (both, K = 2, or
- * one, K = 1: a tensor-parallel share of a KV head and its 12 query heads) holding every
+ * indexer's blocks; `cache` is the sequence's paged KV layer of K heads of 256 (every KV head of
+ * the layer, or a tensor-parallel share of whole KV heads and their query heads) holding every
  * selected and tail position, its block table covering every position the caller reaches, in any
  * storage kv_cache_append writes (BF16, native FP16, the INT8 family, FP8 rows, NVFP4, K8V4), in
  * pages of 64 positions or, for a streamed layer, its device pool of 4-position pages after
- * kv_stream_resolve made every block the call reads resident (kv_stream.h); `out` is BF16 [256, 12
+ * kv_stream_resolve made every block the call reads resident (kv_stream.h); `out` is BF16 [256, G
  * K, tokens]. The oracle evaluates the softmax and the weighted sum in FP64 from the represented
  * cache and queries: a quantized cache's decoded keys lie in the rotated basis kv_cache_append
  * stores them in, against the query under the same normalized Hadamard transform, and its decoded
@@ -40,6 +50,30 @@ namespace ninfer::ops {
 
 void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, const Tensor& selected,
                               const Tensor& counts, const PagedKVLayerView& cache, float scale,
-                              WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
+                              WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
+                              const AttentionGate& gate = {});
+
+/**
+ * What a call of up to eight consecutive positions of one sequence does before its attention:
+ * rmsnorm_rope(rope_positions, q_norm, k_norm, q, k) -> `q_out` and the key, then
+ * kv_cache_append(key, v, positions, cache), in one launch and with the bytes those calls write to
+ * `q_out` and to the cache. It takes a BF16 cache in pages of 64 positions with 16 query heads over
+ * 2 KV heads or 24 over 2 or 4 (sparse_attention_enters).
+ */
+struct SparseAttentionEntry {
+    const Tensor* rope_positions = nullptr; // I32 [tokens]
+    const Tensor* positions      = nullptr; // I32, the call's first position in its first word
+    const Tensor* q_norm         = nullptr; // BF16 [256]
+    const Tensor* k_norm         = nullptr;
+    const Tensor* q              = nullptr; // BF16 [256, q heads, tokens]
+    const Tensor* k              = nullptr; // BF16 [256, KV heads, tokens]
+    const Tensor* v              = nullptr;
+};
+
+[[nodiscard]] bool sparse_attention_enters(const PagedKVLayerView& cache, std::int32_t q_heads,
+                                           std::int32_t tokens);
+
+void sparse_attention_enter(const SparseAttentionEntry& entry, const PagedKVLayerView& cache,
+                            Tensor& q_out, cudaStream_t stream);
 
 } // namespace ninfer::ops

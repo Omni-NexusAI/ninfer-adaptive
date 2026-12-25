@@ -746,7 +746,9 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
         request.logprobs = request_plan.logprobs;
         request.readout_tokens = request_plan.readout_tokens;
         request.branches       = request_plan.branches;
-        install_sampling(sequence, request, request_plan.sampling);
+        install_sampling(sequence, request, request_plan.sampling,
+                         std::span<const TokenId>(staged.prompt.token_ids)
+                             .last(request_plan.penalized_prompt_tokens));
         write_lane_scales(sequence, staged.prompt);
         sequence.rope_delta = staged.prompt.rope_delta;
         set_device_i32(io.rope_delta, sequence.rope_delta);
@@ -846,7 +848,10 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         return timing.finish();
     }
 
-    if (speculative_backend == SpeculativeBackend::None) {
+    // An ordinary round, also under MTP past kMaximumSpeculativeRows rows.
+    if (speculative_backend == SpeculativeBackend::None ||
+        (!lanes.empty() && lanes.front() < max_concurrency &&
+         requests[lanes.front()].pending.kind == PendingKind::Ordinary)) {
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const std::uint32_t lane = lanes[row];
             if (lane >= max_concurrency || requests[lane].lifecycle != Lifecycle::Pending ||
@@ -1207,9 +1212,12 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                     const std::int32_t next  = mtp_host_egress->next_extents[row];
                     sequence.mtp_draft_count    = static_cast<std::uint32_t>(next);
                     sequence.mtp_drafts_pending = false;
+                    // Step-major at the frame's rows: at most kMaximumSpeculativeRows.
+                    const auto frame_rows =
+                        static_cast<std::uint32_t>(io.mtp_decode->next_drafts.ne[0]);
                     for (std::uint32_t step = 0; step < sequence.mtp_draft_count; ++step) {
                         sequence.mtp_drafts[step] =
-                            mtp_host_egress->next_drafts[step * max_concurrency + row];
+                            mtp_host_egress->next_drafts[step * frame_rows + row];
                     }
                     // Context lookup, preferred over the draft head's guess whenever the n-gram has
                     // been seen before. The two are complements: the head is weakest on output that
@@ -1547,8 +1555,37 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     }
                     in_pass_count = 0;
                 };
-                const bool drafter     = drafter_at(staged.cursor);
-                schedule_state.drafter = drafter;
+                const bool drafter = drafter_at(staged.cursor);
+                // When every masked drafter layer uses a bounded sliding window and this entire
+                // chunk expires before the next checkpoint or prompt end, skip capturing and
+                // projecting its context K/V (the logical frontier still advances below).
+                bool skip_expired_dflash = false;
+                if (drafter && is_masked_draft_backend(speculative_backend) && dflash &&
+                    in_pass_count == 0) {
+                    const auto& draft = parameters.model.config().draft;
+                    if (draft && draft->sliding_window &&
+                        draft->local_layer_count() == draft->num_hidden_layers) {
+                        const std::uint32_t chunk_end = std::min(
+                            staged.cursor + std::min(remaining, prefill_chunk),
+                            split_frontier.value_or(std::numeric_limits<std::uint32_t>::max()));
+                        std::uint32_t next_use = split_frontier.value_or(staged.prompt_tokens);
+                        if (hybrid_lane != nullptr && hybrid_lane->active && hybrid_lane->publish &&
+                            hybrid_lane->next_tap < hybrid_lane->taps.size()) {
+                            const auto& next_tap = hybrid_lane->taps[hybrid_lane->next_tap];
+                            next_use = std::min(next_use, next_tap.position);
+                            if (next_tap.placement !=
+                                    runtime::prefix_cache::TapPlacement::Exact &&
+                                staged.prompt_tokens - chunk_end <= prefill_chunk) {
+                                next_use = std::min(next_use, chunk_end);
+                            }
+                        }
+                        if (std::uint64_t(chunk_end) + std::uint64_t(*draft->sliding_window) <=
+                            std::uint64_t(next_use)) {
+                            skip_expired_dflash = true;
+                        }
+                    }
+                }
+                schedule_state.drafter = drafter && !skip_expired_dflash;
                 execution::PrefillChunkResult result;
                 timing.pause();
                 try {

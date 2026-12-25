@@ -343,6 +343,8 @@ std::string usage_text(std::string_view program) {
         << "  --full-draft-head           use the full output head for drafts\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --no-cuda-graph             use eager decode\n"
+        << "  --cuda-graph                graph decode also for host or disk experts on Windows "
+           "and WSL2, which decode eagerly by default\n"
         << "  --no-prefill-a8             full prefill tiles keep their A16 routes\n"
         << "  --prefill-cublas            hand wide prefill GEMMs to cuBLAS (quality trade; wants "
            "a "
@@ -351,6 +353,8 @@ std::string usage_text(std::string_view program) {
            "route\n"
         << "  --lookup-ngram <n>          context-lookup drafting from the last n tokens (0 = "
            "off)\n"
+        << "  --lookup-draft-tokens <n>   drafts a context lookup proposes a round, 1..15 "
+           "(default 7, 3 on Inkling 2, DeepSeek-V4.1, Hy4-Flash)\n"
         << "  --profile-measured          bracket one measured repetition with CUDA profiler API\n"
         << "  -o, --output <table|json|csv>  output format (default: table)\n"
         << "  --output-file <path>        write report to a file\n"
@@ -460,6 +464,9 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
         } else if (product::switch_option(arg, "prefill-a8", [&](bool on) { options.prefill_a8 = on; })) {
         } else if (arg == "--lookup-ngram") {
             options.speculative.lookup_ngram = parse_u32(value("--lookup-ngram"), "lookup-ngram");
+        } else if (arg == "--lookup-draft-tokens") {
+            options.speculative.lookup_draft_tokens =
+                parse_u32(value("--lookup-draft-tokens"), "lookup-draft-tokens");
         } else if (product::switch_option(arg, "prefill-cublas", [&](bool on) { options.prefill_cublas = on; })) {
         } else if (product::switch_option(arg, "prefill-cublas-projections", [&](bool on) { options.prefill_cublas_projections = on; })) {
         } else if (product::switch_option(arg, "adaptive-mtp", [&](bool on) {
@@ -482,7 +489,9 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
                    })) {
         } else if (arg == "--device") {
             options.device = parse_nonnegative(value("--device"), "device");
-        } else if (product::switch_option(arg, "cuda-graph", [&](bool on) { options.use_cuda_graph = on; })) {
+        } else if (product::switch_option(arg, "cuda-graph", [&](bool on) {
+                       options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;
+                   })) {
         } else if (product::switch_option(arg, "profile-measured", [&](bool on) { options.profile_measured = on; })) {
         } else if (arg == "-o" || arg == "--output") {
             const std::string selected = value("--output");
@@ -616,6 +625,14 @@ std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& spec
                ? execution
                : std::string(product::speculative_backend_name(speculative.backend)) + "_" +
                      execution;
+}
+
+void record_decode_route(BenchEnvironment& env, const EngineOptions& engine,
+                         const std::vector<BenchTest>& tests) {
+    env.use_cuda_graph = engine.cuda_graph_mode == CudaGraphMode::On;
+    const bool decodes = std::ranges::any_of(tests, &BenchTest::has_decode);
+    env.decode_graph_prime_output_tokens =
+        env.use_cuda_graph && decodes ? decode_graph_prime_output_tokens(env.speculative) : 0;
 }
 
 std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& speculative) {

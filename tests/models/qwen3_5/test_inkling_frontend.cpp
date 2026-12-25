@@ -481,6 +481,44 @@ const std::string kTool =
 
 void test_call_grammars(const ninfer::models::qwen3_5::Frontend& frontend);
 
+// Commits `tokens` one at a time: '1' where the session reports its reasoning closed after a
+// token, '0' where not.
+std::string closed_after(auto& session, const std::vector<ninfer::TokenId>& tokens) {
+    std::string closed;
+    for (const ninfer::TokenId token : tokens) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        closed += session.reasoning_closed() ? '1' : '0';
+    }
+    return closed;
+}
+
+// Post-thinking sampling switches when Inkling closes its first thinking block, or when it begins
+// a text block without one; the headers and the block openers before either are not a close.
+void test_reasoning_closed() {
+    const auto frontend = inkling_frontend();
+    const auto prompt   = frontend.prepare(user_prompt("Hi"));
+    const auto session  = [&] {
+        return frontend.make_output_session(prompt, {},
+                                            ninfer::OutputOptions{.tool_name_max_length = 64});
+    };
+    {
+        auto thinking = session();
+        const std::string closed =
+            closed_after(thinking, joined({{kModelId, kThinkingId},
+                                           bytes("ab"),
+                                           {kEndId, kModelId, kTextId},
+                                           bytes("OK"),
+                                           {kEndId}}));
+        expect(closed == "0000111111", "a thinking block closes at its end: " + closed);
+    }
+    {
+        auto direct              = session();
+        const std::string closed = closed_after(direct, joined({{kModelId, kTextId}, bytes("Hi")}));
+        expect(closed == "0011", "an answer without thinking closes at its first byte: " + closed);
+    }
+}
+
 void test_prompt_and_output() {
     const auto frontend = inkling_frontend();
     const auto prompt   = frontend.prepare(user_prompt("Hi"));
@@ -495,6 +533,14 @@ void test_prompt_and_output() {
                            {kEndId}}),
                "prompt tokens");
         expect(!prompt.summary().starts_in_reasoning, "an Inkling prompt does not reason");
+        expect(prompt.summary().model_opens_reasoning, "Inkling opens its reasoning itself");
+        auto quiet                    = user_prompt("Hi");
+        quiet.options.enable_thinking = false;
+        expect(frontend.prepare(std::move(quiet)).summary().model_opens_reasoning,
+               "Inkling may open a thinking block at its lowest effort");
+        const auto raw = frontend.prepare_tokens(
+            std::vector<ninfer::TokenId>(ids.begin(), ids.end()), false, false, true, std::nullopt);
+        expect(!raw.summary().model_opens_reasoning, "a token prompt leaves no reasoning to open");
     }
     {
         // A read of the answer's first token: the prompt opens a text block for it, and the token
@@ -739,16 +785,55 @@ void test_tool_calls() {
                    "call arguments: " + terminal.tool_calls[0].arguments_json);
         }
     }
-    for (const std::string body : {R"({"name":"get_weather","args":[1]})",
-                                   R"({"args":{}})", R"({"name":"x","args":{},"extra":1})",
-                                   R"({"name":"x","args":{)"}) {
-        // An unreadable call returns to content as it was written.
+    for (const std::string body :
+         {R"({"name":"get_weather","args":[1]})", R"({"args":{}})",
+          R"({"name":"x","args":{},"extra":1})", R"({"name":"x","args":{)",
+          R"({"name":"x","args":{"a":"b")", R"({"name":"x","args":{"a":1)",
+          R"({"name":"x","args":{"a":[1,)", R"({"name":"x","args":[}})",
+          R"({"name":"x","args":{"a":"}")"}) {
+        // An unreadable call returns to content as it was written, also one the model closed in
+        // the middle of a value or with a closer that matches no opener.
         std::string streamed;
         const auto terminal = run("a" + open + body + close + "b", streamed);
         expect(terminal.tool_calls.empty() && streamed == "a" + open + body + close + "b" &&
                    terminal.diagnostics.fallback_reason ==
                        ninfer::ToolCallParseFallbackReason::MalformedStructure,
                "unreadable call returns to content: " + streamed);
+    }
+    {
+        // A call the model closed whose JSON lacks only the closers after its last whole value
+        // is read with them; strings may hold braces and escaped quotes.
+        const std::string args = R"({"city":"Oslo","when":{"days":[1,2]},"note":"}{ \"]"})";
+        const std::string body = R"({"name":"get_weather","args":)" + args + "}";
+        for (const std::string tail : {"", " \n"}) {
+            const std::string cut = body.substr(0, body.size() - 1) + tail;
+            std::string streamed;
+            const auto terminal = run("a" + open + cut + close + "b", streamed);
+            expect(streamed == "ab" && terminal.tool_calls.size() == 1 &&
+                       terminal.diagnostics.recovered &&
+                       terminal.diagnostics.recovered_call_count == 1 &&
+                       terminal.diagnostics.fallback_reason ==
+                           ninfer::ToolCallParseFallbackReason::MalformedStructure,
+                   "closed call missing its closers is read: " + streamed);
+            if (terminal.tool_calls.size() == 1) {
+                expect(terminal.tool_calls[0].arguments_json == args,
+                       "repaired call arguments: " + terminal.tool_calls[0].arguments_json);
+            }
+        }
+        // The same JSON cut off before the model closed the call stays content: generation
+        // stopped, so its arguments may be incomplete.
+        std::string streamed;
+        const std::string cut = body.substr(0, body.size() - 1);
+        const auto terminal   = run(open + cut, streamed);
+        expect(terminal.tool_calls.empty() && streamed == open + cut,
+               "a call cut off before its close is not repaired: " + streamed);
+        // A complete call reads strictly, with no recovery recorded.
+        streamed.clear();
+        const auto strict = run(open + body + close, streamed);
+        expect(strict.tool_calls.size() == 1 && !strict.diagnostics.recovered &&
+                   strict.diagnostics.recovered_call_count == 0 &&
+                   strict.diagnostics.fallback_reason == ninfer::ToolCallParseFallbackReason::None,
+               "a complete call is not a recovery");
     }
     {
         // An unterminated call that reads completely is a call; one that does not is content.
@@ -1026,6 +1111,7 @@ int main() {
         test_whole_words();
         test_chat_template();
         test_prompt_and_output();
+        test_reasoning_closed();
         test_tool_calls();
         test_image_processing();
         test_image_prompt();

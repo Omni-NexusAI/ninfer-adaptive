@@ -203,6 +203,35 @@ NINFER_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
   ctest --test-dir build -R ninfer_qwen3_5_score_real_test --output-on-failure
 ```
 
+The loop adapter test (`docs/looped-qwen.md`) takes a dense base and the overlay. It checks greedy
+tokens byte for byte: CUDA Graphs against eager execution (plain, MTP, DFlash2 where the artifact
+carries a drafter), also for four requests admitted together, pipeline stages cut at
+layers 24 and 40 against one device, one pass with the adapter against the base model, and with
+two or more `NINFER_TEST_DEVICE_IDS` tensor parallelism with graphs against eager execution; every
+row continues a prompt from the context cache:
+
+```bash
+NINFER_TEST_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer \
+NINFER_TEST_LOOP_ADAPTER=$PWD/out/looped-qwen3.8-27b-adapter.ninfer NINFER_TEST_DEVICE_IDS=0,1 \
+  ctest --test-dir build -R ninfer_qwen3_5_loop_real_test --output-on-failure
+```
+
+`ninfer_deepseek_v41_loop_real_test` takes a DeepSeek-V4.1 artifact and a loop adapter overlay
+([Looped DeepSeek-V4.1](../docs/looped-qwen.md#looped-deepseek-v41)), the experts from the
+artifact's files (`NINFER_DEEPSEEK_EXPERTS=host` pins them). It compares tokens and logits exactly:
+one pass and, with `NINFER_DEEPSEEK_LOOP_ZERO` (an overlay with zero entry gates and up matrices),
+two and three passes against the base model; CUDA Graphs against eager execution; a restored
+snapshot, a verification's rows and the exact prefill tail against the runs they stand for; LoopCD
+off against the adapter without it; and through the Engine a prompt with thinking off, alone and
+after a LoopCD state in the context cache:
+
+```bash
+NINFER_DEEPSEEK_ARTIFACT=$PWD/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-ninfer-v3.ninfer \
+NINFER_DEEPSEEK_ENGRAM_TABLE=$PWD/models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer \
+NINFER_DEEPSEEK_LOOP_ADAPTER=$PWD/models/Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3.ninfer \
+  ctest --test-dir build -R ninfer_deepseek_v41_loop_real_test --output-on-failure
+```
+
 Run the 35B-A3B MoE route independently:
 
 ```bash
@@ -255,15 +284,34 @@ NINFER_FLASH_NEXT_DEVICES=0,1 \
 `NINFER_FLASH_NEXT_MEDIA_ONLY=1` runs the media prompt cache regression alone (needs an artifact
 with Vision): a follow-up turn resumes past its image without encoding it again, a new image is
 encoded alone after the reused prefix, a changed image is not reused, a restarted Engine restores
-the media prefix from disk and continues as the live one did, and media requests draft with MTP;
-`NINFER_FLASH_NEXT_EXPERTS=host|disk` places the experts. On two 24 GB GPUs the Vision tower does
-not fit beside every expert at the test's options; place the experts on the host there.
-`NINFER_FLASH_NEXT_SHARED_ONLY=1` runs the shared-prefix regression alone (the full run ends with
-it): a second conversation with the first one's 1,100-token system message resumes from the state
-kept at its end and decodes as on a fresh Engine, and with host or disk experts on one device
-(`NINFER_FLASH_NEXT_EXPERTS`, `NINFER_FLASH_NEXT_DEVICES=0`) the first prompt's step passes the
-system message's end instead of ending there, its question being wider than a narrow chunk; with
-host experts the second conversation's short question, on a fresh Engine, is a step of its own.
+the media prefix from disk and continues as the live one did, and media requests draft with MTP.
+It then runs three images under a `--vision-max-merged` of 256 tokens: they are encoded one a
+round, the prompt steps stop where each next round starts, and the answer equals the one with all
+three images encoded at once. `NINFER_FLASH_NEXT_EXPERTS=host|disk` places the experts and
+`NINFER_FLASH_NEXT_VISION_RESIDENCY=overlay` streams the tower. On two 24 GB GPUs the Vision tower
+does not fit beside every expert at the test's options; place the experts on the host there.
+`NINFER_FLASH_NEXT_VISION_ONLY=1` compares the streamed Vision tower (`--vision-residency overlay`)
+with the resident one: the same greedy tokens and log probabilities for one image and for three
+whose merged tokens exceed `NINFER_FLASH_NEXT_VISION_MAX_MERGED` (default 640) together, so the
+prompt prefills between rounds of media, each request reporting the items the streamed tower
+encoded, and the three again beside a text prompt of four chunks;
+`NINFER_FLASH_NEXT_VISION_TOKENS` sets the tokens each decodes (24), `NINFER_FLASH_NEXT_EXPERTS`
+places the experts and
+`NINFER_FLASH_NEXT_VISION_TENSOR_PARALLEL=1` divides the model over `NINFER_FLASH_NEXT_DEVICES`
+(stages otherwise). `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1` runs any check without the n-gram table,
+for checks that compare two runs of one model.
+`NINFER_FLASH_NEXT_SHARED_ONLY=1` runs the shared-prefix regression alone (the full run runs it
+last but one): a second conversation with the first one's 1,100-token system message resumes from
+the state kept at its end and decodes as on a fresh Engine, and with host or disk experts on one
+device (`NINFER_FLASH_NEXT_EXPERTS`, `NINFER_FLASH_NEXT_DEVICES=0`) the first prompt's step passes
+the system message's end instead of ending there, its question being wider than a narrow chunk;
+with host experts the second conversation's short question, on a fresh Engine, is a step of its
+own.
+`NINFER_FLASH_NEXT_TENSOR_PARALLEL_ONLY=1` runs the tensor-parallel regression alone (the full
+run ends with it when `NINFER_FLASH_NEXT_DEVICES` lists two or more devices): a 1,100-token prompt
+of three chunks prefills with `--tensor-parallel` over those devices and decodes 8 tokens, whose
+first is that of the same devices as pipeline stages wherever theirs leads by more than 0.1. Native
+experts refuse tensor parallelism; the test then reports the refusal.
 `NINFER_FLASH_NEXT_CONFIDENCE_ONLY=1` runs the draft-confidence checks alone, one request at a time
 on GPU 0 with host experts; `NINFER_FLASH_NEXT_CONFIDENCE_BATCHED=1` adds three concurrent requests
 whose rows verify at their own widths (with logprobs, at the round's width), with host experts when
@@ -277,6 +325,15 @@ and requires the device memory taken after startup (`AUTO_CACHE ... grown_after_
 stay within the 384 MiB the cache leaves free.
 `NINFER_FLASH_NEXT_SAMPLING_ONLY=1` repeats the seeded K=1 request over three sequence slots,
 with and without CUDA graphs, and reports the first differing token's top-logprob records.
+`NINFER_FLASH_NEXT_LOOP_ADAPTER=PATH` runs every mode with a loop adapter overlay
+([Looped Qwen3.8-Flash-Next](../docs/looped-qwen.md#looped-qwen38-flash-next), or
+[Looped Qwen4-35B-A3B](../docs/looped-qwen.md#looped-qwen4-35b-a3b) with a Qwen4-35B-A3B artifact);
+`NINFER_FLASH_NEXT_LOOP_PASSES` and `NINFER_FLASH_NEXT_LOOP_CD_OMEGA` set its passes and LoopCD
+weight. `NINFER_FLASH_NEXT_LOOP_ONLY=1` runs the loop checks alone, comparing tokens and log
+probabilities exactly: one pass against the base model, CUDA Graphs against eager execution, and
+three passes with LoopCD 0.15 against 0, where a prompt with thinking off is unchanged (alone, beside
+a prompt with thinking on in one batch, and after that prompt in the context cache, which it does
+not resume from) and a prompt with thinking on changes.
 On Linux, `ninfer_qwen4_exp_peer_copy_order_test` repeats that workload while delaying alternate
 copies of the first prompt chunk's MTP embeddings from GPU 0 to GPU 1. It checks that the next
 chunk cannot overwrite the source before the peer copy consumes it. The delay fixture assumes
@@ -333,7 +390,8 @@ begins at a space after a word where the reply has one, so the next prompt token
 text before it as the turn did. The test measures how far the next prompt repeats the turn's tokens:
 where a template renders the reply anew (Flint and Gemma 4 with thinking off), no state of the
 reply continues it and the test only reports the reuse. `NINFER_STOP_ARTIFACT` names
-the artifact, and the test is skipped without it; `NINFER_STOP_NGRAM_TABLE` names a table artifact,
+the artifact, and the test is skipped without it; `NINFER_STOP_NGRAM_TABLE` names a table artifact
+(`off` runs the model without its table, as `--no-ngram-table`),
 `NINFER_STOP_SPECULATIVE=mtp`, `dflash`, `dflash2`, `dspark`, `dspine` or `lookup` decodes the
 reply in speculative rounds (`NINFER_STOP_DRAFTS` tokens; `NINFER_STOP_DRAFT_MODEL` names the
 DSpine drafter), `NINFER_STOP_EXPERTS=host` or `disk` places the
@@ -351,6 +409,75 @@ and a few new ones, which repeats the reply under any template) and
 ```bash
 NINFER_STOP_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer NINFER_STOP_CONTEXT_CACHE=hybrid \
   NINFER_STOP_SPECULATIVE=mtp ctest --test-dir build -R ninfer_engine_stop_string_real_test \
+  --output-on-failure
+```
+
+`ninfer_engine_session_digest_real_test` checks, for any model family, that the session a
+finished reply reports is the one its context-cache cell keeps: replies that output limits of
+`NINFER_DIGEST_TOKENS` (24) to 35 tokens end, in every position of a speculative round, report the
+digest of the prompt and of every generated token but the last, `slot_states()` lists that session
+under the reply's slot at that depth, and a save guarded by the reply's digest writes it; a reply
+that a stop string ends reports what its cell keeps as well. `NINFER_DIGEST_ARTIFACT` names the
+artifact, and the test is skipped without it; `NINFER_DIGEST_NGRAM_TABLE` names a table artifact
+(`off` runs the model without its table), `NINFER_DIGEST_SPECULATIVE=mtp`, `dflash`, `dflash2`,
+`dspark` or `lookup` decodes in speculative rounds (`NINFER_DIGEST_DRAFTS` tokens, 3 by default),
+and `NINFER_DIGEST_DEVICES=0,1` with `NINFER_DIGEST_TENSOR_PARALLEL=1` divides the model over two
+devices:
+
+```bash
+NINFER_DIGEST_ARTIFACT=$PWD/out/qwen4_35b_a3b.ninfer NINFER_DIGEST_NGRAM_TABLE=off \
+  NINFER_DIGEST_SPECULATIVE=mtp ctest --test-dir build -R ninfer_engine_session_digest_real_test \
+  --output-on-failure
+```
+
+`ninfer_engine_departure_real_test` checks, for the families with an Engine core of their own, a
+conversation whose requests each change it before their last message: the second request departs
+from the first inside an earlier message and keeps the state before that departure, and the third,
+which departs from the second after it and too far back for a rewind, resumes at that state rather
+than at the system prompt. `NINFER_DEPARTURE_ARTIFACT` names the artifact, and the test is skipped
+without it; `NINFER_DEPARTURE_NGRAM_TABLE` names a table artifact (`off` runs the model without its
+table) and `NINFER_DEPARTURE_EXPERTS=host` or `disk` places the routed experts:
+
+```bash
+NINFER_DEPARTURE_ARTIFACT=$PWD/out/inkling2.ninfer NINFER_DEPARTURE_EXPERTS=host \
+  ctest --test-dir build -R ninfer_engine_departure_real_test --output-on-failure
+```
+
+`ninfer_engine_first_token_real_test` checks, on a real model of any family without structured
+output, that requests which end their prompts in the same prompt pass each write their own first
+token: eight raw prompts whose first tokens differ, each alone, then released together in three
+rounds, then released while a longer prompt prefills so that they enter one pass.
+`NINFER_FIRST_TOKEN_ARTIFACT` names the artifact, and the test is skipped without it;
+`NINFER_FIRST_TOKEN_NGRAM_TABLE` names a table artifact (`off` runs the model without its table),
+`NINFER_FIRST_TOKEN_EXPERTS=host` or `disk` places the routed experts,
+`NINFER_FIRST_TOKEN_DEVICES` lists the CUDA devices and `NINFER_FIRST_TOKEN_STRUCTURED=1` turns
+structured output on:
+
+```bash
+NINFER_FIRST_TOKEN_ARTIFACT=$PWD/out/inkling2.ninfer \
+  ctest --test-dir build -R ninfer_engine_first_token_real_test --output-on-failure
+```
+
+`ninfer_engine_bad_words_real_test` checks vLLM's `bad_words` on a real model of any family: of two
+equal greedy replies, the second (which resumes the prompt from the same cached state as the next
+request) is asked again with a string of it banned; the banned reply agrees with it up to the token
+that holds the string's first byte, draws another token there and never holds the string; a fresh
+request whose prompt carries the banned reply's tokens through the redrawn one continues as the
+banned reply did (the test prints the agreeing tokens, with no criterion: prefill and decode round
+differently); sampled replies and a reply asked to copy prompt markup never hold a chat bot's 43 tag
+openers (the test prints what the model writes instead), nor do `NINFER_BAD_WORDS_CONCURRENCY` (8)
+sampled copying replies at once. It prints both replies' times, and decode tok/s with and without
+the openers at one request and at `NINFER_BAD_WORDS_CONCURRENCY` requests, interleaved, with no
+criterion. `NINFER_BAD_WORDS_ARTIFACT` names the artifact, and the test is skipped without it;
+`NINFER_BAD_WORDS_SPECULATIVE` (with `NINFER_BAD_WORDS_DRAFTS`, 2), `NINFER_BAD_WORDS_DRAFT_MODEL`,
+`NINFER_BAD_WORDS_NGRAM_TABLE`, `NINFER_BAD_WORDS_EXPERTS`, `NINFER_BAD_WORDS_DEVICES` and
+`NINFER_BAD_WORDS_THINKING=on` work as the stop-string test's variables do
+(`NINFER_BAD_WORDS_NGRAM_TABLE=off` included), `NINFER_BAD_WORDS_KV=int8` or `rk8v4` selects the KV
+format and `NINFER_BAD_WORDS_TOKENS` each reply's limit (256):
+
+```bash
+NINFER_BAD_WORDS_ARTIFACT=$PWD/out/gemma4_26b.ninfer NINFER_BAD_WORDS_SPECULATIVE=mtp \
+  NINFER_BAD_WORDS_KV=rk8v4 ctest --test-dir build -R ninfer_engine_bad_words_real_test \
   --output-on-failure
 ```
 
@@ -519,6 +646,21 @@ ctest --test-dir build -R '^ninfer_(structured_output|unicode_scalar_output)_tes
 python3 tests/text/native_schema_oracle.py --emit-corpus corpus.jsonl --report oracle.json
 build/tests/ninfer_native_schema_probe < corpus.jsonl > native.jsonl
 python3 tests/text/native_schema_oracle.py --native-results native.jsonl --report comparison.json
+```
+
+`ninfer_bad_words_test` checks banned words (`bad_words`) on a synthetic vocabulary against a
+substring oracle: random token walks with and without drafts, words that overlap or hold one
+another, special tokens, the combination with a grammar, and the error when the bans leave no
+token. `ninfer_bad_words_tokenizer_test` checks the same bans over a release's vocabulary (Gemma
+4's, for one): it prints how the tokenizer splits a chat bot's tag openers and compares the whole
+mask with the oracle after texts that end in most of a word. `NINFER_BAD_WORDS_TOKENIZER` names a
+directory with the release's `tokenizer.json`, `tokenizer_config.json` and
+`generation_config.json`, and the test is skipped without it:
+
+```bash
+ctest --test-dir build -R '^ninfer_bad_words_test$' --output-on-failure
+NINFER_BAD_WORDS_TOKENIZER=$HOME/models/gemma-4-26b-a4b-it ctest --test-dir build \
+  -R ninfer_bad_words_tokenizer_test --output-on-failure
 ```
 
 These host tests establish supported grammar semantics. Actual tokenizer,

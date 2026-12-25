@@ -157,6 +157,7 @@ bool report_has_activity(const ThroughputReport& report) {
            report.current.host_state_occupied_slots != report.previous.host_state_occupied_slots ||
            report.current.device_main_kv_occupied_pages !=
                report.previous.device_main_kv_occupied_pages ||
+           report.current.device_kv_occupied_tokens != report.previous.device_kv_occupied_tokens ||
            report.current.device_main_kv_lease_pages !=
                report.previous.device_main_kv_lease_pages ||
            report.current.device_backend_kv_occupied_pages !=
@@ -1211,8 +1212,9 @@ ModelDescription HttpServer::model_description(const ModelRegistry::Lease& lease
                          .vision        = facts.vision,
                          .metadata      = facts.metadata};
     if (const auto status = registry_->status(lease.model())) {
-        out.status  = model_state_name(status->state);
-        out.aliases = status->aliases;
+        out.status   = model_state_name(status->state);
+        out.aliases  = status->aliases;
+        out.draining = status->draining;
     }
     out.path = lease.service().options().artifact_path;
     return out;

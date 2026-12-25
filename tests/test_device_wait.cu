@@ -1,11 +1,12 @@
 // A device that never finishes work ends the process: a wait on a thread with a watch, a wait on a
 // thread without one, and, with no thread waiting at all, the probe the device's DeviceContext
-// starts. A long wait the device's host service keeps answering, host work on a watched thread, a
-// stopped process and NINFER_DEVICE_STALL_SECONDS=0 do not end it. The device is held by kernels
-// that spin until a host-mapped flag is set, so its work does not finish, with no CUDA error, until
-// the test lets it go -- the state of the 2026-11-07 AI Farm incident. Each case runs in a child
-// process (the stall ends its process), started before the parent touches CUDA.
+// starts. A long wait the device's host service keeps answering, host work on a watched thread, an
+// idle device, a stopped process and NINFER_DEVICE_STALL_SECONDS=0 do not end it. The device is
+// held by kernels that spin until a host-mapped flag is set, so its work does not finish, with no
+// CUDA error, until the test lets it go -- the state of the 2026-11-07 AI Farm incident. Each case
+// runs in a child process (the stall ends its process), started before the parent touches CUDA.
 
+#include "core/cuda_host_handshake.h"
 #include "core/device.h"
 #include "core/device_wait.h"
 #include "cuda_availability.h"
@@ -93,11 +94,22 @@ private:
 
 // Child cases: each returns its exit status, unless a watch ends the process first.
 
-// The stream never finishes: the watch must end the process past its one-second limit.
+// The stream never finishes: the watch must end the process past its one-second limit, naming
+// the other wait in progress and the device's host services in its message.
 int stall() {
     ninfer::DeviceContext device(0);
     const ninfer::DeviceWaitWatch watch(device, "test worker", milliseconds(1000));
     const HeldDevice held(device);
+    unsigned int* sequence = nullptr;
+    CUDA_CHECK(cudaMalloc(&sequence, sizeof(*sequence)));
+    CUDA_CHECK(cudaMemset(sequence, 0, sizeof(*sequence)));
+    ninfer::CudaHostHandshake handshake(device.rank(0), sequence, "test service");
+    handshake.phase("serving a test request");
+    std::thread other([&] {
+        const ninfer::DeviceWaitWatch named(device, "test copier", milliseconds(60000));
+        (void)ninfer::wait_for_stream(held.stream());
+    });
+    other.detach();
     (void)ninfer::wait_for_stream(held.stream());
     std::fprintf(stderr, "the stalled wait returned\n");
     return 3;
@@ -126,6 +138,19 @@ int probe_stall() {
     std::this_thread::sleep_for(milliseconds(10000));
     std::fprintf(stderr, "the probe let a held device pass\n");
     return 3;
+}
+
+// Past the window of its last use (the one-second limit here) the device is not probed, so a held
+// one ends nothing until a request for it arrives.
+int idle_device(bool request) {
+    set_limit("1");
+    ninfer::DeviceContext device(0);
+    std::this_thread::sleep_for(milliseconds(2000));
+    HeldDevice held(device, HeldDevice::Extent::every_block_slot);
+    if (request) { ninfer::note_device_use(device.device); }
+    std::this_thread::sleep_for(milliseconds(4000));
+    held.release();
+    return 0;
 }
 
 // The wait lasts three limits while a host service answers the device every 100 ms, then the
@@ -307,6 +332,17 @@ int main() {
     failures += check(says(stalled, "ninfer: the test worker (thread ") &&
                           says(stalled, ") has waited 1 s for CUDA device 0 (a stream)"),
                       "the stall message does not name the thread, device and wait", stalled);
+    failures += check(says(stalled, "ninfer:   wait: the test copier (thread ") &&
+                          says(stalled, " for CUDA device 0 (a stream)\n"),
+                      "the stall message does not list the other wait in progress", stalled);
+    failures += check(says(stalled, "ninfer:   host service of CUDA device 0, never answered: "
+                                    "test service: requested 0 (tag 0, width 0), prepared 0, "
+                                    "completed 0, retired 0, released 0; serving a test request "
+                                    "for "),
+                      "the stall message does not describe the device's host service", stalled);
+    failures += check(says(stalled, "ninfer:   driver model: native Linux\n") ||
+                          says(stalled, "ninfer:   driver model: WSL2 (WDDM)\n"),
+                      "the stall message does not name the driver model", stalled);
     failures +=
         check(stalled.seconds < 10.0, "the stall took too long to end the process", stalled);
 
@@ -324,6 +360,13 @@ int main() {
     failures += check(says(probed, "ninfer: CUDA device 0 has not finished a probe"),
                       "the probe message does not name the device", probed);
     failures += check(probed.seconds < 9.0, "the probe took too long to end the process", probed);
+
+    const Outcome resting = run_child([] { return idle_device(false); });
+    failures += check(resting.exited && resting.status == 0, "an idle device was probed", resting);
+    const Outcome requested = run_child([] { return idle_device(true); });
+    failures += check(requested.signal == SIGABRT &&
+                          says(requested, "ninfer: CUDA device 0 has not finished a probe"),
+                      "a request for an idle device did not start its probes", requested);
 
     const Outcome served = run_child(answered);
     failures += check(served.exited && served.status == 0,

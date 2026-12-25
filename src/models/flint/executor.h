@@ -6,9 +6,9 @@
 // flash attention; decode steps run one token of each of several sequences at once, replayed from
 // a CUDA graph per batch size. Both add each head's learned sink to its softmax denominator.
 //
-// With draft_tokens, verify() runs a sequence's next token (its anchor) and up to draft_tokens
-// proposed tokens after it (a context lookup's or a DSpine drafter's) as decode rows, and commit()
-// keeps the first ones. With a DSpine drafter (ExecutorOptions::dspine) every pass stores the
+// With draft_tokens or lookup_tokens, verify() runs a sequence's next token (its anchor) and up to
+// the wider of them proposed tokens after it (a DSpine drafter's or a context lookup's) as decode
+// rows, and commit() keeps the first ones. With a DSpine drafter (ExecutorOptions::dspine) every pass stores the
 // drafter's taps of the rows it computes, the rows a sequence keeps go into the drafter's context
 // ring (a lane per sequence and one per checkpoint), and draft() proposes.
 
@@ -38,14 +38,23 @@ struct InsufficientMemory : std::runtime_error {
 };
 
 struct ExecutorOptions {
+    // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
+    // images of a state can share them (--host-cache-sharing).
+    bool image_blocks = false;
+    // GGUF NVFP4 routed experts take NVFP4 activations in their matrix products on a device that
+    // runs the 120a code (gguf::moe_matrix_fp4); false keeps q8_1 (--nvfp4-w4a16,
+    // --nvfp4-w4a8-int).
+    bool nvfp4_a4               = true;
     std::uint32_t max_context   = 32768;
     std::uint32_t prefill_chunk = 2048; // prompt tokens per forward()
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
-    // Proposed tokens a verification may carry per sequence after its anchor (0: no
-    // verification); a verification's rows, the anchors and drafts of all its sequences, are at
-    // most 8.
+    // Drafts a DSpine drafter proposes per sequence a round (0: no drafter); a verification's
+    // rows, the anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
+    // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
+    // no lookup). A verification takes the wider of the two.
+    std::uint32_t lookup_tokens = 0;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     // Drafts with the model's DSpine drafter (Model::dspine(), draft_tokens of them at most).
@@ -59,11 +68,23 @@ struct ExecutorOptions {
     // bus times. CPU threads: 0 for one per physical core.
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads = 0;
+    // Host or disk experts: the route bias toward the experts the device holds of decode and
+    // verification calls, with `prompts` also of prompt chunks (HybridExpertOptions::route_bias).
+    float expert_route_bias        = 0.0F;
+    bool expert_route_bias_prompts = false;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads expert_disk{};
     // The full-attention blocks' KV storage (kv_format.h); BFloat16 and Float16 select the F16
     // cache.
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+};
+
+// One sequence's prompt tokens in a shared prompt pass (Executor::forward_pieces).
+struct PromptPiece {
+    std::uint32_t sequence = 0;
+    std::span<const std::int32_t> tokens;
+    // The logits of the piece's last token: one column of logits() each, in piece order.
+    bool logits = false;
 };
 
 struct ExecutorMemory {
@@ -119,12 +140,17 @@ public:
     [[nodiscard]] ExpertRouteCounts expert_totals() const;
     // The CPU's share of missing experts: its threads and backend, or empty without one.
     [[nodiscard]] std::string expert_cpu_description() const;
-    // Runs up to prefill_chunk tokens at the sequence's next positions and leaves the logits of the
+    // Prompt tokens one forward() may take: prefill_chunk, or with host or disk experts a span of
+    // several chunks (as many as memory allows beside the expert cache), which forward() runs
+    // block by block so that each block's missing experts cross the bus once for all of them.
+    [[nodiscard]] std::uint32_t prompt_step() const noexcept;
+    // Runs up to prompt_step() tokens at the sequence's next positions and leaves the logits of the
     // last `logit_rows` (at most kMaxLogitRows) in logits(). With no logit rows (a chunk whose
     // output nothing reads), a full-attention last block only writes the chunk's keys and values,
-    // the bytes the whole block writes.
+    // the bytes the whole block writes. A call of more than prefill_chunk tokens (a span) has its
+    // logit rows in its last chunk, and each of its chunks computes the bits it would alone.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                 std::uint32_t logit_rows);
+                 std::uint32_t logit_rows, std::uint32_t state_at = 0);
     // Branches of a prompt in one pass, each continuing the sequence from its position: branch b
     // runs `lengths[b]` of `tokens` (in branch order, at most prefill_chunk in all, at most
     // kMaxLogitRows branches) at the positions after the sequence's, seeing the sequence's keys
@@ -139,12 +165,23 @@ public:
     void forward_prompt_branches(std::uint32_t sequence, std::span<const std::int32_t> prompt,
                                  std::span<const std::int32_t> tokens,
                                  std::span<const std::uint32_t> lengths);
+    // Prompt tokens of several sequences (distinct, at most prefill_chunk tokens in all) in one
+    // pass, each piece at its sequence's next positions as forward() runs it: the products,
+    // routers and experts take every piece's rows in one call, the keys, values and attention each
+    // piece's own sequence. A row's arithmetic follows the call's width, as in a decode step of
+    // several sequences. Leaves one logit column per piece that wants it, in piece order.
+    void forward_pieces(std::span<const PromptPiece> pieces);
+    // Whether forward_pieces() runs: not with a DSpine drafter, whose pass keeps one sequence's
+    // rows.
+    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
 
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification takes per sequence: draft_tokens or lookup_tokens, the wider.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     // widths[j] tokens of sequence j (its anchor, then its drafts; without widths, tokens.size() /
     // sequences.size() each) at its next positions, as decode rows: logits one column each,
     // sequence by sequence. The positions advance only with commit().
@@ -169,6 +206,9 @@ public:
     // keys of the positions given back: later drafts see those slots as context, which changes
     // the drafts only (the verification keeps the output exact).
     bool rewind(std::uint32_t sequence, std::uint32_t tokens);
+    // How many positions past `position` (one the sequence has read, not before its last prompt,
+    // checkpoint or image) it may read and still rewind() to it.
+    [[nodiscard]] std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const;
     // Bytes of an image at `position`.
     [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const;
     // Copies the sequence's state into `pages`, pinned host memory that holds image_bytes() of its
@@ -177,8 +217,14 @@ public:
     // Snapshots, restores and image copies are enqueued on the executor's stream, ordered with
     // the work around them, and the host does not wait for them: device work enqueued later sees
     // them done, and pages are only to be rewritten by later image copies.
+    // The pages before `first_page` hold their bytes already.
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes);
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page = 0);
+    // The bytes at an image's start that every later image of the same state repeats (none
+    // without ExecutorOptions::image_blocks), and ImageFloors::take.
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
+    std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);

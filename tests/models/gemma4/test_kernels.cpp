@@ -4,8 +4,12 @@
 //    and long contexts and two sequences in one batch; the BF16 rows and the q8_1 rows; and keys
 //    derived from the values (K = V blocks: RoPE(V * k_norm), proportional over 64 of 256 pairs).
 //  - route_select: the logits, the top-k ids and weights and the expert grouping of the pairs, and
-//    the same ids and weights as route() bit for bit; route and route_select with a NaN row (an overflowed hidden state): that token selects
-//    experts 0..top_k-1, the other tokens as they do without it.
+//    the same ids and weights as route() bit for bit, with the expert sum it is given cleared; a
+//    decode call of 9 to 64 tokens routing each group of eight as a call of those alone does;
+//    a prompt chunk's experts and weights (the tiled kernel) against the FP64 oracle;
+//    route and route_select with a NaN row (an overflowed hidden state): that token selects
+//    experts 0..top_k-1, the other tokens as they do
+//    without it.
 //  - a branch pass's rows (several branches one after another past the state, each continuing it
 //    at the state's end): qkv_post's rotation at the branch position with the value stored at the
 //    row's own slot, keys derived at the branch positions, and the prompt masks of a sliding ring
@@ -13,9 +17,12 @@
 //  - the row kernels (rms_norm, attn_residual, ffn_combine) at the 26B's width 2816 (one float4 a
 //    thread) and the 31B's 5376 (two): the FP32 residual, the BF16 rows and the q8_1 rows, dense
 //    and MoE blocks.
+//  - geglu_matrix: the bytes gguf::quantize_moe_matrix_activation writes over geglu_rows's
+//    middles, for a down type of each schedule and NVFP4 (its 4-bit activations on Blackwell).
 
 #include "core/device_buffer.h"
 #include "models/gemma4/kernels.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "ninfer/ops/rope.h"
 
 #include <cuda_bf16.h>
@@ -464,17 +471,24 @@ void route(int tokens, std::mt19937& rng) {
     const int pairs = tokens * kTopK;
     DeviceBuffer dx(x.size() * 4), dr(router.size() * 4), dsc(scale.size() * 4),
         logits(std::size_t(tokens) * kExperts * 4), ids(pairs * 4), weights(pairs * 4),
-        routing((kExperts + 1 + pairs + kExperts + 1) * 4);
+        routing((kExperts + 1 + pairs + kExperts + 1) * 4),
+        clear(std::size_t(tokens) * kHidden * 8);
     dx.copy_from_host(x.data(), x.size() * 4);
     dr.copy_from_host(router.data(), router.size() * 4);
     dsc.copy_from_host(scale.data(), scale.size() * 4);
+    clear.fill(0xA5);
     auto* base = static_cast<std::int32_t*>(routing.p);
     k::route_select(static_cast<const float*>(dx.p), kHidden, tokens, static_cast<const float*>(dr.p),
                     static_cast<const float*>(dsc.p), kExperts, kTopK, static_cast<float*>(logits.p),
                     static_cast<std::int32_t*>(ids.p), static_cast<float*>(weights.p), base,
                     base + kExperts + 1, base + kExperts + 1 + pairs,
-                    base + kExperts + 1 + pairs + kExperts, nullptr);
+                    base + kExperts + 1 + pairs + kExperts, nullptr, {},
+                    static_cast<unsigned long long*>(clear.p));
     check(cudaDeviceSynchronize(), "route_select");
+    std::vector<unsigned long long> cleared(std::size_t(tokens) * kHidden, 1);
+    clear.copy_to_host(cleared.data(), cleared.size() * 8);
+    const bool zeroed =
+        std::all_of(cleared.begin(), cleared.end(), [](unsigned long long v) { return v == 0; });
     std::vector<std::int32_t> got_ids(pairs), arrays(kExperts + 1 + pairs + kExperts + 1);
     std::vector<float> got_w(pairs);
     ids.copy_to_host(got_ids.data(), pairs * 4);
@@ -534,7 +548,111 @@ void route(int tokens, std::mt19937& rng) {
     ids2.copy_to_host(ref_ids.data(), pairs * 4);
     weights2.copy_to_host(ref_w.data(), pairs * 4);
     ok = ok && ref_ids == got_ids && std::memcmp(ref_w.data(), got_w.data(), pairs * 4) == 0;
+    // The expert sum it was given is zero.
+    ok = ok && zeroed;
     std::cout << (ok ? "OK   " : "FAIL ") << "route_select T=" << tokens << '\n';
+    failures += ok ? 0 : 1;
+}
+
+// A decode call of 9 to 64 tokens: each group of eight tokens gets the logits, experts and weights
+// a call of those tokens alone gets, bit for bit.
+void route_decode_rows(int tokens, std::mt19937& rng) {
+    constexpr int kHidden = 2816, kExperts = 128, kTopK = 8;
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<float> x(std::size_t(tokens) * kHidden), router(std::size_t(kExperts) * kHidden),
+        scale(kExperts);
+    for (auto& v : x) { v = normal(rng) * 0.02f; }
+    for (auto& v : router) { v = normal(rng); }
+    std::uniform_real_distribution<float> unit(0.5f, 1.5f);
+    for (auto& v : scale) { v = unit(rng); }
+    const int pairs = tokens * kTopK;
+    DeviceBuffer dx(x.size() * 4), dr(router.size() * 4), dsc(scale.size() * 4),
+        logits(std::size_t(tokens) * kExperts * 4), ids(pairs * 4), weights(pairs * 4);
+    dx.copy_from_host(x.data(), x.size() * 4);
+    dr.copy_from_host(router.data(), router.size() * 4);
+    dsc.copy_from_host(scale.data(), scale.size() * 4);
+    k::route(static_cast<const float*>(dx.p), kHidden, tokens, static_cast<const float*>(dr.p),
+             static_cast<const float*>(dsc.p), kExperts, kTopK, static_cast<float*>(logits.p),
+             static_cast<std::int32_t*>(ids.p), static_cast<float*>(weights.p), nullptr, {}, true);
+    check(cudaDeviceSynchronize(), "route decode");
+    std::vector<float> got_l(std::size_t(tokens) * kExperts), got_w(pairs);
+    std::vector<std::int32_t> got_ids(pairs);
+    logits.copy_to_host(got_l.data(), got_l.size() * 4);
+    ids.copy_to_host(got_ids.data(), pairs * 4);
+    weights.copy_to_host(got_w.data(), pairs * 4);
+    bool ok = true;
+    for (int first = 0; first < tokens; first += 8) {
+        const int n = std::min(8, tokens - first);
+        DeviceBuffer l8(std::size_t(n) * kExperts * 4), i8(n * kTopK * 4), w8(n * kTopK * 4);
+        k::route(static_cast<const float*>(dx.p) + std::size_t(first) * kHidden, kHidden, n,
+                 static_cast<const float*>(dr.p), static_cast<const float*>(dsc.p), kExperts,
+                 kTopK, static_cast<float*>(l8.p), static_cast<std::int32_t*>(i8.p),
+                 static_cast<float*>(w8.p), nullptr);
+        check(cudaDeviceSynchronize(), "route group");
+        std::vector<float> want_l(std::size_t(n) * kExperts), want_w(n * kTopK);
+        std::vector<std::int32_t> want_ids(n * kTopK);
+        l8.copy_to_host(want_l.data(), want_l.size() * 4);
+        i8.copy_to_host(want_ids.data(), want_ids.size() * 4);
+        w8.copy_to_host(want_w.data(), want_w.size() * 4);
+        ok = ok &&
+             std::memcmp(want_l.data(), got_l.data() + std::size_t(first) * kExperts,
+                         want_l.size() * 4) == 0 &&
+             std::equal(want_ids.begin(), want_ids.end(), got_ids.begin() + first * kTopK) &&
+             std::memcmp(want_w.data(), got_w.data() + first * kTopK, want_w.size() * 4) == 0;
+    }
+    std::cout << (ok ? "OK   " : "FAIL ") << "route decode T=" << tokens << " as groups of eight\n";
+    failures += ok ? 0 : 1;
+}
+
+// A prompt chunk's routing (the tiled kernel): every token's experts and weights against the FP64
+// oracle, over several token tiles and a partial one.
+void route_prompt(int tokens, std::mt19937& rng) {
+    constexpr int kHidden = 2816, kExperts = 128, kTopK = 8;
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<float> x(std::size_t(tokens) * kHidden), router(std::size_t(kExperts) * kHidden),
+        scale(kExperts);
+    for (auto& v : x) { v = normal(rng) * 0.02f; }
+    for (auto& v : router) { v = normal(rng); }
+    std::uniform_real_distribution<float> unit(0.5f, 1.5f);
+    for (auto& v : scale) { v = unit(rng); }
+    const int pairs = tokens * kTopK;
+    DeviceBuffer dx(x.size() * 4), dr(router.size() * 4), dsc(scale.size() * 4),
+        logits(std::size_t(tokens) * kExperts * 4), ids(pairs * 4), weights(pairs * 4);
+    dx.copy_from_host(x.data(), x.size() * 4);
+    dr.copy_from_host(router.data(), router.size() * 4);
+    dsc.copy_from_host(scale.data(), scale.size() * 4);
+    k::route(static_cast<const float*>(dx.p), kHidden, tokens, static_cast<const float*>(dr.p),
+             static_cast<const float*>(dsc.p), kExperts, kTopK, static_cast<float*>(logits.p),
+             static_cast<std::int32_t*>(ids.p), static_cast<float*>(weights.p), nullptr);
+    check(cudaDeviceSynchronize(), "route prompt");
+    std::vector<std::int32_t> got_ids(pairs);
+    std::vector<float> got_w(pairs);
+    ids.copy_to_host(got_ids.data(), pairs * 4);
+    weights.copy_to_host(got_w.data(), pairs * 4);
+    bool ok = true;
+    for (int t = 0; t < tokens; ++t) {
+        std::vector<std::pair<double, int>> l(kExperts);
+        for (int e = 0; e < kExperts; ++e) {
+            double s = 0;
+            for (int i = 0; i < kHidden; ++i) {
+                s += double(x[std::size_t(t) * kHidden + i]) * router[std::size_t(e) * kHidden + i];
+            }
+            l[e] = {s, e};
+        }
+        std::sort(l.begin(), l.end(), [](auto a, auto b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        double sum = 0;
+        for (int j = 0; j < kTopK; ++j) { sum += std::exp(l[j].first - l[0].first); }
+        // Near ties can order differently in FP32; compare as sets with their weights.
+        std::map<int, double> want;
+        for (int j = 0; j < kTopK; ++j) {
+            want[l[j].second] = std::exp(l[j].first - l[0].first) / sum * scale[l[j].second];
+        }
+        for (int j = 0; j < kTopK; ++j) {
+            const int e = got_ids[t * kTopK + j];
+            if (!want.contains(e) || std::abs(want[e] - got_w[t * kTopK + j]) > 1e-4) { ok = false; }
+        }
+    }
+    std::cout << (ok ? "OK   " : "FAIL ") << "route prompt T=" << tokens << '\n';
     failures += ok ? 0 : 1;
 }
 
@@ -769,6 +887,53 @@ void branch_keys(std::mt19937& rng) {
 // row t, of the branch starting at row b, is at position first + t - b. It sees the state's
 // positions up to its own, within the window on a ring, and its branch's rows up to itself, within
 // the window; no other branch's rows. A ring slot holds the latest position written to it.
+// geglu_matrix against gguf::quantize_moe_matrix_activation over geglu_rows's middles in a
+// routing's order (517 pairs of the 26B's 128 experts), at the 26B's expert width 704 and a width
+// of whole 256-value steps, for down types of the D4 (Q8_0), DS4 (Q4_0, the QAT release's) and
+// D2S6 (Q2_K) schedules and NVFP4, whose activations are 4-bit on a Blackwell device.
+void geglu_matrix(std::mt19937& rng) {
+    namespace gguf = ninfer::ops::gguf;
+    constexpr int pairs = 517, experts = 128;
+    std::normal_distribution<float> normal(0.0f, 2.0f);
+    std::uniform_int_distribution<int> expert(0, experts - 1);
+    for (const int width : {704, 1024}) {
+        std::vector<float> x(std::size_t(pairs) * 2 * width);
+        for (auto& v : x) { v = normal(rng); }
+        std::vector<std::int32_t> ids(pairs);
+        for (auto& id : ids) { id = expert(rng); }
+        DeviceBuffer dx(x.size() * 4), d_ids(ids.size() * 4),
+            middle(std::size_t(pairs) * width * 2), routes(gguf::moe_routing_bytes(experts, pairs));
+        dx.copy_from_host(x.data(), x.size() * 4);
+        d_ids.copy_from_host(ids.data(), ids.size() * 4);
+        const gguf::MoeRouting routing = gguf::moe_sort_routes(
+            static_cast<const std::int32_t*>(d_ids.p), pairs, experts, routes.p, nullptr);
+        k::geglu_rows(static_cast<const float*>(dx.p), pairs, width,
+                      static_cast<__nv_bfloat16*>(middle.p), nullptr);
+        for (const gguf::GgmlType down : {gguf::GgmlType::Q4_0, gguf::GgmlType::Q8_0,
+                                          gguf::GgmlType::Q2_K, gguf::GgmlType::NVFP4}) {
+            const gguf::MoeMatrixActivation plan = gguf::moe_matrix_activation(down, width, true);
+            const std::size_t bytes = gguf::moe_matrix_activation_bytes(width, pairs);
+            DeviceBuffer want(bytes), got(bytes);
+            want.fill(0x5A);
+            got.fill(0x5A);
+            gguf::quantize_moe_matrix_activation(plan, static_cast<const __nv_bfloat16*>(middle.p),
+                                                 routing, pairs, 1, want.p, nullptr);
+            k::geglu_matrix(static_cast<const float*>(dx.p), pairs, width, plan, routing, got.p,
+                            nullptr);
+            check(cudaDeviceSynchronize(), "geglu_matrix");
+            std::vector<std::uint8_t> a(bytes), b(bytes);
+            want.copy_to_host(a.data(), bytes);
+            got.copy_to_host(b.data(), bytes);
+            const std::string name =
+                "geglu_matrix width " + std::to_string(width) + ", schedule " +
+                (plan.fp4 ? std::string("nvfp4")
+                          : std::to_string(gguf::matrix_activation_layout(down)));
+            expect(a == b, name + ": DIFFERS from quantize_moe_matrix_activation over geglu_rows");
+            std::cout << (a == b ? "OK   " : "FAIL ") << name << '\n';
+        }
+    }
+}
+
 void branch_mask(int ring, int window) {
     constexpr int first                    = 300;
     const std::vector<std::int32_t> starts = branch_starts();
@@ -847,7 +1012,9 @@ int main() {
             row_kernels(2816, tokens, false, rng);
             row_kernels(5376, tokens, false, rng);
         }
-        for (const int tokens : {1, 3, 8}) { route(tokens, rng); }
+        for (const int tokens : {1, 3, 4, 8}) { route(tokens, rng); }
+        for (const int tokens : {9, 16, 37, 64}) { route_decode_rows(tokens, rng); }
+        for (const int tokens : {9, 100}) { route_prompt(tokens, rng); }
         route_nan(false, rng);
         route_nan(true, rng);
         // A branch pass: rows 0..4, 5..12 and 13..19 continue a 300-position state.
@@ -857,6 +1024,7 @@ int main() {
         branch_mask(256, 128);
         branch_mask(256, 4);
         branch_mask(0, 0);
+        geglu_matrix(rng);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " Gemma 4 kernels\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

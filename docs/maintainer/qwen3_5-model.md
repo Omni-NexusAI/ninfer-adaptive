@@ -253,7 +253,10 @@ into cache slots, and the rest of a wide call into a whole-layer bank laid out l
 bank (expert e of each plane at a fixed stride), with one host copy per run of consecutive experts
 within one pinned allocation. Two banks let the next layer of a wide call (half the layer's experts
 or more: a prompt slice, a wide verification) arrive while the current layer computes; one bank
-remains where memory is short.
+remains where memory is short. A wide call that comes with the CPU's operands (a decode or
+verification call on the Small-T arithmetic, a round of many requests) does not bring in the next
+layer: that layer's misses are split between the CPU and the bus by the measured times instead of
+the whole layer crossing the bus.
 
 Calls below the codec's prefill frontier (compiled at 47 columns for Q4/Q5 and Q4/Q6, 20 for Q8 and
 13 for NVFP4; a device profile may move it, see [SparseMoe policy
@@ -261,7 +264,13 @@ keys](../device-profiles.md#sparsemoe-policy-keys)) route, run the cached pairs 
 expert while the rest arrive, then run the delivered pairs; both phases write per-rank FP32 products
 that one rank-order sum reduces, adds to the residual and rounds to BF16. This is the resident
 Small-T arithmetic; the Op test holds the streamed Q4/Q5, Q4/Q6 and Q8 outputs to the resident bits
-at every tested call width. Wider calls take the resident grouped prefill route with per-expert raw
+at every tested call width. A decode or verification call of 47 to 64 columns (up to 64 requests)
+whose experts can miss (the cache has fewer slots than the experts delivered to its device) takes
+the same arithmetic past the frontier, NVFP4 excepted: its router scores each token as a call of at
+most 46 tokens does, so the cached pairs start while the rest arrive and the CPU may take a share,
+as below. Such a call's bits differ from a resident call of the same width, which takes the prefill
+route; host and disk experts give the same bits. Wider calls, prompt calls past the frontier and
+calls of experts the cache holds whole take the resident grouped prefill route with per-expert raw
 pointer addressing, after one delivery request per bounded native slice (up to 4096 token rows)
 covers every selected expert. NVFP4 keeps its admitted W4A4 path. Grouped streaming does not take
 the resident adaptive narrow-job shortcut; it takes the same frontier and tile width as resident
@@ -275,16 +284,17 @@ a narrow call's miss takes a free slot, or the slot of the coldest expert the ca
 when its routes beat that expert's, and every four decode passes a round swaps the most routed
 missing experts in, copied behind the calls. A routing profile (`--expert-profile`, else the
 built-in one of the model family where the build has one) fills the slots at startup. On one
-device the CPU computes a share of the misses of a narrow call below the prefill frontier from
-their host bytes (a disk expert's read for the call) while the GPU runs the cached experts and the
-copies arrive
-(`ops/sparse_moe/streamed_cpu`, `--expert-dma-share`, by default the split whose copies and CPU
+device the CPU computes a share of the misses of a call on the Small-T arithmetic, narrow or wide,
+from their host bytes (a disk expert's read for the call) while the GPU runs the cached experts and
+the copies arrive (`ops/sparse_moe/streamed_cpu`, `--expert-dma-share`, by default the split whose copies and CPU
 products end soonest by earlier calls' times): each product row is the streamed d3/d4 kernels' warp
 arithmetic reproduced lane by lane (fused multiply-adds in lane order, the shfl_down tree,
 `ops::portable_silu`), so it is the GPU's bit for bit, and a placement kernel puts the rows into
-their pairs' slots before the merge. A wide call evicts nothing; it promotes its
+their pairs' slots before the merge. A wide call evicts nothing itself: it promotes its
 most routed experts from the bank into free slots by device copies, up to each layer's share of the
-cache, so a prompt does not flush the decode working set. `--expert-cache-mib 0` keeps the banks
+cache, and its routes join the tier's counts scaled down to the sum a decode settles to
+(`ExpertTier::prompt`), so the first narrow call after it swaps in the experts the prompt calls for
+(`ExpertTier::settle`) and a long prompt does not flush the decode working set. `--expert-cache-mib 0` keeps the banks
 only. Between prompts the layer banks serve as cache slots (`core/expert_delivery`): once two
 passes have run without a wide call, a narrow call's miss that the tier does not admit enters a free
 slot of a lent bank, else the slot of its least routed expert the call does not route, and stays
@@ -368,6 +378,74 @@ unrounded wherever its format can (BF16, GGUF, row-split Q4/Q5/Q6/Q8/T2, FP8 and
 logits hold them, so the sampler, argmax, draft acceptance, logprobs and scoring read no BF16 ties;
 proposal heads keep their own choice (`fp32_proposal_logits`). Ordinary decode repeats this
 schedule for one new token. CUDA Graph replay uses the same selected model implementation.
+
+A one-column decode pass on one device whose sparse MoE layers keep their experts resident reads
+each layer's likeliest experts into L2 ahead of its MoE (`execution/expert_read_ahead`): once a
+layer has written the residual, a side stream normalizes it with the next layer's post-attention
+norm, scores it with that layer's router and keeps its best experts, which the next layer reads
+into L2 beside its mixer. It reads three NVFP4 or five group-wise experts, at most as many as a
+quarter of the card's L2 holds and none below two, so an RTX 3090 or RTX A5000 (6 MiB) reads none.
+The reads change no value. The decode down products take four hidden rows a block (two in NVFP4
+and one in the row-split planes before), sharing each activation load; every row's sum is the
+same. Greedy decode of Qwen3.6-35B-A3B without drafts, both orders, the same tokens: on an RTX 5090
+NVFP4 went from 399.8 to 407.2-408.2 tok/s and the official group-wise artifact from 400.9-401.3
+to 416.3-416.6; on an RTX A5000 (four rows only) the group-wise artifact went from 167.7-168.0 to
+169.8-170.4. On the RTX 5090, reading two to six experts ran 410.4, 410.9, 409.9, 409.9 and 407.4
+tok/s in NVFP4 against 408.2 reading none, and 415.0, 416.0, 417.4, 418.4 and 414.8 in the
+group-wise artifact against 409.8.
+
+A decode or verification pass on one device that runs every layer also reads each layer's other
+weights into L2 ahead of the kernels that take them (`models/weight_read_ahead`,
+[weight read-ahead](../qwen4-35b-a3b.md#weight-read-ahead)): at a layer's start two lanes beside
+the pass's stream read the mixer's output projection, then the router and shared expert of a MoE
+layer or the MLP of a dense one, then the next layer's input projections, as far as the L2 cache
+holds them. A Blackwell card launches in passes of up to four columns and an earlier card in passes
+of one or two; a card whose L2 cache is under 16 MiB, an RTX 3090 among them, launches none. A
+dense layer whose MLP is not ggml blocks launches none either: its kernels stream their rows the
+whole layer long, and Qwen3.8-27B in NVFP4 decoded at 90.8 tok/s without the lanes and 89.7 with
+them on an RTX 5090. The reads change no value. Greedy decode without drafts, the two turns of a
+chat, the same tokens in every pair (2026-12-07, each card at its default power limit):
+
+| Card | Model | Before | Now |
+|---|---|---:|---:|
+| RTX 5090 | Qwen3.6-35B-A3B, NVFP4 | 432.0 / 432.1 | 494.2 / 494.6 |
+|  | the same, `--expert-residency host` | 352.2 / 352.4 | 411.4 / 412.0 |
+|  | Qwen3.8-27B, GSQ-RCO IQ3_S | 111.7 / 111.6 | 118.7 / 119.5 |
+| RTX 4090 | Qwen3.6-35B-A3B, group-wise | 278.7 / 279.0 | 320.6 / 320.9 |
+|  | Qwen3.8-27B, GSQ-RCO IQ3_S | 70.5 / 70.5 | 71.5 / 71.4 |
+| RTX 3090 | Qwen3.6-35B-A3B, group-wise | 215.8 / 216.7 | 215.4 / 216.4 |
+
+1, 2, 4 and 8 requests without drafts ran 433.7, 671.3, 1,049.0 and 1,461.3 tok/s before and
+492.7, 761.6, 1,111.3 and 1,463.3 now on the RTX 5090 (NVFP4), and 278.2, 442.2, 669.5 and 939.6
+before and 319.5, 494.9, 670.5 and 942.8 now on the RTX 4090 (group-wise). One request gained in
+every KV format: on the RTX 5090 from 13.5% (`bf16p`, 401.1 to 455.4 tok/s) to 14.4% (`fp8`, 433.3
+to 495.7), on the RTX 4090 from 13.7% (`bf16p`, 266.0 to 302.5) to 15.6% (`rk4v4`, 278.3 to 321.7).
+
+The one-column GDN and attention output projections of Qwen3.6-35B-A3B (row-split Q8, 2048 rows
+by K = 4096, with the residual add) run the decode kernel, which issues all of a row's loads at
+once with the arithmetic of the SIMT slab kernel they took before, so the sums keep their bits.
+Greedy decode without drafts, both orders, the same tokens: on an RTX 5090 NVFP4 went from
+407.4-408.0 to 412.8-414.5 tok/s and the group-wise artifact from 415.8-416.6 to 422.0-422.3; on an
+RTX A5000 the group-wise artifact went from 169.7-170.0 to 173.3-173.4.
+
+The BF16 small-T attention partials stage their query rows in 16-byte copies, all issued before
+the page IDs are staged (element loads paid one L2 round trip per few elements before the first
+key tile could start); the scores are the same. Greedy decode without drafts, both orders, the same
+tokens: on an RTX 5090 Qwen3.6-35B-A3B NVFP4 went from 407.9-408.0 to 410.9-411.9 tok/s, its
+group-wise artifact from 416.5-416.7 to 420.0-420.9, Ternary Bonsai 2.5 27B from 189.0-189.1 to
+189.8-190.0 and the Qwen3.8-27B in IQ3_S from 107.6-107.9 to 107.9-108.0; on an RTX A5000 the
+group-wise artifact went from 169.9-170.5 to 171.6-172.0, Bonsai from 77.9-78.0 to 78.1-78.3 and
+the 27B ran 46.4-46.5 either way.
+
+The GDN norm and both controls of Qwen3.6-35B-A3B's decode and verification calls (up to 16
+columns) run one SIMT kernel: one CTA a head computes the RMS norm of its columns and both control
+projections, with no split partials or grid barrier, in place of the split-32 MMA route that did
+this before. The norm sums in another order, within the Op's criterion, so the greedy text differs
+from the earlier route's. Greedy decode without drafts, both orders, measured before the two
+changes above: on an RTX 5090 NVFP4 went from 404.1-407.1 to 417.5-417.7 tok/s and the group-wise
+artifact from 416.3-416.6 to 424.6-425.3; on an RTX A5000 the group-wise artifact went from
+169.3-169.7 to 172.3-172.4. With three MTP drafts the RTX 5090 ran NVFP4 at 608.0-620.0 tok/s
+against 587.7-588.7 (repeats of one setting vary by about 5%).
 
 A prompt chunk whose rows produce no logits (each chunk before the prompt's last, and a scoring
 call's chunks before its first scored position) runs its last layer only up to the key/value

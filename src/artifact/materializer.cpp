@@ -684,20 +684,22 @@ UploadTotals upload_device_objects(const Reader& reader,
 }
 
 // Where the pinned block holds each placement it keeps: every placement that must be pinned at its
-// plan offset, then the Residency::PinnedOrFiles ones in order while they fit within
-// MaterializeOptions::files_after_bytes, the memory the host has available and, on Windows, what
-// it can still pin for the device less kPinHeadroom for what later startup pins. The latter lie
-// in parts of at least kPinPartBytes, each starting on a page of its own, so each registers apart
-// and the first part the host refuses ends the block without splitting an object.
+// plan offset, then the Residency::PinnedOrFiles ones in order while they fit the memory the host
+// has available and MaterializeOptions::files_after_bytes, or without that cap, on Windows and
+// WSL2, what the host can still pin for the device less kPinnedHeadroomBytes for what later
+// startup pins: an explicit cap replaces that estimate. The latter lie in parts of at least
+// kPinPartBytes, each starting on a page of its own, so each registers apart and the first part
+// the host refuses ends the block without splitting an object.
 struct PinnedLayout {
     std::vector<std::uint64_t> offsets;  // the kept placements', the plan's leading ones
     std::vector<std::size_t> part_ends;  // every part's end, the required prefix's first
     std::uint64_t required_end = 0, end = 0;
     bool fallback = false; // some placement may stay in the files
+    PinnedBlockEnd ended_by  = PinnedBlockEnd::Complete;
+    std::uint64_t limit_bytes = 0; // the memory figure that ended it
 };
 
 constexpr std::uint64_t kPinPartBytes = 1ULL << 30;
-constexpr std::uint64_t kPinHeadroom  = 4ULL << 30;
 constexpr std::uint64_t kPinPage      = 64ULL << 10; // a multiple of every host page size
 
 PinnedLayout lay_out_pinned(const Reader& reader, const MaterializationPlan& plan,
@@ -732,11 +734,17 @@ PinnedLayout lay_out_pinned(const Reader& reader, const MaterializationPlan& pla
     out.end = out.required_end;
     if (first_fallback == plan.pinned_objects.size()) { return out; }
     out.fallback = true;
-    std::uint64_t limit = std::numeric_limits<std::uint64_t>::max();
-    if (const auto available = available_host_memory_bytes()) { limit = *available; }
-    if (const auto pinnable = pinnable_host_memory_bytes(device.props.luid)) {
-        limit = std::min(limit, *pinnable > kPinHeadroom ? *pinnable - kPinHeadroom : 0);
-    }
+    constexpr std::uint64_t kNone = std::numeric_limits<std::uint64_t>::max();
+    const auto available          = available_host_memory_bytes();
+    const auto pinnable           = options.files_after_bytes
+                                        ? std::nullopt
+                                        : pinnable_host_memory_bytes(device);
+    const std::uint64_t pinnable_limit =
+        !pinnable                          ? kNone
+        : *pinnable > kPinnedHeadroomBytes ? *pinnable - kPinnedHeadroomBytes
+                                           : 0;
+    const bool pinnable_ends  = pinnable_limit < available.value_or(kNone);
+    const std::uint64_t limit = std::min(available.value_or(kNone), pinnable_limit);
     const std::uint64_t budget =
         options.files_after_bytes.value_or(std::numeric_limits<std::uint64_t>::max());
     // Each part closes where the next one starts, so its registration covers the padding.
@@ -748,7 +756,15 @@ PinnedLayout lay_out_pinned(const Reader& reader, const MaterializationPlan& pla
             align_up(new_part ? align_up(cursor, kPinPage, "pinned Host offset") : cursor,
                      placement.alignment, "pinned Host offset");
         const std::uint64_t end = checked_add(at, placement.bytes, "pinned Host capacity");
-        if (end > limit || placement.bytes > budget - taken) { break; }
+        if (end > limit) {
+            out.ended_by    = pinnable_ends ? PinnedBlockEnd::Pinnable : PinnedBlockEnd::Available;
+            out.limit_bytes = pinnable_ends ? *pinnable : *available;
+            break;
+        }
+        if (placement.bytes > budget - taken) {
+            out.ended_by = PinnedBlockEnd::Cap;
+            break;
+        }
         if (new_part) {
             if (cursor > 0) { out.part_ends.push_back(at); }
             part_start = at;
@@ -814,6 +830,33 @@ std::span<const std::byte> MaterializedArtifact::pinned_block() const noexcept {
     return {static_cast<const std::byte*>(pinned_->data()), pinned_->size()};
 }
 
+const void* MaterializedArtifact::pinned_device_alias(const void* data, std::size_t bytes) const {
+    if (!pinned_ || !data) { return nullptr; }
+    const auto base = reinterpret_cast<std::uintptr_t>(pinned_->data());
+    const auto addr = reinterpret_cast<std::uintptr_t>(data);
+    if (addr < base || addr - base >= pinned_->size()) { return nullptr; }
+    return pinned_->device_alias(static_cast<std::size_t>(addr - base), bytes);
+}
+
+namespace {
+
+// A device's weights did not get their memory. When the device has less free memory than they
+// need, the refusal names both and the caller's hint; any other failure passes through.
+[[noreturn]] void refuse_device_shortage(int device, std::uint64_t needed, const std::string& hint,
+                                         const std::exception& error) {
+    std::size_t free = 0, total = 0;
+    if (cudaMemGetInfo(&free, &total) != cudaSuccess || needed <= free) {
+        (void)cudaGetLastError();
+        throw;
+    }
+    throw ArtifactError("the weights need " + std::to_string(needed >> 20) + " MiB on device " +
+                        std::to_string(device) + ", which has " + std::to_string(free >> 20) +
+                        " MiB free (" + error.what() + ")" +
+                        (hint.empty() ? std::string() : "; " + hint));
+}
+
+} // namespace
+
 MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& plan,
                                  DeviceContext& device, const StartupObserver* startup_observer,
                                  std::unique_ptr<EvictableWeightPool> backing,
@@ -874,19 +917,26 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             }
             out.pool_      = std::move(backing);
             out.arenas_[0] = std::make_unique<DeviceArena>(out.pool_->arena());
-        } else if (capacity && options.suspendable) {
-            // Fixed addresses whose memory a model suspend gives back; the weights are uploaded
-            // again from the retained artifact when it resumes.
-            const ScopedRank bound(device, rank);
-            out.regions_[rank] = VmmRegion(
-                static_cast<std::size_t>(capacity),
-                VmmRegion::Options{.device = device.rank(rank).device, .peers = {}});
-            out.arenas_[rank] = std::make_unique<DeviceArena>(out.regions_[rank].span());
         } else if (capacity) {
             // Each rank's arena must live in that rank's memory, so it is allocated while that
             // device is current.
             const ScopedRank bound(device, rank);
-            out.arenas_[rank] = std::make_unique<DeviceArena>(static_cast<std::size_t>(capacity));
+            try {
+                if (options.suspendable) {
+                    // Fixed addresses whose memory a model suspend gives back; the weights are
+                    // uploaded again from the retained artifact when it resumes.
+                    out.regions_[rank] = VmmRegion(
+                        static_cast<std::size_t>(capacity),
+                        VmmRegion::Options{.device = device.rank(rank).device, .peers = {}});
+                    out.arenas_[rank] = std::make_unique<DeviceArena>(out.regions_[rank].span());
+                } else {
+                    out.arenas_[rank] =
+                        std::make_unique<DeviceArena>(static_cast<std::size_t>(capacity));
+                }
+            } catch (const std::exception& error) {
+                refuse_device_shortage(device.rank(rank).device, capacity,
+                                       options.device_shortage_hint, error);
+            }
         }
         // Plan offsets are authoritative: an evictable tail starts at an aligned boundary that a
         // bump allocator would not reproduce. The arena accounts the whole planned extent.
@@ -976,17 +1026,24 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     }
     std::uint64_t pinned = 0;
     if (out.pinned_ && !pinned_layout.fallback) {
-        out.pinned_->pin();
+        out.pinned_->pin(/*device_mapped=*/true);
         pinned = pinned_layout.end;
     } else if (out.pinned_) {
         // The required prefix, then each part of objects that may stay in the files while the
-        // host pins it; the pages past the last pinned part go back.
-        pinned = out.pinned_->pin_prefix(pinned_layout.part_ends, pinned_layout.end);
+        // host pins it; the pages past the last pinned part go back. A part the host refuses
+        // gives kPinnedHeadroomBytes of the parts before it back, as the estimate of what the
+        // GPU's shared memory segment can lock keeps it, for what startup pins later.
+        pinned = out.pinned_->pin_prefix(pinned_layout.part_ends, pinned_layout.end,
+                                         /*device_mapped=*/true, kPinnedHeadroomBytes,
+                                         pinned_layout.required_end);
         if (pinned < pinned_layout.required_end) {
             throw ArtifactError("failed to pin " + std::to_string(pinned_layout.required_end >> 20) +
                                 " MiB of host memory: the host refused it");
         }
     }
+    out.stats_.pinned_block_end         = pinned < pinned_layout.end ? PinnedBlockEnd::Refused
+                                                                     : pinned_layout.ended_by;
+    out.stats_.pinned_block_limit_bytes = pinned < pinned_layout.end ? 0 : pinned_layout.limit_bytes;
     for (std::size_t i = 0; i < plan.pinned_objects.size(); ++i) {
         const auto& placement = plan.pinned_objects[i];
         if (i >= pinned_layout.offsets.size() ||
@@ -1000,6 +1057,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         const std::span<std::byte> destination(out.pinned_->data() + pinned_layout.offsets[i],
                                                static_cast<std::size_t>(placement.bytes));
         const auto divisor = read_divisor(reader, placement.object, geometry, destination, out.stats_);
+        // CPU expert products and host-block consumers require the original CPU address.
         out.objects_.at(placement.object.index).pinned =
             WeightParent{geometry, destination.data(), divisor};
         ++out.stats_.pinned_object_count;

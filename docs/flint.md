@@ -16,18 +16,22 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   no positional encoding at all. Blocks 0 and 1 run a dense SwiGLU MLP (6144); the other 47 route
   each token to 6 of 256 experts (SwiGLU, width 512) by sigmoid scores renormalized over the six,
   beside an always-active shared SwiGLU expert (1024). An untied 150,144-token head.
-- **The weights stay the GGUF's blocks.** Every matrix keeps its ggml format (UD-Q4_K_XL mixes
-  Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS and IQ3_S), imported row for row without requantization and
-  multiplied by the GGUF kernels: vector kernels for up to eight tokens, integer matrix kernels for
-  prompt chunks, the expert products over the routed experts only. The router, norms and sinks are
+- **The weights stay the GGUF's blocks.** Every matrix keeps its ggml format (UD-Q4_K_XL mixes Q8_0,
+  Q6_K, Q5_K, Q4_K, IQ4_XS and IQ3_S), imported row for row without requantization and multiplied by
+  the GGUF kernels: vector kernels for up to eight tokens and, for host or disk experts the device
+  cache does not hold entirely, for decode and verification calls of 9 to 64 while the CPU computes
+  a share of the misses (the default), otherwise where they are no slower ([GGUF
+  products](gguf.md#products)), integer matrix kernels for prompt chunks and other
+  wider calls, the expert products over the routed experts only. The router, norms and sinks are
   FP32 vectors.
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention with the sinks added to
-  its softmax; decode runs a kernel of its own: one block per sequence, KV head and key split, whose
+  its softmax, each tile of query rows over only the key blocks its rows see (a sliding block's
+  window in the staging ring, a full block's causal prefix); decode runs a kernel of its own: one block per sequence, KV head and key split, whose
   eight warps are the eight query heads of a KV head reading each key tile once, merged with the
   sinks in a second pass. The sliding blocks keep a ring of 768 positions per sequence in F16, the
   full-attention blocks every position, in F16 or in a quantized `--kv-dtype` format
   ([below](#kv-cache)).
-- **Requests.** One to eight concurrent sequences (`--max-concurrency`), prompt chunks of 2048
+- **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2048
   tokens (1024 or 512 on a card without room for them), prefix reuse across turns and requests
   with host-memory images ([below](#prefix-reuse)), branched reads for
   [typed decisions](serving.md#typed-decisions) (a choice of at most 26 options and a box grid of
@@ -38,6 +42,46 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   (`<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>`) returned as
   OpenAI tool calls, each value read by its declared parameter type. A forced `tool_choice` ends
   the generation prompt with `<tool_call>NAME`, so the model continues with the arguments.
+- **Dependent launches.** On sm_90 and newer cards the decode graph launches each kernel as a
+  programmatic dependent of the one before it
+  ([programmatic dependent launch](maintainer/op-development.md#programmatic-dependent-launch)).
+  Greedy decode on an RTX 5090 went from 334.9 to 358.0 tok/s with the same tokens.
+- **Shared expert beside the routed experts.** A decode or verification call of up to 8 rows with
+  device experts runs the shared expert on a second stream of its graph, beside the router and the
+  routed experts, and joins it before the FFN combine. Greedy decode on an RTX 5090 went from
+  363.3 to 407.7 tok/s with the same tokens. With host or disk experts the shared expert runs while
+  the missing experts arrive ([expert residency](#expert-residency)).
+- **Expert read-ahead.** With the experts on the GPU, a decode call of one row guesses each MoE
+  block's experts from the block before: its FFN combine also writes its output normalized for the
+  next block's router, which scores it on a side stream, and the next block reads its four likeliest
+  experts' rows into L2 while its attention runs. A card reads at most as many experts as a quarter
+  of its L2 holds, none below two. The reads change no value. Greedy decode on an RTX 5090 went from
+  400.9-401.1 to 412.1-412.3 tok/s with the same tokens; reading 3, 5 or 6 experts ran 409.9, 411.6
+  and 410.0 tok/s against 412.2 for four. Where the weight read-ahead of the next item runs, it
+  takes this guess's place.
+- **Weight read-ahead.** With the experts on one GPU, a narrow decode or verification call reads
+  each block's weights into L2 ahead of the kernels that take them, on two lanes beside the call's
+  stream ([weight read-ahead](qwen4-35b-a3b.md#weight-read-ahead)): at a block's start its output
+  projection, shared expert and router, then the next block's QKV rows, as far as the L2 cache
+  holds them. A Blackwell card launches in calls of up to eight rows and an earlier card in calls
+  of one or two; a card whose L2 cache is under 16 MiB launches none. The reads change no value.
+  On an RTX 5090 (2026-12-07) the two turns of a chat went from 429.7 / 419.1 to 460.2 / 450.2
+  tok/s without drafts and from 446.7 / 424.6 to 478.1 / 456.6 with lookup drafts, and 1, 2, 4 and
+  8 requests without drafts from 427.8, 659.3, 993.4 and 1,337.4 to 457.4, 728.9, 1,044.6 and
+  1,380.3, with the same tokens. One request gained 7.2-7.5% in each KV format (`fp16` 429.7 to
+  460.6 tok/s, `int8` 425.2 to 456.4, `rk8v4` 424.9 to 455.9, `rk4v4` 420.1 to 451.5). With the
+  expert guess beside the lanes one request ran 449.7 / 441.0. A 24 GB card keeps the experts in
+  host memory and launches none: an RTX 4090 decoded at 216.5 / 212.4 tok/s before and 216.8 /
+  211.8 now.
+- **Router clears the expert sums.** The decode call's router kernel, whose last block selects the
+  routes, also zeroes the block's fixed-point expert sums, so the graph has no memset node per MoE
+  block. Greedy decode on an RTX 5090 went from 411.7-411.9 to 421.9 tok/s with the same tokens.
+- **Routes ranked among each warp's best.** The router's selection ranks each expert among the
+  candidates of its block's warps, each warp's best eight by 31 shuffles, not against every
+  expert: an expert below eight overall is below eight among the candidates, so the routes are the
+  same, in the same order. Greedy decode on an RTX 5090 went from 419.2-419.4 to 420.5-421.2
+  tok/s, both orders, with the same tokens. Inkling 2's and DeepSeek-V4.1's routers rank the same
+  way; Gemma 4's ran 0.9-1.1% slower so on an RTX A5000 and keeps its vector reads.
 - **Prompt chunks without logits.** A chunk before the prompt's last, or before a scoring call's
   first scored position, runs its last block only up to the key/value store: that block's attention
   output and experts feed only the head. The stored rows are those of the whole block, so caches and
@@ -56,9 +100,11 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
 - **Sampling defaults.** The release's: temperature 1.0, top-p 0.95, top-k 20.
 - **Speculative decoding by context lookup.** Recursive publishes no draft model. `--lookup-ngram
   N` proposes what followed the last N tokens' earlier occurrence in the sequence (up to
-  `--draft-tokens`, 3 by default, at most 7): the occurrence the sequence was already copying while
+  `--lookup-draft-tokens`, 7 by default and at most): the occurrence the sequence was already copying while
   it still matches, else the newest, and the target verifies the proposal in one pass of
-  decode rows; the output is the one plain decoding gives. A [DSpine](maintainer/dspine.md)
+  decode rows; the output is the one plain decoding gives. Serving one request at a time
+  (`--max-concurrency 1`) without `--spec`, Flint drafts with `--lookup-ngram 8`; `--spec none` turns
+  it off. A [DSpine](maintainer/dspine.md)
   drafter trained for Flint drafts with `--spec dspine --draft-model PATH --draft-tokens N` (1 to
   7); none is published yet.
 - **Expert residency.** The routed experts stay on the GPU, in pinned host memory or in the
@@ -144,7 +190,12 @@ by H / 16, which leaves every score as it was. Rotation lowered `rk4v4`'s mean N
 `rk8v4` stores its int8 keys as they are. Values are never rotated. The sliding blocks' rings of 768
 positions and a DSpine drafter's caches stay F16: a ring does not grow with the context.
 
-Decode reads the planes in its key-tile loader. A prompt chunk stores its rows into the planes and
+Decode reads the planes in its key-tile loader, which holds the next tile in registers as its stored
+codes and scales and decodes it as it enters shared memory, so the loads overlap the current tile's
+work. On an RTX PRO 4500 Blackwell (200 W, CUDA 13.4) after a 29,108-token prompt, 256 greedy
+tokens decoded at 188.5 and 188.1 tok/s with `int8` against 182.5 and 182.3 when each tile waited
+for its decoded words, and at 188.0 and 187.7 with `rk4v4` against 183.2 and 182.8, with the same
+text (November 23, 2026). A prompt chunk stores its rows into the planes and
 attends over the sequence's rows decoded back to F16 up to the chunk's end, in one staging buffer
 that every full block reuses: 2 KiB per context position (256 MiB at 131,072 tokens), growing with
 the prompts beside an elastic expert cache and counted in the startup line's workspace. The codes
@@ -249,16 +300,22 @@ repetitions, the first having spread ±22%.
 | RTX 4090 | 500 W | Ryzen 9 7950X | 13.4 | `89` |
 | RTX 3090 | 370 W | Threadripper PRO 3955WX | 12.8 | `86` |
 
-- **Context lookup.** `--lookup-ngram 4` through `ninfer-serve` on the RTX 5090, a greedy rewrite
-  of a six-function Python module with type hints and docstrings (1,024 tokens, reasoning first):
+- **Context lookup.** `--lookup-ngram 4` at three drafts a round through `ninfer-serve` on the RTX
+  5090, a greedy rewrite of a six-function Python module with type hints and docstrings (1,024 tokens, reasoning first):
   335.0 → 377.7 tok/s (1.13x), 164 of 255 proposed tokens accepted. The output equals plain
   decoding's.
-- **A lookup keeps its copy.** RTX PRO 6000 Blackwell Server, ninfer-serve, `--lookup-ngram 4`,
-  greedy, 400 tokens, two server starts each, November 10, 2026: six prompts that show a source
+- **A lookup keeps its copy.** RTX PRO 6000 Blackwell Server, ninfer-serve, `--lookup-ngram 4` at
+  three drafts a round, greedy, 400 tokens, two server starts each, November 10, 2026: six prompts that show a source
   file as two versions (three identifiers renamed, small numbers changed) and ask for the first
   again decoded at 573.5-657.4 tok/s when the newest occurrence was always proposed and at
   648.5-701.2 tok/s keeping the occurrence being copied (1.055-1.156x); a code and a prose request
   decoded within 0.1%. The answers were the same bytes.
+- **Lookup width.** RTX 3090 (350 W), ninfer-serve, host experts, greedy, thinking off, two server
+  starts each, December 5, 2026: `--lookup-ngram 8` at seven drafts a round decoded a request to
+  repeat a 2,000-token text word for word at 432.0-432.7 tok/s against 155.1 plain (2.79x); a story,
+  a Python function and a summary of a 2,000-token text decoded within 1% of plain (151.9-156.1).
+  `--lookup-ngram 4` copied at 443.9 and decoded the story at 150.9; three drafts a round copied at
+  351.4. The answers were the same bytes as plain decoding's.
 - **Typed decisions.** On an NVIDIA A40 (48 GB, `sm_86`, 300 W), `scripts/pods/decision_bench.py`
   (four sequences): about a 340-token state, 1, 4 and 16 questions answer in 118, 135 and 236 ms
   cold and 59, 95 and 203 ms once the state is kept; about an 11,660-token state in 2.20, 2.22 and
@@ -286,6 +343,15 @@ repetitions, the first having spread ±22%.
   or second, it reads the same whatever that branch holds; that a read joining the prompt's last
   chunk leaves nothing of its branches in the sequence; and that a prompt on the second sequence
   reads bit for bit as on the first, one decode step of both giving both the same row.
+- **Shared prompt passes.** `ninfer_flint_shared_prompt_real_test` (with `NINFER_FLINT_ARTIFACT`)
+  runs the prompts of four sequences in one pass, one past the 513-position window, and again with
+  one cut over two passes. A pass repeats bit for bit, and each prompt reads the same bits beside
+  other prompts of the same lengths. The next decode step lies nearer each prompt run alone than any
+  other prompt run alone, and so do the passes' last logits, all but one in each check. A row of
+  random tokens can sit where any rounding moves it far: of 24 random prompts of 130 to 193 tokens
+  run alone, four moved 6 to 17 logits between one chunk and chunks of 64, and the cut pass's last
+  row moved 19; the other rows lie up to 4.5 logits from alone (one chunk against two of the same
+  prompt: up to 0.75).
 
 ### Rounding with the pass
 
@@ -345,6 +411,9 @@ rounds and the growing KV):
 
 - **Layer banks.** A prompt chunk's experts missing from the cache land in a whole-layer bank laid
   out like the resident bank; two banks let the next layer arrive while the current one computes.
+- **Prompt spans.** A longer prompt runs up to eight chunks block by block, as on
+  [Gemma 4](gemma4.md#expert-residency), so each block's missing experts cross the bus once a span;
+  the outputs equal chunk-by-chunk. A span of 16,384 tokens keeps 192 MiB of rows between blocks.
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode
   routes most, filled at startup from a routing profile (`--expert-profile`, else the built-in
   Flint profile recorded on coding, chat and reasoning requests). `0` keeps the banks only. A
@@ -355,11 +424,9 @@ rounds and the growing KV):
   stored blocks while the GPU copies and runs the rest (`--expert-dma-share`, `auto` by default;
   `--expert-cpu-threads`). The CPU computes SwiGLU over the [gate; up] rows, the BF16 middle
   quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
-  fixed-point sums, so outputs do not depend on the split. Calls of more than eight tokens always
-  use the GPU. Flash-Next's CPU share also covers the missing experts with at most eight pairs in
-  calls of 9 to 64 tokens ([the CPU share](qwen3-8-flash-next.md#the-cpu-share)); Flint does not
-  have that route yet: its expert kernels take one route per call, and the shared expert delivery
-  serves only narrow calls.
+  fixed-point sums, so outputs do not depend on the split. A decode or verification call of 9 to 64
+  tokens has a CPU share when its experts take the vector kernels ([GGUF
+  products](gguf.md#products)); a call on the matrix kernel and every prompt chunk use the GPU.
 - **Disk reads.** `--expert-mirror` spreads disk experts' reads over a second drive and
   `--expert-direct` lets the drive write them into device memory
   ([disk expert reads](expert-disk-reads.md)).

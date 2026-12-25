@@ -33,6 +33,7 @@ GGML_BLOCKS = {
     39: (32, 17),
     40: (64, 36),
     42: (64, 18),
+    143: (128, 28),
 }
 
 
@@ -522,3 +523,47 @@ def test_an_mxfp4_scale_outside_binary16_is_refused(exponent):
     blocks[0, 0] = exponent
     with pytest.raises(ValueError, match="leave binary16"):
         gguf_blocks.mxfp4_as_q8_0(blocks)
+
+
+def test_rotated_prismml_gguf_is_refused(tmp_path):
+    # PrismML's ternary GGUFs store Hadamard-rotated rows; only bonsai2_27b_ternary adds the
+    # signs that restore them.
+    path = tmp_path / "prism.gguf"
+    write_gguf(
+        path,
+        {"general.architecture": "qwen35", "prism.hadamard.version": 1},
+        [("w", (1, 32), TYPE_Q8_0, bytes(34))],
+    )
+    with GGUFFile(path) as gguf:
+        with pytest.raises(ValueError, match="bonsai2_27b_ternary"):
+            gguf_blocks.validate(gguf)
+
+
+def test_nvfp4_blocks_keep_the_values_of_pair_packed_rows():
+    """ModelOpt and compressed-tensors pack value 2 i and 2 i + 1 into byte i; a ggml block packs
+    value j and j + 8 of each 16. The re-laid rows decode to the same code times scale."""
+    from tools.convert.gguf_blocks import dequantize_nvfp4, nvfp4_blocks
+
+    rng = np.random.default_rng(5)
+    rows, k = 3, 192
+    codes = rng.integers(0, 256, (rows, k // 2), dtype=np.uint8)
+    scales = rng.integers(0, 0x7F, (rows, k // 16), dtype=np.uint8)
+    blocks = nvfp4_blocks(codes, scales)
+    assert blocks.shape == (rows, k // 64 * 36) and blocks.dtype == np.uint8
+    e2m1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], np.float64)
+    exponent, mantissa = (scales >> 3) & 15, (scales & 7).astype(np.float64)
+    e4m3 = np.where(exponent == 0, mantissa * 2.0 ** -9,
+                    (1 + mantissa / 8) * 2.0 ** (exponent.astype(np.float64) - 7))
+    nibbles = np.stack((codes & 15, codes >> 4), axis=-1).reshape(rows, k)
+    expected = e2m1[nibbles] * np.repeat(e4m3, 16, axis=1)
+    assert np.array_equal(dequantize_nvfp4(blocks).astype(np.float64), expected)
+    # The block keeps the source's bytes: four scales, then value j | value j + 8 << 4.
+    assert np.array_equal(blocks[:, :4], scales[:, :4])
+    assert blocks[0, 4] == nibbles[0, 0] | nibbles[0, 8] << 4
+    for bad in (0x80, 0x7F):
+        refused = scales.copy()
+        refused[1, 2] = bad
+        with pytest.raises(ValueError, match="nonnegative finite E4M3"):
+            nvfp4_blocks(codes, refused)
+    with pytest.raises(ValueError, match="multiple of 64"):
+        nvfp4_blocks(codes[:, :8], scales[:, :1])

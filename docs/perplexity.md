@@ -26,7 +26,15 @@ The default evaluation uses a 4,096-token context and a 2,048-token stride. Use 
 KV representations are the server's ten: `bf16`, `int8`, `fp8`, `rk8v4`, `rk4v4`, `rk4v4-e8`,
 `rk2v4-e8`, `nvfp4`, `k8v4`, and `bf16p`, which scores as `bf16` does. Inkling 2 scores its MXFP8
 default without `--kv-dtype` (`mxfp8`) and quantizes the same eight full-attention visits under
-`int8`, `rk8v4` or `rk4v4`; the windowed rings stay F16 ([Inkling 2](inkling2.md#kv-cache)). Flint
+`int8`, `rk8v4` or `rk4v4`; the windowed rings stay F16 ([Inkling 2](inkling2.md#kv-cache)). Its
+`--loop-kv last-full` or `last-all` scores the [shared loop KV](inkling2.md#shared-loop-kv) in calls of
+up to 256 tokens; `report.json` records the mode as `loop_kv`. A model with a
+[loop adapter](looped-qwen.md#running), its own or an overlay that `--loop-adapter` attaches, scores the
+adapter's passes and LoopCD unless `--loop-passes`, `--loop-cd-omega` or `--loop-cd-ref` say
+otherwise, as Inkling 2 scores [LoopCD-Hidden](inkling2.md#loopcd-hidden) with `--loop-cd-omega` and
+[LoopCD-Logits](inkling2.md#loopcd-logits) with `--loop-cd-mode logits` or `adaptive` beside it;
+`report.json` records them as `loop_adapter`, `loop_passes`, `loop_cd_mode`, `loop_cd_omega` and
+`loop_cd_ref`. Flint
 scores its F16 cache without `--kv-dtype` (or with `bf16`) and quantizes its 14 full-attention
 blocks under `int8`, `rk8v4` or `rk4v4` ([Flint](flint.md#kv-cache)); DeepSeek-V4.1 keeps BF16 and
 scores it without `--kv-dtype` or with `--kv-dtype bf16`. DeepSeek-V4.1 reads every window from
@@ -39,11 +47,14 @@ each format's size and decode speed, are in [`docs/config-calculator.html`](conf
 an `fp8` cache with its in-register dequant kernel (as
 `ninfer-serve --fast-prefill-kernel` prefills); `report.json` records it as `fast_prefill_kernel`.
 The evaluator also takes the server's `--devices` (one pipeline stage per GPU, or with
-`--tensor-parallel`, `--tensor-split`, `--tensor-attention`, `--tensor-parallel-transport` and
-`--tensor-parallel-prompt-partials` a share of every layer per GPU),
+`--tensor-parallel`, `--tensor-split`, `--expert-placement`, `--tensor-attention`,
+`--tensor-parallel-transport` and `--tensor-parallel-prompt-partials` a share of every layer per
+GPU),
 `--invariant-attention`, its
 MoE residency options (`--expert-residency`, `--expert-cache-mib`) for native Qwen, Gemma 4, Flint,
-DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next, its Qwen3.8-Flash-Next n-gram options (`--ngram-table`,
+DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next, `--expert-route-bias` (which here biases every
+scored chunk, where the CLI and server bias only decode and verification calls:
+[route bias](cli.md#route-bias-toward-held-experts)), its Qwen3.8-Flash-Next n-gram options (`--ngram-table`,
 `--ngram-residency`, `--ngram-io`, `--ngram-io-depth`, `--ngram-hot-profile`, `--ngram-ram-mib`,
 `--ngram-lock`, `--ngram-dedupe`, `--no-ngram-table`; DeepSeek-V4.1's Engram table takes them
 too) and `--kv-resident` (streamed sparse-attention KV), and its

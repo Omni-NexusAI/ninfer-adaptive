@@ -68,7 +68,8 @@ int launch_configuration_tests() {
                           from_file.speculative.draft_tokens == 4 &&
                           from_file.devices == std::vector<int>({0, 1}) &&
                           from_file.stop_strings.size() == 1 && from_file.thinking_budget == 512U &&
-                          !from_file.use_cuda_graph && from_file.enable_vision &&
+                          from_file.cuda_graph_mode == ninfer::CudaGraphMode::Off &&
+                          from_file.enable_vision &&
                           from_file.vision_residency == ninfer::VisionResidency::Overlay,
                       "a configuration file's options, artifact and false switch were not applied");
 
@@ -84,7 +85,8 @@ int launch_configuration_tests() {
     failures += check(overridden.stop_strings.size() == 2 &&
                           overridden.stop_strings[0].text == "beta",
                       "a repeatable option on the command line must replace the file's list");
-    failures += check(overridden.use_cuda_graph, "--cuda-graph must undo a file's false switch");
+    failures += check(overridden.cuda_graph_mode == ninfer::CudaGraphMode::On,
+                      "--cuda-graph must undo a file's false switch");
     failures += check(overridden.speculative.backend == ninfer::SpeculativeBackend::None &&
                           overridden.speculative.draft_tokens == 0,
                       "--spec none must also take the file's draft settings away");
@@ -320,6 +322,27 @@ int run_tests() {
                               "CLI accepted an invalid --kv-resident");
         }
     }
+    {
+        // --loop-kv: per-pass by default; the lossy modes only when named.
+        const auto loop = [&](std::vector<std::string> tail) {
+            std::vector<std::string> args{"ninfer-cli", "model.ninfer", "--prompt", "x"};
+            args.insert(args.end(), tail.begin(), tail.end());
+            return parse(args).loop_kv;
+        };
+        failures += check(loop({}) == ninfer::LoopKvCache::PerPass &&
+                              loop({"--loop-kv", "last-full"}) == ninfer::LoopKvCache::LastFull &&
+                              loop({"--loop-kv", "last-all"}) == ninfer::LoopKvCache::LastAll &&
+                              loop({"--loop-kv", "last-all", "--loop-kv", "per-pass"}) ==
+                                  ninfer::LoopKvCache::PerPass,
+                          "CLI did not preserve --loop-kv");
+        failures += check(ninfer::cli::usage_text("ninfer-cli").find("--loop-kv") !=
+                              std::string::npos,
+                          "CLI help omits --loop-kv");
+        for (const auto* value : {"last_loop", "", "full"}) {
+            failures += check(rejects([&] { (void)loop({"--loop-kv", value}); }),
+                              "CLI accepted an invalid --loop-kv");
+        }
+    }
     for (const auto* share : {"0", "0.25", "1"}) {
         const auto hybrid = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
             "--expert-residency", "host", "--expert-dma-share", share,
@@ -368,6 +391,19 @@ int run_tests() {
                                        "--embedding-residency", "disk"});
                       }),
                       "CLI accepted an invalid embedding residency");
+    failures += check(!parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).kv_host_tier.enabled() &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--kv-host-mib",
+                                 "2048"})
+                                  .kv_host_tier.bytes == (2048ULL << 20) &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--kv-host-mib",
+                                 "auto"})
+                                  .kv_host_tier.automatic,
+                      "CLI did not default the KV host tier off or keep --kv-host-mib");
+    failures += check(rejects([] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                       "--kv-host-mib", "-1"});
+                      }),
+                      "CLI accepted an invalid --kv-host-mib");
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-residency",
                              "host"}).hybrid_experts.tail_skip_rank == 0 &&
                           parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
@@ -394,6 +430,21 @@ int run_tests() {
         failures += check(rejects([&] {
             (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-tail-skip", rank});
         }), "CLI accepted an invalid expert tail skip");
+    }
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x"})
+                                  .hybrid_experts.route_bias == 0.0F &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                 "--expert-route-bias", "0.1"})
+                                  .hybrid_experts.route_bias == 0.1F &&
+                          !parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                  "--expert-route-bias", "0.1"})
+                               .hybrid_experts.route_bias_prompts,
+                      "CLI did not leave the route bias off by default or preserve 0.1 for "
+                      "decode calls only");
+    for (const auto* bias : {"-0.1", "1.5", "nan", "0.1x"}) {
+        failures += check(rejects([&] {
+            (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-route-bias", bias});
+        }), "CLI accepted an invalid expert route bias");
     }
     for (const auto* budget : {"0", "32", "4096"}) {
         const auto disk = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
@@ -569,14 +620,18 @@ int run_tests() {
                               dflash2.speculative.draft_tokens == k,
                           "CLI did not preserve the DFlash2 draft count");
     }
-    for (const auto k : {0U, 16U}) {
-        failures +=
-            check(rejects([&] {
-                      (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec",
-                                   "dflash2", "--draft-tokens", std::to_string(k)});
-                  }),
-                  "CLI accepted an unsupported DFlash2 draft count");
-    }
+    // Without --draft-tokens Inkling 2's DFlash2 rounds verify the drafter's whole block; the
+    // models that need a count refuse its absence in their Engines.
+    const auto dflash2_block =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "dflash2"});
+    failures += check(dflash2_block.speculative.backend == ninfer::SpeculativeBackend::DFlash2 &&
+                          dflash2_block.speculative.draft_tokens == 0,
+                      "CLI refused DFlash2 without a draft count");
+    failures += check(rejects([&] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec",
+                                       "dflash2", "--draft-tokens", "16"});
+                      }),
+                      "CLI accepted an unsupported DFlash2 draft count");
     failures += check(
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "fp16"}).kv_cache ==
             ninfer::KvCacheStorage::Float16,
@@ -647,11 +702,13 @@ int run_tests() {
                                         "--kv-capacity",
                                         "--kv-dtype",
                                         "--kv-headroom-mib",
+                                        "--kv-host-mib",
                                         "--lm-head-draft",
                                         "--lm-head-q4",
                                         "--lm-head-q6",
                                         "--log-colours",
                                         "--log-level",
+                                        "--lookup-draft-tokens",
                                         "--lookup-ngram",
                                         "--max-context",
                                         "--max-new",
@@ -720,18 +777,35 @@ int run_tests() {
                           route.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
                           route.speculative.draft_tokens == 3,
                       "CLI did not parse the cuBLAS prefill and context-lookup controls");
-    // Without --spec, --draft-tokens sizes a context lookup (Flint, DeepSeek-V4.1); alone it is refused.
-    const ninfer::cli::Options lookup_only = parse(
-        {"ninfer-cli", "model.ninfer", "--prompt", "hello", "--lookup-ngram", "4", "--draft-tokens", "5"});
+    // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
+    const ninfer::cli::Options lookup_only =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--lookup-ngram", "4",
+               "--lookup-draft-tokens", "12"});
     failures += check(lookup_only.speculative.backend == ninfer::SpeculativeBackend::None &&
                           lookup_only.speculative.lookup_ngram == 4 &&
-                          lookup_only.speculative.draft_tokens == 5,
-                      "CLI refused or lost a context lookup's --draft-tokens");
-    failures += check(rejects([] {
-                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
-                                       "--draft-tokens", "5"});
-                      }),
-                      "CLI accepted --draft-tokens without --spec or --lookup-ngram");
+                          lookup_only.speculative.lookup_draft_tokens == 12 &&
+                          lookup_only.speculative.draft_tokens == 0,
+                      "CLI refused or lost a context lookup's --lookup-draft-tokens");
+    const ninfer::cli::Options lookup_beside =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "mtp", "--draft-tokens",
+               "2", "--lookup-ngram", "8", "--lookup-draft-tokens", "15"});
+    failures += check(lookup_beside.speculative.draft_tokens == 2 &&
+                          lookup_beside.speculative.lookup_draft_tokens == 15,
+                      "CLI did not keep the drafter's and the lookup's widths apart");
+    for (const std::vector<std::string>& refused :
+         {std::vector<std::string>{"--draft-tokens", "5"},
+          std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
+          std::vector<std::string>{"--lookup-draft-tokens", "5"},
+          std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "16"}}) {
+        failures += check(rejects([&] {
+                              std::vector<std::string> args{"ninfer-cli", "model.ninfer", "--prompt",
+                                                            "hello"};
+                              args.insert(args.end(), refused.begin(), refused.end());
+                              (void)parse(args);
+                          }),
+                          "CLI accepted --draft-tokens without --spec, --lookup-draft-tokens "
+                          "without --lookup-ngram or a lookup width past 15");
+    }
     for (const char* flag : {"--prefill-cublas", "--no-prefill-cublas-projections", "--lookup-ngram"}) {
         failures += check(help.find(flag) != std::string::npos,
                           "CLI help omits an accepted prefill or drafting control");
@@ -751,7 +825,7 @@ int run_tests() {
                       "CLI accepted an unknown log level");
     failures +=
         check(rejects([] {
-                  (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--top-k", "21"});
+                  (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--top-k", "65"});
               }),
               "CLI accepted top_k beyond the executable candidate domain");
     failures += check(rejects([] {
@@ -837,6 +911,20 @@ int run_tests() {
                       }),
                       "an unknown --tensor-attention mode was accepted");
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices", "0,1",
+                             "--tensor-parallel", "--expert-placement", "hot"})
+                              .expert_placement == ninfer::ExpertPlacement::Hot,
+                      "--expert-placement did not reach the options");
+    failures += check(rejects([&] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                       "--expert-placement", "hot"});
+                      }),
+                      "--expert-placement hot without --tensor-parallel was accepted");
+    failures += check(rejects([&] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices",
+                                       "0,1", "--tensor-parallel", "--expert-placement", "cold"});
+                      }),
+                      "an unknown --expert-placement was accepted");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices", "0,1",
                              "--tensor-parallel", "--tensor-parallel-transport", "peer-write"})
                               .tensor_parallel_transport ==
                           ninfer::TensorParallelTransport::PeerWrite,
@@ -879,7 +967,16 @@ int run_tests() {
                       "--invariant-attention did not reach the options");
     failures += check(parse({"ninfer", "model.ninfer", "--prompt", "x", "--spec", "mtp",
                              "--draft-tokens", "3", "--mtp-attention-window", "2048"})
-                              .speculative.mtp_attention_window == 2048,
+                              .speculative.mtp_attention_window == 2048 &&
+                          !parse({"ninfer", "model.ninfer", "--prompt", "x", "--spec", "mtp",
+                                  "--draft-tokens", "3"})
+                               .speculative.mtp_attention_window &&
+                          !parse({"ninfer", "model.ninfer", "--prompt", "x", "--spec", "mtp",
+                                  "--draft-tokens", "3", "--mtp-attention-window", "auto"})
+                               .speculative.mtp_attention_window &&
+                          parse({"ninfer", "model.ninfer", "--prompt", "x", "--spec", "mtp",
+                                 "--draft-tokens", "3", "--mtp-attention-window", "0"})
+                                  .speculative.mtp_attention_window == 0U,
                       "CLI --mtp-attention-window not parsed");
     failures += check(rejects([] {
                           (void)parse({"ninfer", "model.ninfer", "--prompt", "x",
@@ -916,6 +1013,10 @@ int run_tests() {
             (void)parse({"ninfer", "model.ninfer", "--prompt", "x", "--json", "--raw-output"});
         }),
         "raw JSON output should be rejected");
+    const auto banned = parse({"ninfer", "model.ninfer", "--prompt", "x", "--bad-word", "<message",
+                               "--bad-word", " <think"});
+    failures += check(banned.bad_words == std::vector<std::string>{"<message", " <think"},
+                      "CLI --bad-word collects its words in order");
     failures += launch_configuration_tests();
     return failures == 0 ? 0 : 1;
 }

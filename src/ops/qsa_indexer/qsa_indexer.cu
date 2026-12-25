@@ -3,24 +3,30 @@
 // blocks into workspace, a few tokens with one CTA per token and 64 blocks, prompts in tiles of
 // tokens x blocks (grids sized by the capacity, so a graph replays them at any position), then one
 // CTA per query runs a four-pass radix select of the 512th key and two ordered passes that keep
-// ties at the lower block index and write the blocks in increasing order.
+// ties at the lower block index and write the blocks in increasing order
+// (ops/common/radix_select.cuh). Past 4,096 blocks, a few queries' selections run split: a CTA per
+// 4,096 blocks keeps its part's best 512, and the last CTA of the query selects among those.
 #include "ninfer/ops/qsa_indexer.h"
 #include "ops/common/direct_weight.cuh"
 #include "ninfer/ops/rope.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
+#include "core/pdl_arch.cuh"
 #include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/math.h"
 #include "ops/common/mma.cuh"
 #include "ops/common/pre_sm80.cuh"
+#include "ops/common/radix_select.cuh"
 
-#include <cub/block/block_scan.cuh>
+#include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <mma.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -47,6 +53,12 @@ constexpr int kTensorBlocks = 128;
 // kernel and eight dependent stages cost 9-25 us, which a context of 525-700 blocks does not repay.
 constexpr int kTileMinTokens   = 64;
 constexpr int kTensorMinTokens = 80;
+// A split selection's part: a CTA of each query keeps the best 512 of every 4,096 blocks, then the
+// query's last CTA selects 512 of those, where one CTA read every block four to six times.
+constexpr int kPartBlocks = 4096;
+// Each query's keys take four bytes a block, and queries are selected independently, so a call past
+// the caller's key budget runs span after span of a multiple of this many queries in it.
+constexpr int kSelectSpan = 256;
 
 // fl32(1e7^(-2i/64)) for i < 32: the text RoPE frequencies of theta 1e7 over 64 rotary dims.
 __device__ __forceinline__ float rope_frequency(int pair) {
@@ -104,22 +116,47 @@ __device__ void norm_rope_row(float* values, DirectWeight weight, float eps, boo
     __syncthreads();
 }
 
+// Writes a thread's value of the raw keys of the incomplete block after `kept` positions from
+// `first_position` on, each at slot position mod 4: from the projection, or for a position before
+// the call from the tail `from`, in place already when `to` is the same buffer.
+__device__ __forceinline__ void advance_tail(const __nv_bfloat16* projection, int first_position,
+                                             int kept, const float* from, float* to, int d) {
+    const int end   = first_position + kept;
+    const int start = end / kBlock * kBlock; // first position of the incomplete block
+    for (int position = from == to ? max(start, first_position) : start; position < end;
+         ++position) {
+        const int at = (position % kBlock) * kHeadDim + d;
+        to[at] =
+            position < first_position
+                ? from[at]
+                : __bfloat162float(projection[static_cast<std::int64_t>(position - first_position) *
+                                                  kProjection +
+                                              kHeads * kHeadDim + d]);
+    }
+}
+
 // One 128-thread CTA per block completing in the call: mean of its four raw keys (from the tail
 // or the projection), norm, rope at the block's first position. The grid covers every block a call
-// of `tokens` can complete; a CTA past the call's completed blocks has nothing to do.
+// of `tokens` can complete; a CTA past the call's completed blocks has nothing to do. With `next`
+// (a call of one CTA) the CTA then moves the tail over the call, as qsa_tail_kernel does.
 template <bool Yarn>
 __global__ void __launch_bounds__(kHeadDim)
-    qsa_pool_kernel(const __nv_bfloat16* __restrict__ projection, const int* __restrict__ first,
-                    int tokens, DirectWeight key_norm, float eps, bool unit_offset,
-                    const float* __restrict__ tail, int capacity, float* __restrict__ pooled,
-                    const QsaRope rope) {
+    qsa_pool_kernel(const __nv_bfloat16* projection, const int* first, int tokens,
+                    DirectWeight key_norm, float eps, bool unit_offset, const float* tail,
+                    float* next, int capacity, float* pooled, const QsaRope rope) {
     __shared__ float row[kHeadDim];
     __shared__ float reduce[4];
-    const int first_position = *first;
+    pdl::arch_enter_glue();
+    projection               = pdl::arch_coherent(projection);
+    tail                     = pdl::arch_coherent(tail);
+    const int first_position = *pdl::arch_coherent(first);
     const int block          = first_position / kBlock + static_cast<int>(blockIdx.x);
-    if (block >= (first_position + tokens) / kBlock || block >= capacity) { return; }
-    const int d     = threadIdx.x;
-    float sum       = 0.0f;
+    const int d              = threadIdx.x;
+    if (block >= (first_position + tokens) / kBlock || block >= capacity) {
+        if (next != nullptr) { advance_tail(projection, first_position, tokens, tail, next, d); }
+        return;
+    }
+    float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < kBlock; ++i) {
         const int position = block * kBlock + i;
@@ -129,26 +166,38 @@ __global__ void __launch_bounds__(kHeadDim)
                                                      kProjection +
                                                  kHeads * kHeadDim + d]);
     }
+    if (next != nullptr) { advance_tail(projection, first_position, tokens, tail, next, d); }
     row[d] = sum * 0.25f;
     __syncthreads();
     norm_rope_row<Yarn>(row, key_norm, eps, unit_offset, block * kBlock, d, reduce, rope);
     pooled[static_cast<std::int64_t>(block) * kHeadDim + d] = row[d];
 }
 
-// The raw keys of the incomplete block after the call, at slot position mod 4. Positions of that
-// block before the call are already in place.
-__global__ void qsa_tail_kernel(const __nv_bfloat16* __restrict__ projection,
-                                const int* __restrict__ first, int tokens,
-                                float* __restrict__ tail) {
-    const int first_position = *first;
-    const int last      = first_position + tokens - 1;
-    const int start     = (last + 1) / kBlock * kBlock; // first position of the incomplete block
-    const int d         = threadIdx.x;
-    for (int position = max(start, first_position); position <= last; ++position) {
-        tail[(position % kBlock) * kHeadDim + d] = __bfloat162float(
-            projection[static_cast<std::int64_t>(position - first_position) * kProjection +
-                       kHeads * kHeadDim + d]);
-    }
+__global__ void qsa_tail_kernel(const __nv_bfloat16* projection, const int* first, int tokens,
+                                float* tail) {
+    pdl::arch_enter_glue();
+    advance_tail(pdl::arch_coherent(projection), *pdl::arch_coherent(first), tokens, tail, tail,
+                 threadIdx.x);
+}
+
+// One CTA per indexer of a qsa_indexer_advance launch.
+constexpr int kAdvanceRows = 32;
+
+struct QsaAdvanceRows {
+    const __nv_bfloat16* projection[kAdvanceRows];
+    const float* from[kAdvanceRows];
+    float* to[kAdvanceRows];
+    int shift[kAdvanceRows];
+};
+
+__global__ void qsa_advance_kernel(const QsaAdvanceRows rows, const int* first, const int* kept,
+                                   int tokens) {
+    pdl::arch_enter_glue();
+    const int row = blockIdx.x;
+    const int m   = kept != nullptr ? min(max(*pdl::arch_coherent(kept), 0), tokens) : tokens;
+    advance_tail(pdl::arch_coherent(rows.projection[row]),
+                 *pdl::arch_coherent(first) + rows.shift[row], m,
+                 pdl::arch_coherent(rows.from[row]), rows.to[row], threadIdx.x);
 }
 
 // Orderable key of a non-negative or negative float: larger floats give larger keys.
@@ -475,13 +524,19 @@ __global__ void __launch_bounds__(kTileThreads, 1)
 // order), as orderable keys. A query that sees at most 512 blocks needs none.
 template <bool Yarn>
 __global__ void __launch_bounds__(kThreads)
-    qsa_score_kernel(const __nv_bfloat16* __restrict__ projection, const int* __restrict__ first,
-                     DirectWeight query_norm, float eps, bool unit_offset,
-                     const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
-                     int capacity, const QsaRope rope) {
+    qsa_score_kernel(const __nv_bfloat16* projection, const int* first, DirectWeight query_norm,
+                     float eps, bool unit_offset, const float* pooled,
+                     unsigned* __restrict__ keys_workspace, int capacity, const QsaRope rope,
+                     unsigned* __restrict__ done) {
     __shared__ __align__(16) float query[kHeads * kHeadDim];
     __shared__ float reduce[kHeads][4];
+    pdl::arch_enter_glue();
+    projection         = pdl::arch_coherent(projection);
+    first              = pdl::arch_coherent(first);
+    pooled             = pdl::arch_coherent(pooled);
     const int t        = blockIdx.y;
+    // A split selection's count of finished parts, from zero (qsa_split_select_kernel).
+    if (done != nullptr && blockIdx.x == 0 && threadIdx.x == 0) done[t] = 0;
     const int position = *first + t;
     const int blocks   = min((position + 1) / kBlock, capacity);
     const int b0       = blockIdx.x * kScoreBlocks;
@@ -545,80 +600,106 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-__global__ void __launch_bounds__(kThreads)
-    qsa_select_kernel(const int* __restrict__ first, const unsigned* __restrict__ keys_workspace,
-                      int capacity, int* __restrict__ selected, int* __restrict__ counts) {
-    using Scan = cub::BlockScan<int, kThreads>;
-    __shared__ typename Scan::TempStorage scan_storage;
-    __shared__ int histogram[256];
-    __shared__ unsigned prefix_shared;
-    __shared__ int remaining_shared;
-    __shared__ int carry;
-
-    const int t        = blockIdx.x;
-    const int position = *first + t;
-    const int blocks   = min((position + 1) / kBlock, capacity);
-    int* out           = selected + static_cast<std::int64_t>(t) * kTopBlocks;
-    const int tid      = threadIdx.x;
+// The query's selection by one CTA: every block when at most 512 are visible.
+__device__ __forceinline__ void select_row(const unsigned* __restrict__ keys, int blocks,
+                                           int* __restrict__ out, int* __restrict__ count,
+                                           RadixSelectStorage& storage) {
+    const int tid = threadIdx.x;
     if (blocks <= kTopBlocks) {
         for (int b = tid; b < blocks; b += kThreads) out[b] = b;
-        if (tid == 0) counts[t] = blocks;
+        if (tid == 0) *count = blocks;
         return;
     }
+    const auto key_at = [keys](int b, bool& valid) {
+        valid = true;
+        return keys[b];
+    };
+    unsigned threshold = 0;
+    int keep_equal     = 0;
+    radix_select_threshold<kThreads>(key_at, blocks, kTopBlocks, storage, threshold, keep_equal);
+    const int taken = radix_select_compact<kThreads>(key_at, blocks, threshold, keep_equal, storage,
+                                                     [out](int b, int slot) { out[slot] = b; });
+    if (tid == 0) *count = taken;
+}
+
+__global__ void __launch_bounds__(kThreads)
+    qsa_select_kernel(const int* first, const unsigned* keys_workspace, int capacity,
+                      int* __restrict__ selected, int* __restrict__ counts) {
+    __shared__ RadixSelectStorage storage;
+    pdl::arch_enter_glue();
+    first            = pdl::arch_coherent(first);
+    keys_workspace   = pdl::arch_coherent(keys_workspace);
+    const int t      = blockIdx.x;
+    const int blocks = min((*first + t + 1) / kBlock, capacity);
+    select_row(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks,
+               selected + static_cast<std::int64_t>(t) * kTopBlocks, counts + t, storage);
+}
+
+// CTA (x, y): part x of query y's visible blocks, [4096 x, 4096 x + 4096). Its best 512 (all of
+// a shorter last part) go to the query's candidates at 512 x in increasing block order; the last
+// part to finish (`done`, zeroed by qsa_score_kernel) selects the query's 512 among them, ranked
+// as one CTA ranks the whole row: a block of the 512 best is among its part's 512 best, and the
+// candidates run in block order, so ties keep the lower block. A query of at most 4,096 blocks is
+// selected whole by its first CTA.
+__global__ void __launch_bounds__(kThreads)
+    qsa_split_select_kernel(const int* first, const unsigned* keys_workspace, int capacity,
+                            int* candidates, unsigned* __restrict__ done,
+                            int* __restrict__ selected, int* __restrict__ counts) {
+    __shared__ RadixSelectStorage storage;
+    __shared__ bool last;
+    pdl::arch_enter_glue();
+    first          = pdl::arch_coherent(first);
+    keys_workspace = pdl::arch_coherent(keys_workspace);
+    const int part = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    const int blocks = min((*first + t + 1) / kBlock, capacity);
+    const int parts  = (blocks + kPartBlocks - 1) / kPartBlocks;
     const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
-
-    // Radix select of the kTopBlocks-th largest key, eight bits at a time from the top.
-    if (tid == 0) {
-        prefix_shared    = 0;
-        remaining_shared = kTopBlocks;
+    int* out             = selected + static_cast<std::int64_t>(t) * kTopBlocks;
+    if (parts <= 1) {
+        if (part == 0) select_row(keys, blocks, out, counts + t, storage);
+        return;
     }
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = tid; i < 256; i += kThreads) histogram[i] = 0;
-        __syncthreads();
-        const unsigned prefix   = prefix_shared;
-        const unsigned high_mask = shift == 24 ? 0u : ~0u << (shift + 8);
-        for (int b = tid; b < blocks; b += kThreads) {
-            const unsigned key = keys[b];
-            if ((key & high_mask) == prefix) atomicAdd(&histogram[(key >> shift) & 0xff], 1);
-        }
-        __syncthreads();
-        if (tid == 0) {
-            int remaining = remaining_shared;
-            int digit     = 255;
-            for (; digit > 0; --digit) {
-                if (histogram[digit] >= remaining) break;
-                remaining -= histogram[digit];
-            }
-            prefix_shared    = prefix | (static_cast<unsigned>(digit) << shift);
-            remaining_shared = remaining; // how many keys equal to the threshold to keep
-        }
-        __syncthreads();
+    if (part >= parts) return;
+    int* row         = candidates + static_cast<std::int64_t>(t) * gridDim.x * kTopBlocks;
+    int* mine        = row + part * kTopBlocks;
+    const int lo     = part * kPartBlocks;
+    const int length = min(blocks - lo, kPartBlocks);
+    if (length <= kTopBlocks) {
+        for (int i = tid; i < length; i += kThreads) mine[i] = lo + i;
+    } else {
+        const auto key_at = [keys, lo](int i, bool& valid) {
+            valid = true;
+            return keys[lo + i];
+        };
+        unsigned threshold = 0;
+        int keep_equal     = 0;
+        radix_select_threshold<kThreads>(key_at, length, kTopBlocks, storage, threshold,
+                                         keep_equal);
+        (void)radix_select_compact<kThreads>(key_at, length, threshold, keep_equal, storage,
+                                             [mine, lo](int i, int slot) { mine[slot] = lo + i; });
     }
-    const unsigned threshold = prefix_shared;
-    const int keep_equal     = remaining_shared;
-
-    // Ordered compaction: every key above the threshold, and the first keep_equal keys equal to
-    // it by block index, written in increasing block order.
-    if (tid == 0) carry = 0;
-    int equal_seen = 0; // equal keys before this chunk (uniform across the CTA)
+    // Every thread's candidates before thread 0's release; its acquire before every thread's reads.
     __syncthreads();
-    for (int base = 0; base < blocks; base += kThreads) {
-        const int b         = base + tid;
-        const unsigned key  = b < blocks ? keys[b] : 0u;
-        const int is_equal  = b < blocks && key == threshold;
-        int equal_rank      = 0, equal_total = 0;
-        Scan(scan_storage).ExclusiveSum(is_equal, equal_rank, equal_total);
-        __syncthreads();
-        const int take = b < blocks && (key > threshold || (is_equal && equal_seen + equal_rank < keep_equal));
-        int slot = 0, taken = 0;
-        Scan(scan_storage).ExclusiveSum(take, slot, taken);
-        if (take) out[carry + slot] = b;
-        __syncthreads();
-        if (tid == 0) carry += taken;
-        equal_seen += equal_total;
-        __syncthreads();
+    if (tid == 0) {
+        cuda::atomic_ref<unsigned int, cuda::thread_scope_device> finished(done[t]);
+        last = finished.fetch_add(1u, cuda::memory_order_acq_rel) + 1u == unsigned(parts);
     }
-    if (tid == 0) counts[t] = carry;
+    __syncthreads();
+    if (!last) return;
+    // Every part but the last holds 512 candidates (4,096 > 512 blocks each).
+    const int total =
+        (parts - 1) * kTopBlocks + min(blocks - (parts - 1) * kPartBlocks, kTopBlocks);
+    const auto key_at = [keys, row](int i, bool& valid) {
+        valid = true;
+        return keys[__ldcg(row + i)];
+    };
+    unsigned threshold = 0;
+    int keep_equal     = 0;
+    radix_select_threshold<kThreads>(key_at, total, kTopBlocks, storage, threshold, keep_equal);
+    const int taken = radix_select_compact<kThreads>(
+        key_at, total, threshold, keep_equal, storage,
+        [out, row](int i, int slot) { out[slot] = __ldcg(row + i); });
+    if (tid == 0) counts[t] = taken;
 }
 
 void require(bool condition, const char* message) {
@@ -684,6 +765,34 @@ ScoreRoute score_route(std::int32_t tokens, std::int32_t capacity) {
                                                               : ScoreRoute::Narrow;
 }
 
+// Whether `tokens` queries over `capacity` blocks select split: a few queries (the scalar route's,
+// on any device) whose rows may pass 4,096 blocks. The grid is sized by the capacity; a query that
+// sees fewer blocks runs in its first CTA.
+bool split_selection(std::int32_t tokens, std::int32_t capacity) {
+    return tokens < kTileMinTokens && capacity > kPartBlocks;
+}
+
+int select_parts(std::int32_t capacity) { return (capacity + kPartBlocks - 1) / kPartBlocks; }
+
+// The queries whose keys over `capacity` blocks fit `key_bytes` (every query when 0).
+std::int64_t select_fit(std::int32_t capacity, std::size_t key_bytes) {
+    if (key_bytes == 0) { return std::numeric_limits<std::int32_t>::max(); }
+    return static_cast<std::int64_t>(key_bytes / (static_cast<std::size_t>(capacity) * 4));
+}
+
+// How many of a call's `tokens` queries one pass scores.
+std::int32_t select_span(std::int32_t tokens, std::int32_t capacity, std::size_t key_bytes) {
+    const std::int64_t fit = select_fit(capacity, key_bytes);
+    if (tokens <= fit) { return tokens; }
+    const std::int64_t span = std::max<std::int64_t>(kSelectSpan, fit / kSelectSpan * kSelectSpan);
+    return static_cast<std::int32_t>(std::min<std::int64_t>(tokens, span));
+}
+
+// The position of a span's first query, for the kernels that read a call's first position.
+__global__ void qsa_span_position_kernel(const int* first, int offset, int* position) {
+    *position = *first + offset;
+}
+
 QsaRope make_rope(const RopeYarn& yarn) {
     require(!(yarn.interpolation_factor > 1.0F), "linear position interpolation is not supported");
     QsaRope rope{};
@@ -697,6 +806,27 @@ QsaRope make_rope(const RopeYarn& yarn) {
     return rope;
 }
 
+void require_tail(const Tensor& tail) {
+    require(tail.dtype == DType::FP32 && tail.is_contiguous() && tail.data != nullptr &&
+                tail.ne[0] == kHeadDim && tail.ne[1] == kBlock - 1,
+            "tail must be contiguous FP32 [128, 3]");
+}
+
+// A call of `tokens` positions completes at most tokens / 4 + 1 blocks, wherever it starts.
+void launch_pool(const Tensor& projection, const int* first, const Tensor& key_norm, float eps,
+                 bool unit_offset, const RopeYarn& yarn, const Tensor& tail, float* next,
+                 Tensor& pooled, cudaStream_t stream) {
+    const QsaRope rope        = make_rope(yarn);
+    const std::int32_t tokens = projection.ne[1];
+    pdl::launch_arch(static_cast<unsigned>(tokens / kBlock + 1), kHeadDim, 0, stream,
+                     rope.scaled ? qsa_pool_kernel<true> : qsa_pool_kernel<false>,
+                     static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
+                     direct_weight(key_norm), eps, unit_offset,
+                     static_cast<const float*>(tail.data), next, pooled.ne[1],
+                     static_cast<float*>(pooled.data), rope);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace
 
 void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
@@ -707,38 +837,89 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
     require_norm(weights.key_norm, "key_norm must be BF16 or FP32 [128]");
     require(eps > 0.0f, "eps must be positive");
     require_pooled(pooled);
-    require(tail.dtype == DType::FP32 && tail.is_contiguous() && tail.data != nullptr &&
-                tail.ne[0] == kHeadDim && tail.ne[1] == kBlock - 1,
-            "tail must be contiguous FP32 [128, 3]");
-    const QsaRope rope        = make_rope(yarn);
+    require_tail(tail);
     const std::int32_t tokens = projection.ne[1];
-    // A call of `tokens` positions completes at most tokens / 4 + 1 blocks, wherever it starts.
-    auto* const pool_kernel = rope.scaled ? qsa_pool_kernel<true> : qsa_pool_kernel<false>;
-    pool_kernel<<<tokens / kBlock + 1, kHeadDim, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
-        direct_weight(*weights.key_norm), eps, weights.unit_offset,
-        static_cast<const float*>(tail.data), pooled.ne[1], static_cast<float*>(pooled.data), rope);
-    CUDA_CHECK(cudaGetLastError());
-    qsa_tail_kernel<<<1, kHeadDim, 0, stream>>>(static_cast<const __nv_bfloat16*>(projection.data),
-                                                first, tokens, static_cast<float*>(tail.data));
+    // A call of one CTA moves the tail too.
+    const bool fused = tokens < kBlock;
+    launch_pool(projection, first, *weights.key_norm, eps, weights.unit_offset, yarn, tail,
+                fused ? static_cast<float*>(tail.data) : nullptr, pooled, stream);
+    if (fused) { return; }
+    pdl::launch_arch(1, kHeadDim, 0, stream, qsa_tail_kernel,
+                     static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
+                     static_cast<float*>(tail.data));
     CUDA_CHECK(cudaGetLastError());
 }
 
-std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t capacity) {
-    require(tokens > 0 && capacity > 0, "tokens and capacity must be positive");
-    WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::I32, {capacity, tokens});
-    // The prepared queries of a tiled route, on any device (kTensorMinTokens > kTileMinTokens).
-    if (tokens >= kTileMinTokens && capacity > kTopBlocks) {
-        (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
+void qsa_indexer_pool(const Tensor& projection, const Tensor& first_position,
+                      const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
+                      const Tensor& tail, Tensor& pooled, cudaStream_t stream) {
+    require_projection(projection);
+    const int* first = require_position(first_position);
+    require_norm(weights.key_norm, "key_norm must be BF16 or FP32 [128]");
+    require(eps > 0.0f, "eps must be positive");
+    require_pooled(pooled);
+    require_tail(tail);
+    launch_pool(projection, first, *weights.key_norm, eps, weights.unit_offset, yarn, tail, nullptr,
+                pooled, stream);
+}
+
+void qsa_indexer_advance(std::span<const QsaTailAdvance> indexers, const Tensor& first_position,
+                         std::int32_t tokens, const Tensor* kept, cudaStream_t stream) {
+    const int* first = require_position(first_position);
+    require(tokens > 0, "tokens must be positive");
+    const int* count = kept != nullptr ? require_position(*kept) : nullptr;
+    for (std::size_t at = 0; at < indexers.size(); at += kAdvanceRows) {
+        const std::size_t n = std::min<std::size_t>(kAdvanceRows, indexers.size() - at);
+        QsaAdvanceRows rows{};
+        for (std::size_t i = 0; i < n; ++i) {
+            const QsaTailAdvance& row = indexers[at + i];
+            require(row.projection != nullptr && row.from != nullptr && row.to != nullptr,
+                    "an indexer to advance needs its projection and tails");
+            rows.projection[i] = static_cast<const __nv_bfloat16*>(row.projection);
+            rows.from[i]       = static_cast<const float*>(row.from);
+            rows.to[i]         = static_cast<float*>(row.to);
+            rows.shift[i]      = row.shift;
+        }
+        pdl::launch_arch(static_cast<unsigned>(n), kHeadDim, 0, stream, qsa_advance_kernel, rows,
+                         first, count, tokens);
+        CUDA_CHECK(cudaGetLastError());
     }
-    return layout.peak_bytes(1);
+}
+
+std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t capacity,
+                                               std::size_t key_bytes) {
+    require(tokens > 0 && capacity > 0, "tokens and capacity must be positive");
+    // The most queries a call of at most `tokens` scores at once: a call that fits, or the span of
+    // one that does not.
+    const std::int32_t longest = select_span(tokens, capacity, key_bytes);
+    const std::int32_t whole   = static_cast<std::int32_t>(
+        std::min<std::int64_t>(tokens, select_fit(capacity, key_bytes)));
+    const std::int32_t span = std::max(whole, longest);
+    const bool spans        = longest < tokens;
+    const auto layout_bytes = [capacity, spans](std::int32_t n) {
+        WorkspaceLayoutBuilder layout;
+        // A span's first position.
+        if (spans) { (void)layout.alloc(DType::I32, {1}); }
+        (void)layout.alloc(DType::I32, {capacity, n});
+        // The prepared queries of a tiled route, on any device (kTensorMinTokens > kTileMinTokens).
+        if (n >= kTileMinTokens && capacity > kTopBlocks) {
+            (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, n});
+        }
+        // A split selection's candidates and finished parts.
+        if (split_selection(n, capacity)) {
+            (void)layout.alloc(DType::I32, {kTopBlocks * select_parts(capacity), n});
+            (void)layout.alloc(DType::I32, {n});
+        }
+        return layout.peak_bytes(1);
+    };
+    // A split call or a last span of fewer queries may need more than `span`.
+    return std::max(layout_bytes(span), layout_bytes(std::min(span, kTileMinTokens - 1)));
 }
 
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream) {
+                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -756,7 +937,32 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
     // The tiles' blocks run along the grid's y dimension, at most 65,535 tiles of 64.
     require(capacity <= 65535 * kTileBlocks, "pooled capacity must be at most 4,194,240 blocks");
     auto scope                  = workspace.scope();
+    const std::int32_t span     = select_span(tokens, capacity, key_bytes);
+    if (span < tokens) {
+        Tensor position = workspace.alloc(DType::I32, {1});
+        for (std::int32_t begin = 0; begin < tokens; begin += span) {
+            const std::int32_t count = std::min(span, tokens - begin);
+            qsa_span_position_kernel<<<1, 1, 0, stream>>>(first, begin,
+                                                          static_cast<int*>(position.data));
+            CUDA_CHECK(cudaGetLastError());
+            const Tensor span_projection(static_cast<__nv_bfloat16*>(projection.data) +
+                                             std::size_t(begin) * kProjection,
+                                         DType::BF16, {kProjection, count});
+            Tensor span_selected(static_cast<int*>(selected.data) + std::size_t(begin) * kTopBlocks,
+                                 DType::I32, {kTopBlocks, count});
+            Tensor span_counts(static_cast<int*>(counts.data) + begin, DType::I32, {count});
+            qsa_indexer_select(span_projection, position, weights, eps, yarn, pooled, workspace,
+                               span_selected, span_counts, stream, key_bytes);
+        }
+        return;
+    }
     Tensor keys                 = workspace.alloc(DType::I32, {capacity, tokens});
+    const bool split            = split_selection(tokens, capacity);
+    Tensor candidates, done;
+    if (split) {
+        candidates = workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
+        done       = workspace.alloc(DType::I32, {tokens});
+    }
     if (capacity > kTopBlocks) {
         const ScoreRoute route = score_route(tokens, capacity);
         if (route == ScoreRoute::Scalar) {
@@ -764,11 +970,12 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                             static_cast<unsigned>(tokens));
             auto* const score_kernel =
                 rope.scaled ? qsa_score_kernel<true> : qsa_score_kernel<false>;
-            score_kernel<<<grid, kThreads, 0, stream>>>(
+            pdl::launch_arch(
+                grid, kThreads, 0, stream, score_kernel,
                 static_cast<const __nv_bfloat16*>(projection.data), first,
                 direct_weight(*weights.query_norm), eps, weights.unit_offset,
                 static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), capacity,
-                rope);
+                rope, split ? static_cast<unsigned*>(done.data) : static_cast<unsigned*>(nullptr));
         } else {
             Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
             auto* const query_kernel =
@@ -793,9 +1000,18 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
         }
         CUDA_CHECK(cudaGetLastError());
     }
-    qsa_select_kernel<<<tokens, kThreads, 0, stream>>>(
-        first, static_cast<const unsigned*>(keys.data), capacity, static_cast<int*>(selected.data),
-        static_cast<int*>(counts.data));
+    if (split) {
+        const dim3 grid(static_cast<unsigned>(select_parts(capacity)),
+                        static_cast<unsigned>(tokens));
+        pdl::launch_arch(grid, kThreads, 0, stream, qsa_split_select_kernel, first,
+                         static_cast<const unsigned*>(keys.data), capacity,
+                         static_cast<int*>(candidates.data), static_cast<unsigned*>(done.data),
+                         static_cast<int*>(selected.data), static_cast<int*>(counts.data));
+    } else {
+        pdl::launch_arch(static_cast<unsigned>(tokens), kThreads, 0, stream, qsa_select_kernel,
+                         first, static_cast<const unsigned*>(keys.data), capacity,
+                         static_cast<int*>(selected.data), static_cast<int*>(counts.data));
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

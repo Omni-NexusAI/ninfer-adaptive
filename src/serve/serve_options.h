@@ -56,8 +56,14 @@ struct ServeOptions {
     std::uint32_t max_context          = 8192;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(8192);
     std::optional<std::size_t> kv_headroom_mib;
+    KvHostTier kv_host_tier;           // --kv-host-mib
     std::uint32_t max_concurrency      = 1;
+    // --max-concurrency auto: max_concurrency is the most requests, and the Engine lowers it to
+    // the most that fit (EngineOptions::max_concurrency_auto).
+    bool max_concurrency_auto          = false;
+    // Default max(16, max_concurrency) unless --max-pending-requests gives it.
     std::uint32_t max_pending_requests = 16;
+    bool max_pending_requests_given    = false;
     // Admission waits behind the active set, so the deadline has to cover the generation
     // time of the requests ahead in the FIFO. One 1K-token response already runs past 15 s
     // at C1 on an RTX 3090, and a 6.5K-token one past 100 s; a 30 s deadline expired those
@@ -66,6 +72,8 @@ struct ServeOptions {
     std::uint32_t prefill_chunk        = 0; // 0: the Engine's automatic chunk
     std::uint32_t decode_rounds_per_prefill = 0;
     std::uint32_t prefill_stall_budget_ms   = 0;
+    // `--prefill-stall-budget-ms round`; unset follows the request count (EngineOptions).
+    std::optional<bool> prefill_stall_round_budget;
     bool fast_prefill_kernel           = false;
     std::filesystem::path context_cost_presets;
     std::string device_profile = "auto";
@@ -91,6 +99,7 @@ struct ServeOptions {
     // The relative size of each device's tensor-parallel share. Empty lets the engine choose.
     std::vector<double> tensor_split;
     TensorAttention tensor_attention = TensorAttention::Heads;
+    ExpertPlacement expert_placement = ExpertPlacement::Contiguous;
     TensorParallelTransport tensor_parallel_transport = TensorParallelTransport::Auto;
     TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
     bool invariant_attention         = false;
@@ -106,6 +115,8 @@ struct ServeOptions {
     std::uint32_t draft_window = 0, cold_experts = 0;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
+    LoopKvCache loop_kv                    = LoopKvCache::PerPass; // Inkling 2: --loop-kv
+    LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-omega, --loop-cd-ref
     SpeculativeOptions speculative;
     bool ngram_native_sessions = false;
     ContextCacheOptions context_cache;
@@ -120,13 +131,13 @@ struct ServeOptions {
     bool enable_vision      = false;
     VisionResidency vision_residency       = VisionResidency::Resident;
     std::uint32_t vision_max_merged_tokens = 16384;
-    bool use_cuda_graph     = true;
+    CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4         = false;
     bool lm_head_q6         = false;
     bool embedding_q4       = false;
     bool embedding_q6       = false;
-    EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
+    EmbeddingResidency embedding_residency = EmbeddingResidency::Auto;
     bool mtp_experts_q4     = false;
     bool gdn_state_fp16     = false;
     bool rope_yarn          = false;
@@ -147,6 +158,11 @@ struct ServeOptions {
     // zero keeps it loaded. Both modes.
     std::uint32_t sleep_idle_seconds  = 0;
     std::uint32_t unload_idle_seconds = 0;
+    // Router: seconds a request waits for room before the least recently used busy model stops
+    // taking requests and makes way once its own are done (zero: never), and the seconds a model
+    // stays loaded before it may be made to.
+    std::uint32_t models_switch_seconds = 30;
+    std::uint32_t models_hold_seconds   = 60;
     // The option layers after the artifact path (configuration files, then the command line),
     // router options removed: what router mode starts each model with.
     std::vector<product::ArgumentLayer> model_layers;
@@ -225,6 +241,9 @@ struct ServeOptions {
     // --unconstrained-response-format: without structured_output, generate a JSON or JSON Schema
     // request unconstrained instead of refusing it, for clients that always send a format.
     bool unconstrained_response_format = false;
+    // --no-structured-output-instruction: a request with a response format keeps its messages as
+    // sent, without the leading format instruction; the token grammar alone enforces the format.
+    bool structured_output_instruction = true;
     // --assistant-prefill: a Chat Completions request whose last message is the assistant's
     // continues that message in place, as /v1/messages always does.
     bool assistant_prefill = false;

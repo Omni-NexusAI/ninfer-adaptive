@@ -7,6 +7,7 @@
 #include "models/qwen3_5/frontend/deepseek_output.h"
 #include "models/qwen3_5/frontend/flint_output.h"
 #include "models/qwen3_5/frontend/gemma_output.h"
+#include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/processor.h"
@@ -17,6 +18,7 @@
 #include "models/qwen3_5/frontend/ngram_sources.h"
 #include "models/qwen3_5/program/prefix/block_keys.h"
 #include "text/unicode.h"
+#include "text/bad_words.h"
 #include "text/structured_output.h"
 #include <mutex>
 
@@ -52,8 +54,8 @@ constexpr std::string_view kThinkingControl =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
     "thinking directly now.\n</think>\n\n";
 static_assert(kThinkingControl.ends_with(fi::kCanonicalReasoningCloseSerialization));
-// The early-close guidance of DeepSeek-V4.1, Flint and Gemma 4, which each one's close marker
-// follows (</think>, </think> and <channel|>).
+// The early-close guidance of DeepSeek-V4.1, Flint, Gemma 4 and Qwen4's compact layout, which
+// each one's close marker follows (</think>, </think>, <channel|> and </think>).
 constexpr std::string_view kDeepSeekThinkingGuidance =
     "\n\nConsidering the limited time by the user, I have to give the solution based on the "
     "thinking directly now.";
@@ -949,6 +951,13 @@ model_close_control(const FrontendOptions& options, const fi::Tokenizer& tokeniz
     return std::make_shared<const std::vector<TokenId>>(std::move(encoded));
 }
 
+// The post-thinking preset of every model: its thinking preset with temperature 0.2.
+ModelSamplingDefaults with_post_thinking(ModelSamplingDefaults sampling) {
+    sampling.post_thinking             = sampling.thinking;
+    sampling.post_thinking.temperature = 0.2F;
+    return sampling;
+}
+
 } // namespace
 
 ModelSamplingDefaults default_sampling(Architecture architecture) {
@@ -961,48 +970,54 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
                                   .min_p             = 0.0F,
                                   .presence_penalty  = 0.0F,
                                   .frequency_penalty = 0.0F};
-        sampling.non_thinking  = sampling.thinking;
-        sampling.post_thinking = sampling.thinking;
-        return sampling;
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
     }
     if (architecture == Architecture::Inkling2) {
         // Inkling 2's generation_config.json (temperature 1.0, no truncation), thinking or not,
-        // with top_k held at the 20 candidates the sampler keeps.
+        // with top_k held at the 64 candidates the sampler keeps.
         sampling.thinking      = {.temperature       = 1.0F,
-                                  .top_k             = 20,
+                                  .top_k             = kSamplingTopKCap,
                                   .top_p             = 1.0F,
                                   .min_p             = 0.0F,
                                   .presence_penalty  = 0.0F,
                                   .frequency_penalty = 0.0F};
-        sampling.non_thinking  = sampling.thinking;
-        sampling.post_thinking = sampling.thinking;
-        return sampling;
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
+    }
+    if (architecture == Architecture::Hy4Flash) {
+        // Hy4-Flash's generation_config.json (temperature 0.9, top_p 1.0, top_k -1).
+        sampling.thinking      = {.temperature       = 0.9F,
+                                  .top_k             = kSamplingTopKCap,
+                                  .top_p             = 1.0F,
+                                  .min_p             = 0.0F,
+                                  .presence_penalty  = 0.0F,
+                                  .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
     }
     if (architecture == Architecture::DeepSeekV41) {
         // DeepSeek-V4.1's recommended sampling (temperature 1.0, top_p 1.0), thinking or not,
-        // with top_k held at the 20 candidates the sampler keeps.
+        // with top_k held at the 64 candidates the sampler keeps.
         sampling.thinking      = {.temperature       = 1.0F,
-                                  .top_k             = 20,
+                                  .top_k             = kSamplingTopKCap,
                                   .top_p             = 1.0F,
                                   .min_p             = 0.0F,
                                   .presence_penalty  = 0.0F,
                                   .frequency_penalty = 0.0F};
-        sampling.non_thinking  = sampling.thinking;
-        sampling.post_thinking = sampling.thinking;
-        return sampling;
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
     }
     if (architecture == Architecture::Gemma4) {
-        // generation_config.json of the Gemma 4 releases (top_k 64), thinking or not, with
-        // top_k held at the 20 candidates the sampler keeps.
+        // generation_config.json of the Gemma 4 releases, thinking or not.
         sampling.thinking      = {.temperature       = 1.0F,
-                                  .top_k             = 20,
+                                  .top_k             = 64,
                                   .top_p             = 0.95F,
                                   .min_p             = 0.0F,
                                   .presence_penalty  = 0.0F,
                                   .frequency_penalty = 0.0F};
-        sampling.non_thinking  = sampling.thinking;
-        sampling.post_thinking = sampling.thinking;
-        return sampling;
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
     }
     sampling.thinking     = {.temperature      = 1.0F,
                              .top_k            = 20,
@@ -1016,9 +1031,7 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
                              .min_p             = 0.0F,
                              .presence_penalty  = 1.5F,
                              .frequency_penalty = 0.0F};
-    sampling.post_thinking             = sampling.thinking;
-    sampling.post_thinking.temperature = 0.2F;
-    return sampling;
+    return with_post_thinking(sampling);
 }
 
 class Frontend::Impl {
@@ -1029,18 +1042,21 @@ public:
                                     options.architecture != Architecture::Gemma4 &&
                                         options.architecture != Architecture::Flint &&
                                         options.architecture != Architecture::DeepSeekV41 &&
-                                        options.architecture != Architecture::Inkling2)),
+                                        options.architecture != Architecture::Inkling2 &&
+                                        options.architecture != Architecture::Hy4Flash)),
           tokenizer(resources.tokenizer),
           processor(!options.vision_enabled                             ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Gemma4      ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::DeepSeekV41 ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Inkling2    ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
           automatic_long_anchors(options.automatic_long_anchors),
           long_anchor_min_spacing_tokens(options.long_anchor_min_spacing_tokens),
           progress_anchor_tokens(options.progress_anchor_tokens),
-          grafts(std::move(options.grafts)), steering(std::move(options.steering)) {
+          grafts(std::move(options.grafts)), steering(std::move(options.steering)),
+          loop_cd(options.loop_cd) {
         if (progress_anchor_tokens != 0 && progress_anchor_tokens < kMinimumProgressAnchorTokens) {
             throw std::invalid_argument("progress anchors need a stride of at least " +
                                         std::to_string(kMinimumProgressAnchorTokens) + " tokens");
@@ -1074,8 +1090,10 @@ public:
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
-        const std::uint64_t vision_tokens =
-            std::min<std::uint64_t>(options.max_context, kMaximumPromptVisionTokens);
+        // A prompt's media count against its context and the live-byte account only: their merged
+        // tokens are prompt tokens, and their prepared patches, all referenced until the request's
+        // tower has run, take at most the live-byte capacity, which holds at least one item.
+        const std::uint64_t vision_tokens = options.max_context;
         // Raw patches per soft token and values per patch: Gemma 4 pools 3 x 3 patches of
         // 3 x 16 x 16, DeepSeek-V4.1 merges 3 x 3 of 3 x 14 x 14, Inkling 2 2 x 2 of 3 x 20 x 20,
         // Qwen 2 x 2 of 2 x 3 x 16 x 16.
@@ -1092,15 +1110,21 @@ public:
         processor.max_vision_tokens = vision_tokens;
         processor.max_raw_patches   = vision_tokens * patches_per_token;
         if (vision_enabled) {
-            const std::uint64_t minimum_live =
-                processor.max_raw_patches * patch_features * sizeof(std::uint16_t);
-            if (minimum_live > options.media_live_bytes) {
+            processor.max_patch_bytes = options.media_live_bytes;
+            const std::uint64_t token_bytes =
+                patches_per_token * patch_features * sizeof(std::uint16_t);
+            const std::uint64_t item_tokens =
+                std::min<std::uint64_t>(vision_tokens, kMaximumVisionItemTokens);
+            if (item_tokens * token_bytes > options.media_live_bytes) {
                 throw std::invalid_argument(
-                    "media live-byte capacity cannot hold the maximum supported Vision prompt");
+                    "the media live-byte capacity (--media-live-mib) cannot hold one Vision item "
+                    "of " + std::to_string(item_tokens) + " merged tokens (" +
+                    std::to_string((item_tokens * token_bytes + (1ULL << 20) - 1) >> 20) +
+                    " MiB)");
             }
             media_cache = std::make_shared<fi::MediaPreprocessCache>(
                 options.media_cache_bytes, options.media_live_bytes,
-                options.media_preprocess_threads, static_cast<std::size_t>(minimum_live));
+                options.media_preprocess_threads);
         }
         if (!tokenizer || resources.public_token_count != tokenizer->vocab_size()) {
             throw std::invalid_argument(
@@ -1179,6 +1203,15 @@ public:
                 std::make_shared<const std::vector<TokenId>>(std::move(encoded));
             return;
         }
+        if (options.architecture == Architecture::Hy4Flash) {
+            hy4 = std::make_shared<const fi::Hy4Markers>(fi::Hy4Markers::from(*tokenizer));
+            if (hy4->think_close < 0) {
+                throw std::invalid_argument("Hy4-Flash's tokenizer lacks its </think:opensource> marker");
+            }
+            thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
+                                                          fi::kHy4ThinkClose, hy4->think_close);
+            return;
+        }
         if (options.architecture == Architecture::DeepSeekV41) {
             // DeepSeek-V4.1's prompt opens its reasoning as Qwen's does, and its tool calls are
             // DSML. A reached thinking budget closes the reasoning with Qwen's guidance (or
@@ -1192,6 +1225,41 @@ public:
                                                           kThinkClose, deepseek->think_close);
             return;
         }
+        if (chat_template.reasoning_layout() == fi::ReasoningLayout::Compact) {
+            // Qwen4's template writes the answer right after </think>, so the model's </think>
+            // token closes its reasoning whatever follows it, as DeepSeek's does. A reached
+            // thinking budget closes it with the guidance (or --thinking-budget-message) and
+            // that token, as the template writes a closed block.
+            const std::vector<TokenId> close = tokenizer->encode(std::string(kThinkClose));
+            if (close.size() != 1) {
+                throw std::invalid_argument("a chat template that writes </think> right before "
+                                            "the answer needs </think> as one token");
+            }
+            compact_close           = close.front();
+            thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
+                                                          kThinkClose, *compact_close);
+        } else {
+            thinking_control_tokens = spaced_close_control(options);
+        }
+        for (const PromptGraft& graft : grafts) {
+            const std::uint32_t slots = graft_context_slots(graft);
+            if (slots == 0 || slots >= options.max_context) {
+                throw std::invalid_argument("graft '" + graft.name +
+                                            "' leaves no room for a prompt within max_context");
+            }
+            for (const TokenId token : graft.tokens) {
+                if (!tokenizer->is_valid_token(token)) {
+                    throw std::invalid_argument("graft '" + graft.name +
+                                                "' contains a token outside the vocabulary");
+                }
+            }
+        }
+    }
+
+    // Qwen3.5's control suffix: the guidance (or --thinking-budget-message) and the canonical
+    // close serialization, `\n</think>\n\n`, as the template writes a closed block.
+    [[nodiscard]] std::shared_ptr<const std::vector<TokenId>>
+    spaced_close_control(const FrontendOptions& options) const {
         std::string control_suffix(kThinkingControl);
         const char* control_name = "canonical thinking control suffix";
         if (!options.thinking_budget_message.empty()) {
@@ -1221,20 +1289,7 @@ public:
                                             " contains a default terminal token");
             }
         }
-        thinking_control_tokens = std::make_shared<const std::vector<TokenId>>(std::move(encoded));
-        for (const PromptGraft& graft : grafts) {
-            const std::uint32_t slots = graft_context_slots(graft);
-            if (slots == 0 || slots >= options.max_context) {
-                throw std::invalid_argument("graft '" + graft.name +
-                                            "' leaves no room for a prompt within max_context");
-            }
-            for (const TokenId token : graft.tokens) {
-                if (!tokenizer->is_valid_token(token)) {
-                    throw std::invalid_argument("graft '" + graft.name +
-                                                "' contains a token outside the vocabulary");
-                }
-            }
-        }
+        return std::make_shared<const std::vector<TokenId>>(std::move(encoded));
     }
 
     // The syntax the model writes its calls in, which a forced call's opener has to match.
@@ -1243,6 +1298,7 @@ public:
                : flint    ? fi::ToolCallSyntax::Flint
                : deepseek ? fi::ToolCallSyntax::DeepSeek
                : inkling  ? fi::ToolCallSyntax::Inkling
+               : hy4      ? fi::ToolCallSyntax::Hy4
                           : fi::ToolCallSyntax::Qwen;
     }
 
@@ -1257,6 +1313,8 @@ public:
 
     mutable std::mutex grammar_mutex;
     mutable std::unique_ptr<text::StructuredCompiler> grammar_compiler;
+    // The tokens as text for banned words (bad_words), made with the first request that bans any.
+    mutable std::unique_ptr<text::BadWordsVocabulary> bad_words_vocabulary;
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     fi::ProcessorOptions processor;
@@ -1268,6 +1326,10 @@ public:
     std::shared_ptr<const fi::FlintMarkers> flint; // the Flint dialect, null for Qwen
     std::shared_ptr<const fi::DeepSeekMarkers> deepseek; // the DeepSeek dialect, null for Qwen
     std::shared_ptr<const fi::InklingMarkers> inkling;   // the Inkling dialect, null for Qwen
+    // Qwen4's </think> token, which closes the reasoning whatever follows it; empty for a template
+    // that writes Qwen3.5's spaced close and for the other dialects.
+    std::optional<TokenId> compact_close;
+    std::shared_ptr<const fi::Hy4Markers> hy4; // the Hy4-Flash dialect, null for Qwen
     bool ngram_sources_enabled = false;
     bool ngram_archive_enabled = false;
     std::vector<TokenId> ngram_think_open, ngram_think_close;
@@ -1282,6 +1344,18 @@ public:
     std::uint32_t progress_anchor_tokens         = 0;
     std::vector<PromptGraft> grafts;
     std::shared_ptr<const Steering> steering;
+    bool loop_cd = false;
+
+    // A chat prompt that does not start in reasoning runs without LoopCD-Hidden; its states differ
+    // from the same tokens' with it, so its cache identity does too. After assign_lora.
+    void assign_loop_cd(PreparedPromptData& prompt) const {
+        if (!loop_cd || prompt.starts_in_reasoning) { return; }
+        prompt.loop_cd_off = true;
+        // An odd constant mixed into the adapter identity (zero without adapters).
+        constexpr std::uint64_t kLoopCdOff = 0x9e3779b97f4a7c15ULL;
+        prompt.lora_key[0] ^= kLoopCdOff;
+        prompt.lora_key[1] ^= kLoopCdOff >> 1;
+    }
 
     // The request's adapter scales and their cache identity; before the prompt's block keys,
     // which carry that identity.
@@ -1314,9 +1388,10 @@ PreparedPrompt& PreparedPrompt::operator=(PreparedPrompt&&) noexcept = default;
 
 PromptSummary PreparedPrompt::summary() const {
     if (data_ == nullptr) { throw std::logic_error("prepared prompt is empty"); }
-    return PromptSummary{.starts_in_reasoning = data_->starts_in_reasoning,
-                         .prompt_tokens       = checked_token_count(data_->token_ids.size()),
-                         .has_media           = data_->has_media()};
+    return PromptSummary{.starts_in_reasoning   = data_->starts_in_reasoning,
+                         .model_opens_reasoning = data_->model_opens_reasoning,
+                         .prompt_tokens         = checked_token_count(data_->token_ids.size()),
+                         .has_media             = data_->has_media()};
 }
 
 PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
@@ -1566,7 +1641,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                 prompt_context);
         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
-        result.starts_in_reasoning = processed.starts_in_reasoning;
+        result.starts_in_reasoning   = processed.starts_in_reasoning;
+        result.model_opens_reasoning = processed.model_opens_reasoning;
+        impl_->assign_loop_cd(result);
         result.token_types         = std::move(processed.token_types);
         result.positions           = std::move(processed.positions);
         result.rope_delta          = processed.rope_delta;
@@ -1599,7 +1676,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         const fi::RenderedChat rendered = impl_->chat_template.render(
             messages, render_options(options, impl_->tool_call_syntax(), rendered_markers),
             control);
-        result.starts_in_reasoning  = rendered.starts_in_reasoning;
+        result.starts_in_reasoning   = rendered.starts_in_reasoning;
+        result.model_opens_reasoning = rendered.model_opens_reasoning;
+        impl_->assign_loop_cd(result);
         const auto tokenize_started = Clock::now();
         fi::EncodedChat encoded     = fi::encode_rendered_chat(
             *impl_->tokenizer, rendered, static_cast<std::size_t>(prompt_context) + 1U);
@@ -1844,6 +1923,79 @@ PreparedPrompt Frontend::append_read_tokens(PreparedPrompt prompt,
     return prompt;
 }
 
+PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
+                                         std::span<const TokenId> generated,
+                                         const NgramArchive::Request* archive) const {
+    if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
+    if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
+    const PreparedPromptData& source = *prompt.data_;
+    const std::size_t previous       = source.token_ids.size();
+    if (previous > impl_->max_context || generated.size() > impl_->max_context - previous) {
+        throw_context_length_exceeded(impl_->max_context);
+    }
+    for (const TokenId token : generated) {
+        if (!impl_->tokenizer->is_valid_token(token)) {
+            throw std::out_of_range("generated token is outside the checkpoint vocabulary");
+        }
+    }
+    auto prepared                 = std::make_unique<PreparedPromptData>();
+    PreparedPromptData& data      = *prepared;
+    const std::size_t count       = previous + generated.size();
+    data.ngram_sources            = source.ngram_sources;
+    data.ngram_boundaries         = source.ngram_boundaries;
+    data.ngram_snapshot           = archive != nullptr ? archive->snapshot() : nullptr;
+    data.token_ids.reserve(count);
+    data.token_ids.assign(source.token_ids.begin(), source.token_ids.end());
+    data.token_ids.insert(data.token_ids.end(), generated.begin(), generated.end());
+    data.token_types = source.token_types;
+    data.token_types.resize(count, 0);
+    // Generated text continues at the media-adjusted cursor on every mRoPE axis.
+    data.positions.resize(count * 3);
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        std::copy_n(source.positions.begin() + static_cast<std::ptrdiff_t>(axis * previous),
+                    previous, data.positions.begin() + static_cast<std::ptrdiff_t>(axis * count));
+        for (std::size_t index = previous; index < count; ++index) {
+            const auto position = static_cast<std::int64_t>(index) + source.rope_delta;
+            if (position < 0 || position > std::numeric_limits<std::int32_t>::max()) {
+                throw std::invalid_argument("generated position exceeds int32 range");
+            }
+            data.positions[axis * count + index] = static_cast<std::int32_t>(position);
+        }
+    }
+    data.rope_delta            = source.rope_delta;
+    data.media_payloads        = source.media_payloads;
+    data.vision_items          = source.vision_items;
+    data.identity              = source.identity;
+    data.context_cache         = source.context_cache;
+    data.tap_hints             = source.tap_hints;
+    data.tool_call_output      = source.tool_call_output;
+    data.starts_in_reasoning   = source.starts_in_reasoning;
+    data.model_opens_reasoning = source.model_opens_reasoning;
+    data.graft_name            = source.graft_name;
+    data.graft_frontier        = source.graft_frontier;
+    data.lora_scales           = source.lora_scales;
+    data.lora_key              = source.lora_key;
+    data.loop_cd_off           = source.loop_cd_off;
+    // A later rewind at or after this one resumes from the end of this prompt.
+    if (!generated.empty() && data.identity.reusable) {
+        const auto frontier = static_cast<std::uint32_t>(count - 1U);
+        data.context_cache.opportunities.push_back(
+            PreparedCacheOpportunity{.kind     = PromptCacheMarkerKind::PrivateLongAnchor,
+                                     .evidence = SharedCandidateEvidence::EngineStructural,
+                                     .frontier = frontier});
+        data.tap_hints.hints.push_back(runtime::prefix_cache::TapHint{
+            .position = frontier, .kind = runtime::prefix_cache::TapHintKind::GenerationOpener});
+    }
+    // A copy without generated tokens shares the source's index build.
+    if (source.ngram_index && generated.empty()) {
+        data.ngram_index = source.ngram_index;
+    } else if (source.ngram_index) {
+        build_ngram_index(data);
+    }
+    detail::prompt_block_keys(data, data.block_hashes, data.block_extras);
+    return PreparedPrompt(std::move(prepared));
+}
+
 std::vector<TokenId> Frontend::tokenize_text(std::string_view text, bool parse_special) const {
     if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
     return impl_->tokenizer->encode(text, {.parse_added_tokens = parse_special});
@@ -1877,7 +2029,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const StopPolicy& caller_stop,
                                             const OutputOptions& output,
                                             const ThinkingControlOptions& thinking,
-                                            const StructuredOutputOptions& structured) const {
+                                            const StructuredOutputOptions& structured,
+                                            std::span<const std::string> bad_words) const {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     std::shared_ptr<text::GrammarState> grammar;
@@ -1956,12 +2109,35 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                                          : fi::tool_call_text_format(*tools),
                                          envelope);
     }
+    std::shared_ptr<const text::BadWordsFilter> filter;
+    if (!bad_words.empty()) {
+        const std::vector<std::string> words = text::normalize_bad_words(bad_words);
+        const text::BadWordsVocabulary* vocabulary = nullptr;
+        {
+            std::lock_guard lock(impl_->grammar_mutex);
+            if (!impl_->bad_words_vocabulary) {
+                // A special token has no text: it separates the text around it.
+                std::vector<std::string> text(impl_->tokenizer->vocab_size());
+                for (std::size_t id = 0; id < text.size(); ++id) {
+                    if (impl_->tokenizer->is_valid_token(static_cast<int>(id)) &&
+                        !impl_->tokenizer->is_special_token(static_cast<int>(id))) {
+                        text[id] = impl_->tokenizer->decode_token_bytes(static_cast<int>(id), false);
+                    }
+                }
+                impl_->bad_words_vocabulary =
+                    std::make_unique<text::BadWordsVocabulary>(std::move(text));
+            }
+            vocabulary = impl_->bad_words_vocabulary.get();
+        }
+        filter  = vocabulary->filter(words);
+        grammar = text::GrammarState::with_bad_words(std::move(grammar), filter);
+    }
     if (output.raw) { policy.publish_stop_token = true; }
     return OutputSession(impl_->tokenizer, std::move(policy), output,
                          prompt.data_->starts_in_reasoning, thinking,
                          impl_->thinking_control_tokens, prompt.data_->tool_call_output,
                          std::move(grammar), impl_->gemma, impl_->flint, impl_->deepseek,
-                         impl_->inkling);
+                         impl_->inkling, std::move(filter), impl_->compact_close, impl_->hy4);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

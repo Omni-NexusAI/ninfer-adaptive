@@ -15,6 +15,11 @@
 namespace ninfer::calibration {
 namespace {
 
+// Every block type of the MoE vector products (ggml_bridge.cu's moe_launcher).
+constexpr std::array<std::string_view, 20> kMoeColumnsFormats = {
+    "q8_0",    "q4_0",   "q5_0",  "q2_0",    "q2_k",  "q3_k",  "q4_k",   "q5_k",   "q6_k",  "iq2_xxs",
+    "iq2_xs",  "iq2_s",  "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4"};
+
 std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     std::vector<RouteCatalogEntry> catalog;
     const bool volta         = tier == ops::DeviceTier::Volta;
@@ -29,15 +34,34 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     add("gguf_moe_vector/q6_k", {"scalar", "cooperative"});
     add("gguf_moe_up/q4_k", {"scalar", "cooperative"});
     add("gguf_moe_up/q6_k", {"scalar", "cooperative"});
+    // The MoE vector products' columns a pass per block type and row form: one against the
+    // requested chunk. Q2_K and IQ2_XS rows have no spread form.
+    for (const std::string_view format : kMoeColumnsFormats) {
+        const std::string base = "gguf_moe_columns/" + std::string(format);
+        if (format != "q2_k" && format != "iq2_xs") { add(base + "/spread", {"one"}); }
+        add(base + "/whole", {"one"});
+    }
     if (!volta && !turing_shapes) {
         // The asynchronous MMQ tile loop per format (ggml_cuda_mmq_async_row_bytes); IQ1_M has
         // the routed-expert matrix kernel only.
         for (const char* format :
-             {"q4_k", "q5_k", "q4_0", "q5_0", "q8_0", "iq4_nl", "q2_0", "iq4_xs"}) {
+             {"q4_k", "q5_k", "q4_0", "q5_0", "q8_0", "iq4_nl", "q2_0", "iq4_xs", "nvfp4"}) {
             add(std::string("gguf_matrix/") + format, {"async"});
             add(std::string("gguf_moe_matrix/") + format, {"async"});
         }
         add("gguf_moe_matrix/iq1_m", {"async"});
+        add("gguf_matrix/ptq1_0", {"async"}); // dense products only
+        // Routed experts over BF16 and MXFP8 rows (ops/moe_experts/dense_rows.h): CUDA cores
+        // against tensor cores per call width in pairs.
+        add("moe_dense_rows/bf16", {"simt", "mma"});
+        add("moe_dense_rows/mxfp8", {"simt", "mma"});
+        // Hyper-connection reads of up to eight tokens on an sm_90+ card, per matrix format and
+        // hidden width: the three narrow launches against the thread-block cluster pair.
+        for (const char* format : {"q8_0", "bf16"}) {
+            for (const char* hidden : {"2048", "2560", "5120"}) {
+                add(std::string("hyper_connection/") + format + "/" + hidden, {"narrow"});
+            }
+        }
     }
 
     if (!volta) {
@@ -48,9 +72,10 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
 
         // Ternary Bonsai 2 projections: the small-T kernel's row and column tiles per shape, and
         // the small-T kernel against the prefill GEMM per width.
-        const std::vector<std::string> t2_small = {"r16c8",   "r16c16", "r32c32",  "r16c8w1",
-                                                   "r16c8s3", "r32c8",  "r32c8k4", "r16c16w1",
-                                                   "r32c16",  "r16c32", "r32c16k8"};
+        const std::vector<std::string> t2_small = {
+            "r16c8",  "r16c16", "r32c32",   "r16c8w1",  "r16c8s3",  "r32c8",  "r32c8k4",
+            "r16c16w1", "r32c16", "r16c32", "r32c16k8", "r32c40", "r32c48", "r32c56",
+            "r32c64", "r32c64w1", "r16c64w1"};
         for (const char* shape : {"4096+12288x5120", "7168+7168x5120", "5120x6144", "34816x5120",
                                   "5120x17408", "248320x5120"}) {
             add(std::string("t2_i8_small/") + shape, t2_small);
@@ -145,11 +170,11 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
                 const int row_tiles = (width * query_heads_per_kv_head + 15) / 16;
                 std::vector<std::string> tiers;
                 if (row_tiles == 1) {
-                    tiers = {"2x4x32",  "4x2x32",  "8x2x32",  "16x1x32",  "2x2x32q",
-                             "4x2x32q", "4x2x32e", "8x2x32e", "16x1x32e", "4x2x32qe"};
+                    tiers = {"4x2x32",  "8x2x32",  "16x1x32",  "2x2x32q", "4x2x32q",
+                             "4x2x32e", "8x2x32e", "16x1x32e", "4x2x32qe"};
                 } else if (row_tiles == 2) {
-                    tiers = {"4x2x32",  "8x2x32",  "16x1x32",  "32x1x32",  "4x2x32q", "8x2x32q",
-                             "4x2x32e", "8x2x32e", "16x1x32e", "4x2x32qe", "8x2x32qe"};
+                    tiers = {"4x2x32",  "8x2x32",  "16x1x32",  "32x1x32",  "4x2x32q",
+                             "8x2x32q", "4x2x32e", "16x1x32e", "4x2x32qe", "8x2x32qe"};
                 } else {
                     tiers = {"6x2x32",   "12x1x32", "12x1x64d", "24x1x32",  "6x2x32q",
                              "12x1x32q", "6x2x32e", "12x1x32e", "6x2x32qe", "12x1x32qe"};

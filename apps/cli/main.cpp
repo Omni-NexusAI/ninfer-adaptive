@@ -4,6 +4,7 @@
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
 #include "product/logging/startup_log.h"
+#include "product/hub/hub.h"
 #include "product/log_colour/log_colour.h"
 #include "product/prompt_input/prompt_input.h"
 #include "product/speculative_options.h"
@@ -226,6 +227,12 @@ void print_generation_summary(const ninfer::GenerationResult& result,
                 std::to_string(static_cast<int>(result.thinking.loop_coverage * 100.0F + 0.5F)) +
                 "% repeated), " + (result.thinking.applied ? "concluded" : "stopped"));
     }
+    if (result.bad_words.rewinds != 0) {
+        print_metric("bad_words rewinds",
+                     std::to_string(result.bad_words.rewinds) + " (" +
+                         std::to_string(result.bad_words.dropped_tokens) + " tokens dropped, " +
+                         format_seconds(result.bad_words.rewind_seconds) + ")");
+    }
     print_metric("model elapsed", format_seconds(model_seconds));
     print_metric("prefill speed", format_rate(static_cast<double>(result.prompt.prompt_tokens),
                                               result.timings.prefill_seconds));
@@ -368,6 +375,14 @@ int main(int argc, char** argv) {
     ninfer::product::StartupLogRenderer startup_log(logging);
 
     try {
+        // OWNER/REPO[:FILE] names an artifact on the Hugging Face Hub, fetched into its cache.
+        cli.artifact_path = ninfer::product::hub::resolve_artifact(
+            cli.artifact_path.string(), [&](const std::string& line) { logger->info("{}", line); });
+        if (!cli.loop_depth.adapter.empty()) {
+            cli.loop_depth.adapter = ninfer::product::hub::resolve_artifact(
+                cli.loop_depth.adapter.string(),
+                [&](const std::string& line) { logger->info("{}", line); });
+        }
         ninfer::PromptInput input =
             cli.messages_path.empty()
                 ? ninfer::product::prompt_from_text(cli.prompt, cli.enable_thinking)
@@ -380,6 +395,7 @@ int main(int argc, char** argv) {
         request.execution.sampling                = cli.sampling;
         request.execution.post_thinking_sampling  = cli.post_thinking_sampling;
         request.execution.structured_output       = cli.structured_output;
+        request.execution.bad_words               = cli.bad_words;
         request.execution.requested_output_tokens = cli.max_new;
         request.execution.thinking.budget         = cli.thinking_budget;
         request.execution.thinking.loop           = cli.reasoning_loop;
@@ -396,6 +412,7 @@ int main(int argc, char** argv) {
         engine_options.tensor_parallel          = cli.tensor_parallel;
         engine_options.tensor_split             = cli.tensor_split;
         engine_options.tensor_attention         = cli.tensor_attention;
+        engine_options.expert_placement         = cli.expert_placement;
         engine_options.tensor_parallel_transport = cli.tensor_parallel_transport;
         engine_options.tensor_parallel_prompt_partials = cli.tensor_parallel_prompt_partials;
         engine_options.invariant_attention      = cli.invariant_attention;
@@ -406,15 +423,18 @@ int main(int argc, char** argv) {
         engine_options.hybrid_experts                = cli.hybrid_experts;
         engine_options.max_context              = cli.max_context;
         engine_options.kv_capacity              = cli.kv_capacity;
+        engine_options.kv_host_tier             = cli.kv_host_tier;
         engine_options.prefill_chunk            = cli.prefill_chunk;
         engine_options.kv_cache                 = cli.kv_cache;
         engine_options.kv_cache_automatic       = cli.kv_cache_automatic;
+        engine_options.loop_kv                  = cli.loop_kv;
+        engine_options.loop_depth               = cli.loop_depth;
         engine_options.speculative              = cli.speculative;
         engine_options.gumbel_sampling          = cli.gumbel_sampling;
         engine_options.enable_vision            = cli.enable_vision;
         engine_options.vision_residency         = cli.vision_residency;
         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
-        engine_options.use_cuda_graph           = cli.use_cuda_graph;
+        engine_options.cuda_graph_mode          = cli.cuda_graph_mode;
         engine_options.gpu_clock_floor_mhz      = cli.gpu_clock_floor_mhz;
         engine_options.lm_head_q4               = cli.lm_head_q4;
         engine_options.lm_head_q6               = cli.lm_head_q6;
@@ -429,8 +449,10 @@ int main(int argc, char** argv) {
         engine_options.rope_yarn_factor         = cli.rope_yarn_factor;
         engine_options.rope_scaling_factor           = cli.rope_scaling_factor;
         engine_options.rope_scaling_original_context = cli.rope_scaling_original_context;
+        // Banned words ride on the structured-output masks.
         engine_options.structured_output =
-            cli.structured_output.kind != ninfer::StructuredOutputKind::None;
+            cli.structured_output.kind != ninfer::StructuredOutputKind::None ||
+            !cli.bad_words.empty();
         engine_options.wddm_evictable_budget    = cli.wddm_evictable_budget;
         engine_options.mlp_a8_decode            = cli.mlp_a8_decode;
         engine_options.prefill_a8               = cli.prefill_a8;

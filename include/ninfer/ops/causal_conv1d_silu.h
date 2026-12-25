@@ -36,9 +36,37 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& con
 // (2048, 2048, 4096) over C = 8192 and (2048, 2048, 6144) over C = 10240; any other profile is
 // rejected. conv_state_in and conv_state_out follow the family rule above: disjoint or exactly the
 // same storage. No destination may overlap another, x, weight, or either state.
+//
+// With `gating`, the call also computes gdn_gating(a, b, A_log, dt_bias, g, beta, a_is_log) under
+// that Op's contract and with its values; the small-T route does so in one more block of its
+// launch, the prefill route by gdn_gating after the convolution. The gates' operands overlap none
+// of the convolution's.
+struct GdnGatingOperands {
+    const Tensor* a       = nullptr;
+    const Tensor* b       = nullptr;
+    const Tensor* A_log   = nullptr;
+    const Tensor* dt_bias = nullptr;
+    Tensor* g             = nullptr;
+    Tensor* beta          = nullptr;
+    bool a_is_log         = true;
+};
+
 void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                               Tensor& conv_state_out, Tensor& out0, Tensor& out1, Tensor& out2,
-                              cudaStream_t stream);
+                              cudaStream_t stream, const GdnGatingOperands* gating = nullptr);
+
+/**
+ * Slot form of the split-output call for B independent sequences of one token each, B = 1..64:
+ * column b of `x` (BF16 [C,B]) is sequence b's token, `conv_states` is contiguous BF16
+ * [C,3,Slots], and `slots` is contiguous device I32 [B] of distinct slots. Column b of every
+ * destination, the gates' column b (a, b, g and beta are [heads,B]; the gates are BF16 a and b and
+ * FP32 g and beta) and slot slots[b] receive the values of causal_conv1d_silu_split called with
+ * column b alone and that slot as both states. The weight is BF16. `conv_states` is the only
+ * persistent state mutated; no operand written overlaps another operand.
+ */
+void causal_conv1d_silu_split_slots(const Tensor& x, const Tensor& weight, Tensor& conv_states,
+                                    const Tensor& slots, Tensor& out0, Tensor& out1, Tensor& out2,
+                                    cudaStream_t stream, const GdnGatingOperands* gating = nullptr);
 
 /**
  * Snapshot form for B independent sequences. `x` and `out` are contiguous BF16 [C,W,B],

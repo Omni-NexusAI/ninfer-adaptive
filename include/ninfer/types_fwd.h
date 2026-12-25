@@ -20,12 +20,18 @@ enum class VisionResidency : std::uint8_t;
 enum class EmbeddingResidency : std::uint8_t;
 enum class ExpertResidency : std::uint8_t;
 enum class ExpertDirect : std::uint8_t;
+enum class CudaGraphMode : std::uint8_t;
 enum class TensorAttention : std::uint8_t;
+enum class ExpertPlacement : std::uint8_t;
 enum class TensorParallelTransport : std::uint8_t;
 enum class TensorParallelPartials : std::uint8_t;
 enum class NgramResidency : std::uint8_t;
 enum class NgramIo : std::uint8_t;
 enum class PrefillTail : std::uint8_t;
+enum class LoopKvCache : std::uint8_t;
+enum class LoopCdReference : std::uint8_t;
+enum class LoopCdMode : std::uint8_t;
+struct LoopDepthOptions;
 
 // ninfer/kv_cache_storage.h
 enum class KvCacheStorage : std::uint8_t;
@@ -39,6 +45,7 @@ struct StartupObserver;
 
 // ninfer/engine_options.h
 struct KvCapacityPolicy;
+struct KvHostTier;
 struct SpeculativeOptions;
 enum class DiagnosticLevel : std::uint8_t;
 struct Diagnostic;
@@ -126,6 +133,7 @@ struct GenerationTimings;
 struct GenerationEngineTiming;
 struct SpeculativeStats;
 struct ThinkingBudgetStats;
+struct BadWordsStats;
 enum class PrefixReusePath : std::uint8_t;
 enum class MaterializationStopReason : std::uint8_t;
 enum class MaterializationSearchPhase : std::uint8_t;

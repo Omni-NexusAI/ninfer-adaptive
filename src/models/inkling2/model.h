@@ -7,14 +7,17 @@
 // pinned host memory or in the artifact's files (ExpertResidency). The frontend resources are
 // Inkling's tokenizer and chat template, which the shared frontend serves in its Inkling dialect.
 // With LoadOptions::vision the vision tower binds, with LoadOptions::dspark the DSpark drafter,
-// with LoadOptions::dspine a standalone DSpine drafter artifact loads beside it.
+// with LoadOptions::dflash2 the DFlash2 drafter, with LoadOptions::dspine a standalone DSpine
+// drafter artifact loads beside it.
 
 #include "artifact/materializer.h"
 #include "core/device.h"
 #include "core/expert_delivery.h"
 #include "core/host_pages.h"
 #include "core/startup.h"
+#include "models/dflash2/drafter.h"
 #include "models/dspine/model.h"
+#include "models/expert_parallel.h"
 #include "models/inkling2/config.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
@@ -125,10 +128,10 @@ enum class VisionPlacement : std::uint8_t {
     Pinned,
 };
 
-// The DSpark drafter: the fusion weights of its feature mixes [layers + 1][taps], the norms, the
-// mask rows' embedding, the Markov embedding [vocab][rank] (BF16), the recurrent head's joint
-// projection [3 rank][2 rank + 2 hidden] and bias, its output [hidden][rank] and bias (FP32), and
-// three blocks.
+// The DSpark drafter: the weights of its feature mixes [layers + 1][taps], the norms, the mask
+// rows' embedding, the recurrent head's Markov embedding [vocab][rank] (BF16), joint projection
+// [3 rank][2 rank + 2 hidden] and bias, and output [vocab][rank] (BF16) with its bias [vocab]
+// (FP32), the release's head folded in, over the unpadded vocabulary; and three blocks.
 struct DSparkLayerWeights {
     WeightId context_norm, attention_norm, ffn_norm;
     WeightId query, key, value, output, context_key, context_value;
@@ -137,8 +140,8 @@ struct DSparkLayerWeights {
 };
 
 struct DSparkWeights {
-    WeightId fuse, context_norm, final_norm, mask_embedding, markov_embed, joint, joint_bias,
-        hidden_out, hidden_out_bias;
+    WeightId mix, context_norm, final_norm, mask_embedding, markov_embed, joint, joint_bias,
+        markov_out, markov_out_bias;
     std::vector<DSparkLayerWeights> layers;
 };
 
@@ -156,11 +159,16 @@ struct LoadOptions {
     // in place over its bus. An artifact whose layers hold their least routed experts first makes
     // these rarely read. Rank 0's share must hold more experts than these.
     std::uint32_t cold_experts = 0;
+    // With expert_split, a routing profile's counts of each layer's experts (one row per stored
+    // layer): each layer's most routed go to rank 0, the next to rank 1, and so on
+    // (models::place_experts). Empty: each rank a run of consecutive experts.
+    std::vector<std::vector<std::uint64_t>> expert_counts;
     // Binds the artifact's `vision` component, which must then exist, in this placement.
     VisionPlacement vision = VisionPlacement::None;
     bool dspark            = false; // bind the artifact's DSpark drafter
+    bool dflash2           = false; // bind the artifact's DFlash2 drafter on rank 0
     // Loads the standalone DSpine drafter artifact at this path (--spec dspine --draft-model) on
-    // rank 0; empty for none. It excludes the DSpark drafter.
+    // rank 0; empty for none. One drafter at most.
     std::filesystem::path dspine;
 };
 
@@ -174,9 +182,13 @@ public:
     [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] ExpertResidency expert_residency() const noexcept { return expert_residency_; }
     // Expert parallelism: whether the routed experts are divided over the ranks, and the experts
-    // [first, second) rank `rank` holds.
-    [[nodiscard]] bool expert_parallel() const noexcept { return !expert_split_.empty(); }
-    [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> expert_range(std::size_t rank) const;
+    // (ascending ids) rank `rank` holds of stored layer `layer`.
+    [[nodiscard]] bool expert_parallel() const noexcept { return !expert_owners_.empty(); }
+    [[nodiscard]] std::span<const std::uint32_t> experts_held(std::size_t layer,
+                                                              std::size_t rank) const {
+        return expert_owners_.at(layer).at(rank);
+    }
+    [[nodiscard]] const ExpertOwners& expert_owners() const noexcept { return expert_owners_; }
     [[nodiscard]] const ColdBank* cold_bank(std::uint32_t layer) const {
         return cold_banks_.empty() ? nullptr : &cold_banks_.at(layer);
     }
@@ -215,6 +227,13 @@ public:
         return dspark_config_;
     }
     [[nodiscard]] const std::optional<DSparkWeights>& dspark() const noexcept { return dspark_; }
+    // The DFlash2 drafter's config and device operands (LoadOptions::dflash2).
+    [[nodiscard]] const std::optional<dflash2::Config>& dflash2_config() const noexcept {
+        return dflash2_config_;
+    }
+    [[nodiscard]] const std::optional<dflash2::Operands>& dflash2() const noexcept {
+        return dflash2_;
+    }
     [[nodiscard]] const dspine::Model* dspine() const noexcept { return dspine_.get(); }
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
@@ -238,7 +257,7 @@ private:
     FrontendResources resources_;
     InstanceInfo info_;
     ExpertResidency expert_residency_ = ExpertResidency::Device;
-    std::vector<double> expert_split_;
+    ExpertOwners expert_owners_;
     std::vector<ExpertBanks> expert_banks_;
     std::unique_ptr<HostPages> cold_;
     std::vector<ColdBank> cold_banks_;
@@ -248,14 +267,17 @@ private:
     VisionPlacement vision_placement_ = VisionPlacement::None;
     std::optional<DSparkConfig> dspark_config_;
     std::optional<DSparkWeights> dspark_;
+    std::optional<dflash2::Config> dflash2_config_;
+    std::optional<dflash2::Operands> dflash2_;
     std::unique_ptr<dspine::Model> dspine_;
 };
 
-// Whether the artifact's text component is Inkling 2, and whether it carries the vision tower and
-// the DSpark drafter.
+// Whether the artifact's text component is Inkling 2, and whether it carries the vision tower, the
+// DSpark drafter and the DFlash2 drafter.
 [[nodiscard]] bool is_inkling2(const artifact::Reader& reader);
 [[nodiscard]] bool has_vision(const artifact::Reader& reader);
 [[nodiscard]] bool has_dspark(const artifact::Reader& reader);
+[[nodiscard]] bool has_dflash2(const artifact::Reader& reader);
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,

@@ -6,6 +6,7 @@
 #include "models/qwen3_5/expert_sources.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/weights.h"
+#include "ninfer/model_enums.h"
 #include "ops/common/device_tier.h"
 
 #include <map>
@@ -24,14 +25,30 @@ struct PendingWeight {
     std::size_t rank = 0; // see BoundWeight::rank
 };
 
-// The piece of a parameter one tensor-parallel rank holds: one range of a matrix's rows, or the
-// given ranges of its columns (a vector's elements), side by side. A replica is the one range that
-// covers every column.
+// The piece of a parameter one tensor-parallel rank holds: the given ranges of a matrix's rows, or
+// of its columns (a vector's elements), side by side. A replica is the one range that covers every
+// column.
 struct ParameterPiece {
     enum class Cut : std::uint8_t { Rows, Columns };
     Cut cut = Cut::Rows;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
 };
+
+// The rows of `experts` (ascending ids) in a bank matrix of `rows` rows per expert, expert after
+// expert: one range per run of consecutive experts.
+[[nodiscard]] inline ParameterPiece expert_rows(std::span<const std::uint32_t> experts,
+                                                std::uint64_t rows) {
+    ParameterPiece piece;
+    for (const std::uint32_t e : experts) {
+        const std::uint64_t begin = std::uint64_t(e) * rows;
+        if (!piece.ranges.empty() && piece.ranges.back().second == begin) {
+            piece.ranges.back().second += rows;
+        } else {
+            piece.ranges.emplace_back(begin, begin + rows);
+        }
+    }
+    return piece;
+}
 
 class Bindings {
 public:
@@ -151,6 +168,11 @@ private:
 [[nodiscard]] StagePlan plan_stage_plan(std::uint32_t layers, const LoadOptions& options);
 // Every parameter a whole layer owns: what moves with it when the layer is placed on a stage.
 [[nodiscard]] std::vector<WeightId> layer_weights(const BlockWeights& block);
+// Every loop adapter parameter of stored layer `layer`: its mixer and low-rank updates, and the
+// entry's at the core's first layer.
+[[nodiscard]] std::vector<WeightId> loop_layer_weights(const LoopWeights& weights,
+                                                       const LoopConfig& loop,
+                                                       std::uint32_t layer);
 // Pinned residency keeps the tower in the page-locked Host block, one contiguous group per stage
 // (patch/position embedding, each layer, merger) in binding order.
 // `output_hidden` is the text model's hidden width, which the merger projects to.
@@ -206,6 +228,13 @@ void apply_vision_overlay_placement(Bindings& bindings, const ModelWeights& weig
 [[nodiscard]] std::vector<BoundWeight>
 resolve_weights(std::vector<PendingWeight>&& pending,
                 const artifact::MaterializedArtifact& materialized);
+// artifact::MaterializeOptions::device_shortage_hint of a model that loads its routed experts on
+// the device; empty for a dense model or experts kept off it.
+[[nodiscard]] inline std::string device_experts_hint(ExpertResidency experts, bool routed) {
+    if (experts != ExpertResidency::Device || !routed) { return {}; }
+    return "the routed experts can stay in host memory or in the artifact's files "
+           "(--expert-residency host|disk)";
+}
 
 [[nodiscard]] NativeExpertSources expert_sources(const artifact::Reader& reader,
                                                   std::span<const PendingWeight> pending,

@@ -78,7 +78,7 @@ int main() {
     engine_options.kv_cache                                        = options.kv_cache;
     engine_options.speculative                                     = options.speculative;
     engine_options.enable_vision                                   = options.enable_vision;
-    engine_options.use_cuda_graph                                  = options.use_cuda_graph;
+    engine_options.cuda_graph_mode                                 = options.cuda_graph_mode;
     engine_options.context_cache.device_state_slots                = 2;
     engine_options.context_cache.host_state_slots                  = 3;
     engine_options.context_cache.host_kv_capacity_bytes            = 64ULL << 20;
@@ -188,6 +188,8 @@ int main() {
         check(server.at("engine").at("log_stats_interval_ms") == 2500, "stats interval missing");
     failures += check(server.at("server").at("request_log_jsonl") == "requests.jsonl",
                       "request log path missing");
+    failures += check(server.at("server").at("structured_output_instruction") == true,
+                      "structured-output instruction setting missing");
     failures += check(server.at("server").at("default_thinking_budget") == 512,
                       "server thinking budget missing");
     failures += check(server.at("server").at("reasoning_loop") == "conclude",
@@ -312,6 +314,7 @@ int main() {
     // A derived budget: the parse-time context bound is replaced by what was actually submitted.
     request.max_tokens           = 65536;
     request.derive_output_budget = true;
+    request.bad_words            = {"<message", "<daily_persona"};
     request.messages.resize(2);
     request.messages.front().content.push_back(ContentPart{.kind = ContentKind::Image});
 
@@ -369,6 +372,8 @@ int main() {
                       "request output budget missing");
     failures += check(started.at("request").at("enable_thinking") == true,
                       "resolved thinking mode missing");
+    failures += check(started.at("request").at("bad_word_count") == 2,
+                      "the request's banned-word count is missing");
     failures += check(started.at("request").at("thinking_budget") == 256,
                       "resolved thinking budget missing");
     failures += check(started.at("request").at("effective_thinking_budget") == 256,
@@ -546,6 +551,27 @@ int main() {
                           done.at("result").at("thinking_control_tokens") == 19 &&
                           done.at("result").at("thinking_control_applied") == true,
                       "thinking-control result accounting missing");
+    failures += check(done.at("result").at("bad_words_rewinds") == 0 &&
+                          done.at("result").at("bad_words_dropped_tokens") == 0 &&
+                          done.at("result").at("bad_words_rewind_seconds") == 0.0 &&
+                          render_request_done(context, outcome).message.find("bad_words") ==
+                              std::string::npos,
+                      "a request without rewinds reported banned-word rewinds");
+    {
+        auto rewound      = outcome;
+        rewound.bad_words = ninfer::BadWordsStats{
+            .rewinds = 3, .dropped_tokens = 7, .rewind_seconds = 0.0425};
+        const Json rewound_done =
+            Json::parse(format_request_done_json("serve-test", 3001, context, rewound));
+        failures += check(rewound_done.at("result").at("bad_words_rewinds") == 3 &&
+                              rewound_done.at("result").at("bad_words_dropped_tokens") == 7 &&
+                              rewound_done.at("result").at("bad_words_rewind_seconds") == 0.0425,
+                          "done JSON log did not record the banned-word rewinds");
+        failures += check(render_request_done(context, rewound)
+                                  .message.find("| bad_words 3 rewinds, 7 dropped, 42.5 ms") !=
+                              std::string::npos,
+                          "operational done log did not show the banned-word rewinds");
+    }
     failures += check(done.at("result").at("reasoning_loop_detected") == false &&
                           done.at("result").at("reasoning_loop_thinking_tokens") == 0 &&
                           render_request_done(context, outcome).message.find("reasoning loop") ==
@@ -749,6 +775,7 @@ int main() {
     throughput.current.device_main_kv_lease_pages       = 4;
     throughput.current.device_backend_kv_occupied_pages = 5;
     throughput.current.device_backend_kv_lease_pages    = 2;
+    throughput.current.device_kv_occupied_tokens        = 30452;
     throughput.current.active_captures_skipped          = 1;
     throughput.current.last_selected_frontier_tokens    = 64;
     throughput.current.pressure_spill_pages             = 4;
@@ -875,6 +902,9 @@ int main() {
                     .at("occupancy")
                     .at("device_backend_kv_lease_pages") == 2,
         "Device KV growth lease is not reported separately from occupied pages");
+    failures += check(
+        throughput_json.at("context_cache").at("occupancy").at("device_kv_tokens") == 30452,
+        "the device KV tokens of an Engine without KV pages must be published");
     failures += check(throughput_json.at("context_cache").at("captures").at("skipped") == 1,
                       "feasibility-skipped captures must be counted and published");
 

@@ -4,7 +4,8 @@ DFlash backends propose several tokens with one masked-block forward, conditione
 target hidden features. The target verifies the proposal causally and remains the output authority.
 NInfer implements DFlash and DFlash2 as optional components of the
 [Qwen3.5 model](qwen3_5-model.md), and DFlash2 as one of
-[Qwen3.8-Flash-Next](qwen4-exp-model.md) ([below](#qwen38-flash-next)). Their private config and
+[Qwen3.8-Flash-Next](qwen4-exp-model.md) ([below](#qwen38-flash-next)) and of
+[Inkling 2](../inkling2.md) ([below](#inkling-2)). Their private config and
 bindings select the stored weights; startup chooses one backend, draft width and proposal head.
 
 This reference owns model mathematics, proposal distributions and backend state. Scheduling,
@@ -330,12 +331,24 @@ this geometry:
 | Candidate selector | Top-16 conditional path, rank 256 |
 
 The target's residual is a hyper-connection stack of four FP32 streams. The feature of block l at
-position t is the streams' mean once block l's MoE output is written into them, rounded to BF16
-(`hyper_connection_stream_mean`); the five blocks' features are concatenated in recorded order. The
-published drafter, nazeshinjite's Q4_0 GGUF of incoai's release, keeps every matrix in its stored
+position t is what the drafter's config names (`target_feature`), once block l's MoE output is
+written into the streams:
+
+- `stream_mean`, the default: the streams' mean, rounded to BF16
+  (`hyper_connection_stream_mean`).
+- `attention_read`: block l+1's attention read of the streams, the BF16 input of its attention that
+  `hyper_connection_read` computes with block l+1's attention mixer (the final mixer's after the
+  last block). The PLE that block l+1 may add first is not in it.
+
+The five blocks' features are concatenated in recorded order. incoai's drafter reads the mean:
+with Coder IQ1_M, host experts and seven drafts on an RTX 3090 it kept 3.62 tokens a round on code
+and 2.27 on prose with the mean, 2.50 and 1.81 with the read.
+[RadixArk's Qwen4-35B-A3B drafter](#qwen4-35b-a3b) reads the read. The published drafter, nazeshinjite's Q4_0 GGUF of incoai's release, keeps every matrix in its stored
 Q4_0 blocks, which Linear runs as stored; its norms and convolution bases are BF16 (the GGUF's F32
 words are BF16 values) and its codebooks are Q4_0 rows the selector gathers
-([`candidate_selector.h`](../../include/ninfer/ops/candidate_selector.h)). Each layer's context
+([`candidate_selector.h`](../../include/ninfer/ops/candidate_selector.h)). The selector reads no
+other block type: beside the matrices of nazeshinjite's Q8_0 GGUF, `--codebooks-gguf` takes the
+codebooks from the Q4_0 GGUF ([measured](../qwen3-8-flash-next.md#convert)). Each layer's context
 K/V projections bind the layer's own K/V objects. `scripts/pods/attach_dflash2.py` appends the
 component to a converted artifact without changing its other bytes. The config accepts one to eight
 local layers over a window of 2048 or 4096 with the heads, convolution and selector listed.
@@ -363,6 +376,151 @@ operands and the two calls:
   call the graph of its run length; the warm-up captures both, so a request takes no device memory
   for them. A round of several sequences runs both calls eagerly.
 - Pipeline stages are refused. With tensor parallelism the drafter runs on the head's device.
+
+## Qwen4-35B-A3B
+
+[Qwen4-35B-A3B](../qwen4-35b-a3b.md) takes [RadixArk's drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
+an SGLang release of BF16 safetensors, through the Flash-Next executor and drafter above with this
+geometry:
+
+| Quantity | Qwen4-35B-A3B DFlash2 |
+|---|---:|
+| Hidden width H | 2048 (the target's) |
+| Draft layers | 5, all local, causal inside the block |
+| Intermediate width | 6144 |
+| Q heads / KV heads / head dimension | 16 / 2 / 128 |
+| Target block IDs | `[19,23,27,31,35]` |
+| Sliding-window scalar S | 2048 |
+| Norm epsilon / RoPE theta | `1e-6` / `1e7` |
+| Dynamic convolution | Two taps, group width 16 |
+| Candidate selector | Top-16 conditional path, rank 256 |
+
+- The config's `is_causal` makes each block row attend to the ring and to the block rows at or
+  before it (`SlidingWindowMask::Causal`); the converter writes it as the drafter config's
+  `causal`. A causal drafter has local layers only.
+- Its feature is `attention_read`. The release does not say which reduction of the four streams
+  its training used, and SGLang (c19e9c7d) wires no taps for this architecture. Over
+  UD-IQ4_XS with seven drafts on an RTX 3090, greedy, a round kept these tokens on code without
+  thinking and on AIME 2026 problem 1 with thinking:
+
+  | Feature at the five taps | Code | AIME |
+  |---|---:|---:|
+  | Mean of the streams | 2.47 | 4.26 |
+  | One stream (each of the four) | 1.38-1.72 | 1.46-2.86 |
+  | Block l+1's attention read | 3.95 | 5.89 |
+  | The final mixer's read | 2.57 | 4.85 |
+  | Mean at blocks l-1, l+1 | 2.29, 2.54 | 3.65, 4.35 |
+  | Block l's own attention read | 1.91 | 3.06 |
+
+- `scripts/pods/attach_dflash2.py --safetensors` keeps every tensor's BF16 words, or with
+  `--matrix-format q8_0` stores the projections as Q8_0 blocks (ggml's reference rounding); the
+  selector's codebooks stay BF16 rows, which the selector reads as stored. It writes
+  `target_feature` `attention_read` for an SGLang release unless `--target-feature` names another.
+
+## Inkling 2
+
+Inkling 2 carries incoai's [Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
+as an optional `dflash2` component beside the text model (`--source dflash2=DIR --components
+...,dflash2`), which `--spec dflash2` loads and drafts with:
+
+| Quantity | Inkling 2 DFlash2 |
+|---|---:|
+| Hidden width H | 2304 (the target's) |
+| Draft layers | 5, all local |
+| Intermediate width | 6912 |
+| Q heads / KV heads / head dimension | 32 / 8 / 128 |
+| Target block IDs | `[5,23,41,48]` |
+| Trained block | 8 (the anchor and 7 masks) |
+| Sliding-window scalar S | 2048 |
+| Norm epsilon / RoPE theta | `1e-6` / `1e4` |
+| Dynamic convolution | Two taps, group width 16 |
+| Candidate selector | Top-16 conditional path, rank 256, edges soft-capped at 30 after the correction |
+
+The ids count the 48 visits of the looped stack: id v below 48 is visit v's input (visit v - 1's
+output), and 48 is the final norm's rows, the capture the release's SGLang patch and the DSpark
+drafter share. The anchor and the mask token (200056) take the target's normed token rows, and the
+target's head scores the mask columns over its 201,024 stored rows without its soft cap; the
+selector's unary scores are those logits, its edges take the release's `final_logit_softcapping`
+of 30 after the correction (`selector_softcap_mode` `after_correction`). The converter keeps the
+release's BF16 convolution and selector projections, norms, bases and codebooks and stores the
+other projections as Q8_G32 rows, as the Qwen3.5 recipe does.
+
+[`models/dflash2`](../../src/models/dflash2/drafter.h) composes the drafter from the runtime-shape
+Ops, and [`dspine::Runtime`](../../src/models/dspine/runtime.h) runs it as it runs a DSpine
+drafter ([DSpine](dspine.md#state)): a ring lane of 2048 positions per sequence (5
+layers * (2-byte K + 2-byte V) * 8 heads * 128 * 2048 = 40 MiB), the taps of every pass, commits,
+snapshots and context-cache images. In the Engine it is a block drafter as DSpark is: a round drafts
+for one decoding request, up to 7 drafts, with the adaptive width (`--adaptive-mtp`), the timing
+gate and `--draft-min-p` over the selector's confidence. The target keeps a draft only while it
+equals its own keyed draw, so the output is plain decoding's at any temperature; q is not read.
+The window bounds what the drafter sees: an answer that copies text from more than 2048 positions
+back is drafted from the last 2048 only ([measurements](../inkling2.md#measurements)).
+
+## Gemma 4
+
+Gemma 4 31B carries z-lab-layout DFlash drafters as optional components beside the text model:
+`dflash` (a drafter without a Markov head, such as manateelazycat's
+[Gemma-4-31B-IT-Heretic-Draft-DFlash](https://huggingface.co/manateelazycat/Gemma-4-31B-IT-Heretic-Draft-DFlash))
+and `dspark` (the same backbone with a vanilla Markov head of rank 256, such as Hikari07jp's
+[DSpark-Gemma-4-31B-draft](https://huggingface.co/Hikari07jp/DSpark-Gemma-4-31B-draft)). The
+converter takes each from its `DFlashDraftModel` directory (`--source dflash=DIR`,
+`--source dspark=DIR`, `--components text,dflash,dspark`), and `--spec dflash` or `--spec dspark`
+loads one of them.
+
+| Quantity | Gemma 4 31B DFlash and DSpark |
+|---|---:|
+| Hidden width H | 5376 (the target's) |
+| Draft layers | 5: four sliding-window layers, then one full-attention layer |
+| Intermediate width | 10752 |
+| Q heads / KV heads / head dimension | 64 / 8 / 128 |
+| Target layer ids | `[1,12,23,35,46,57]` of 60 tap positions |
+| Trained block | 16 (the anchor and 15 masks); Gemma 4 verifies up to 7 drafts |
+| Sliding window | 2048 |
+| Norm epsilon / RoPE theta | `1e-6` / `1e6` (NeoX, the full head) |
+| Mask token | 4 |
+| Head | the target's tied head under its final soft cap of 30 |
+| Markov head (`dspark`) | `markov_w1`, `markov_w2`: BF16 [262144, 256] each |
+
+Tap position p is the output of target block p (Hugging Face's `hidden_states[p + 1]`), the
+residual after the block's layer scalar, which the executor stores after each tapped block. The
+anchor and the mask token take the target's token rows scaled by the square root of H, as the
+target's embeddings are. The converter refuses a checkpoint whose width, token rows, tap count,
+soft cap or layer types differ from the target's, a Markov head of another rank or type, a
+confidence head, and any tensor the drafter does not implement; it keeps the norms and the Markov
+tables in BF16 and stores the projections as Q8_G32 rows.
+
+[`models/dflash`](../../src/models/dflash/drafter.h) composes the drafter from the runtime-shape
+Ops:
+
+- Context: c = rmsnorm(fc(taps), hidden_norm) per committed position; each layer's own key and
+  value matrices project it, its key norm and RoPE at the position follow, and
+  `kv_cache_append_prefix` stores the K/V in that layer's ring.
+- Block: [anchor, mask x K] at positions L..L+K through Qwen 3 layers (input norm, Q/K norms per
+  head, RoPE, attention at scale 1/sqrt(128), SiLU MLP), non-causal inside the block
+  (`SlidingWindowMask::Symmetric`), then the final norm and the target's head over the mask
+  columns.
+- 64 query heads: the attention Op takes 32 query heads over 8 KV heads (group 4). A layer runs it
+  twice: call g gathers heads 8 j + 4 g .. 8 j + 4 g + 3 of every KV head j into a 32-head query
+  (one `cudaMemcpy2DAsync` of 1 KiB rows at a 2 KiB pitch), and its output returns to the same
+  slots before the output projection. Each call's group of four reads the KV head that the
+  drafter's group of eight reads, so the result is the 64-head attention.
+- Rings: the sliding-window layers read rings of 2048 positions; the full-attention layer reads a
+  ring of the smallest capacity of 2048, 4096 or 8192 that holds `--max-context` and a block.
+  Past 8192 positions that layer sees the last 8192 only, which changes the drafts but not the
+  output. `dspine::Runtime` holds one ring per capacity. A lane of one sequence at
+  `--max-context` 4096: 4 layers * 2048 + 1 layer * 8192 positions * 8 heads * 128 * 4 bytes =
+  64 MiB.
+- Candidates: the 16 best rows of the head's logits without the soft cap (`candidate_topk`), then
+  the soft cap on their scores (monotone, so the 16 rows stay the best). A `dflash` drafter drafts
+  each row's first candidate, its confidence the candidate's softmax weight over the 16 capped
+  scores. A `dspark` drafter adds the Markov bias W2[c] . W1[previous] to each capped score and
+  chains greedily from the anchor: that is `candidate_selector_path` with W1 as the predecessor
+  codebook, W2 as the successor codebook, a projected hidden state of ones and no edge soft cap.
+  The truncation to 16 candidates changes only the drafts.
+
+In the Engine both are masked block drafters, as a DSpine drafter is: up to 7 drafts a round,
+`--lookup-ngram` beside them, and the coupled verification, so every committed token is the
+target's own draw at any temperature and the output equals plain decoding's.
 
 ## Execution flow
 

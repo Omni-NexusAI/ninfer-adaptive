@@ -96,7 +96,8 @@ bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
 }
 
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-                     WorkspaceArena* workspace, cudaStream_t stream) {
+                     WorkspaceArena* workspace, cudaStream_t stream,
+                     const void* vector_input = nullptr) {
     if (sm70_route(x, w, policy, workspace)) {
         detail::sm70::Destination all{nullptr, w.n, 0, 0, w.n, false};
         if (out.dtype == DType::FP32) {
@@ -118,7 +119,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         if (workspace == nullptr) {
             throw std::invalid_argument("linear: a GGUF weight needs the workspace overload");
         }
-        detail::gguf_linear(x, w, out, *workspace, stream);
+        detail::gguf_linear(x, w, out, *workspace, stream, vector_input);
         return;
     }
     switch (w.qtype) {
@@ -135,8 +136,8 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::q8_dispatch(x, w, out, policy, stream);
         return;
     case QType::T2_G128_FP16:
-        if (workspace != nullptr && out.dtype == DType::BF16 && detail::t2_a8_admits(policy) &&
-            detail::t2_a8_supported(w, x.ne[1])) {
+        if (workspace != nullptr && (out.dtype == DType::BF16 || out.dtype == DType::FP32) &&
+            detail::t2_a8_admits(policy) && detail::t2_a8_supported(w, x.ne[1])) {
             detail::t2_a8_linear(x, w, out, *workspace, stream);
             return;
         }
@@ -226,9 +227,9 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
 }
 
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-            WorkspaceArena& workspace, cudaStream_t stream) {
+            WorkspaceArena& workspace, cudaStream_t stream, const void* vector_input) {
     validate_linear_semantics(x, w, out, policy);
-    dispatch_linear(x, w, out, policy, &workspace, stream);
+    dispatch_linear(x, w, out, policy, &workspace, stream, vector_input);
 }
 
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
@@ -239,17 +240,76 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) 
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
                      cudaStream_t stream) {
     std::vector<detail::Bf16VectorProduct> vector;
+    std::vector<detail::Q8RowsProduct> q8_rows;
+    // The GGUF problems without an input gather, grouped by block type and by whether their rows
+    // are whole 128-row tiles (the matrix kernels' condition): each group runs as one gguf_project,
+    // which quantizes x once for all of its products and needs no more workspace than the group's
+    // largest problem alone.
+    std::vector<std::vector<detail::GgufProduct>> gguf;
+    const bool sm70_gguf = detail::sm70::takes(x.ne[1]);
     for (const LinearInto& into : list) {
-        validate_linear_semantics(x, *into.weight, *into.out, into.policy);
-        if (into.weight->qtype == QType::BF16 &&
-            !sm70_route(x, *into.weight, into.policy, &workspace) &&
-            detail::bf16_dispatch_vector(x, *into.weight, *into.out, into.policy)) {
+        const Weight& w = *into.weight;
+        validate_linear_semantics(x, w, *into.out, into.policy);
+        if (w.qtype == QType::BF16 && !sm70_route(x, w, into.policy, &workspace) &&
+            detail::bf16_dispatch_vector(x, w, *into.out, into.policy)) {
             vector.push_back({.weight = into.weight, .out = into.out});
             continue;
         }
-        dispatch_linear(x, *into.weight, *into.out, into.policy, &workspace, stream);
+        if (w.qtype == QType::Q8_G32_FP16 && !sm70_route(x, w, into.policy, &workspace) &&
+            detail::q8_rows_route(w, x.ne[1]) &&
+            (into.out->dtype == DType::BF16 || detail::q8_tile_route(w, x.ne[1])) &&
+            (q8_rows.empty() || (q8_rows.front().weight->padded_shape[1] == w.padded_shape[1] &&
+                                 q8_rows.front().out->dtype == into.out->dtype))) {
+            q8_rows.push_back({.weight = into.weight, .out = into.out});
+            continue;
+        }
+        if (is_gguf(w.qtype) && w.input_columns == nullptr && !sm70_gguf &&
+            !sm70_route(x, w, into.policy, &workspace)) {
+            detail::GgufProduct product{.weight = &w, .out = into.out};
+            if (into.out->dtype == DType::FP32) {
+                product.f32      = static_cast<float*>(into.out->data);
+                product.f32_rows = into.out->ne[0];
+            }
+            const auto group = std::find_if(gguf.begin(), gguf.end(), [&](const auto& g) {
+                const Weight& first = *g.front().weight;
+                return first.qtype == w.qtype && (first.n % 128 == 0) == (w.n % 128 == 0);
+            });
+            if (group == gguf.end()) {
+                gguf.push_back({product});
+            } else {
+                group->push_back(product);
+            }
+            continue;
+        }
+        dispatch_linear(x, w, *into.out, into.policy, &workspace, stream);
+    }
+    for (const auto& group : gguf) { detail::gguf_project(x, group, workspace, stream); }
+    if (q8_rows.size() == 1) {
+        dispatch_linear(x, *q8_rows.front().weight, *q8_rows.front().out, LinearPolicy::A16Only,
+                        &workspace, stream);
+    } else if (!q8_rows.empty()) {
+        const bool tiles = detail::q8_tile_route(*q8_rows.front().weight, x.ne[1]);
+        tiles ? detail::launch_q8_a16_tiles(x, q8_rows, stream)
+              : detail::launch_q8_a16_rows_together(x, q8_rows, stream);
     }
     if (!vector.empty()) { detail::bf16_general_vector_together(x, vector, stream); }
+}
+
+bool linear_columns_alone(const Weight& w, std::int32_t columns) {
+    return linear_columns_together(w, columns) &&
+           (w.qtype != QType::Q8_G32_FP16 || !detail::q8_tile_route(w, columns));
+}
+
+bool linear_columns_together(const Weight& w, std::int32_t columns) {
+    if (columns <= 0 || detail::sm70::covers(w, columns)) { return false; }
+    switch (w.qtype) {
+    case QType::Q8_G32_FP16:
+        return detail::q8_rows_route(w, columns);
+    case QType::BF16:
+        return detail::bf16_dispatch_vector_columns(w, columns);
+    default:
+        return false;
+    }
 }
 
 bool linear_writes_fp32(QType format) noexcept {
@@ -266,6 +326,17 @@ bool linear_writes_fp32(QType format) noexcept {
     default:
         return is_gguf(format);
     }
+}
+
+GgufVectorInput gguf_vector_input(const Weight& w, std::int32_t tokens) {
+    if (!is_gguf(w.qtype) || tokens <= 0 || w.input_columns != nullptr ||
+        detail::sm70::takes(tokens)) {
+        return GgufVectorInput::None;
+    }
+    const gguf::GgmlType type = detail::gguf_type(w.qtype);
+    if (tokens > gguf::vector_columns(type)) { return GgufVectorInput::None; }
+    return gguf::vector_activation_transposed(type, tokens) ? GgufVectorInput::Transposed
+                                                            : GgufVectorInput::Planar;
 }
 
 LinearShareUnits linear_share_units(QType format) noexcept {

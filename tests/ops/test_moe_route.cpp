@@ -1,9 +1,12 @@
-// moe_route against an FP64 oracle: the 512- and 256-expert softmax top-10 with renormalised
-// weights and the shared-expert sigmoid gate, from FP32 and BF16 block inputs, including tied
-// logits. A token whose input is NaN (an overflowed hidden state) still selects ten distinct
+// moe_route against an FP64 oracle: the 512- and 256-expert softmax top-10 over hidden 2560
+// (Qwen3.8-Flash-Next) and the 256-expert top-8 over hidden 2048 (Qwen4-35B-A3B), with
+// renormalised weights and the shared-expert sigmoid gate, from FP32 and BF16 block inputs,
+// including tied logits. A token whose input is NaN (an overflowed hidden state) still selects ten distinct
 // experts in range, and the other tokens keep their oracle selection. Every case runs twice more
 // with a completion counter (the selection in the GEMV's last CTA for up to eight tokens): ids,
 // weights and shared equal the first call's bit for bit, and the counter is zero after each call.
+// With a low-rank logit update (a loop adapter's router update, gated or not), the oracle adds it to
+// the FP64 logits before the selection.
 #include "core/device_launch.h"
 #include "ninfer/ops/moe_route.h"
 #include "ops/op_tester.h"
@@ -21,11 +24,16 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr int kHidden = 2560, kTop = 10;
+// The geometry under test: hidden 2560 with ten routes a token, or 2048 with eight.
+int kHidden = 2560, kTop = 10;
+void use_geometry(int hidden, int top) {
+    kHidden = hidden;
+    kTop    = top;
+}
 
 // `kExperts` experts: 512, or the 256 an expert-pruned release keeps.
 int run(int tokens, bool fp32_input, bool ties, std::uint32_t seed, int kExperts = 512,
-        int nan_token = -1) {
+        int nan_token = -1, int update_rank = 0, bool gated = false) {
     std::vector<float> m(static_cast<std::size_t>(kHidden) * tokens), router(static_cast<std::size_t>(kExperts) * kHidden),
         gate(kHidden);
     fill_uniform(m, seed, -3.0f, 3.0f);
@@ -72,8 +80,36 @@ int run(int tokens, bool fp32_input, bool ties, std::uint32_t seed, int kExperts
     Tensor t_ids(d_ids.data(), DType::I32, {kTop, tokens});
     Tensor t_weights(d_weights.data(), DType::FP32, {kTop, tokens});
     Tensor t_shared(d_shared.data(), DType::FP32, {tokens});
+    // The update reads rank rows [offset, offset + R) of a u with rows before and after them.
+    const int offset = update_rank > 0 ? 8 : 0, u_rows = update_rank + 2 * offset;
+    std::vector<float> u(static_cast<std::size_t>(u_rows) * tokens), up(static_cast<std::size_t>(update_rank) * kExperts),
+        pass(update_rank), remaining(update_rank);
+    fill_uniform(u, seed + 3, -3.0f, 3.0f);
+    fill_uniform(up, seed + 4, -0.2f, 0.2f);
+    fill_uniform(pass, seed + 5, -0.5f, 0.5f);
+    fill_uniform(remaining, seed + 6, -0.5f, 0.5f);
+    const float scale = 2.0f;
+    DeviceBuffer d_u(std::max<std::size_t>(u.size(), 1) * 4), d_up(std::max<std::size_t>(up.size(), 1) * 4),
+        d_pass(std::max(update_rank, 1) * 4), d_remaining(std::max(update_rank, 1) * 4);
+    ops::RouteLogitUpdate update;
+    if (update_rank > 0) {
+        d_u.copy_from_host(u.data(), u.size() * 4);
+        d_up.copy_from_host(up.data(), up.size() * 4);
+        d_pass.copy_from_host(pass.data(), pass.size() * 4);
+        d_remaining.copy_from_host(remaining.data(), remaining.size() * 4);
+        update.u           = Tensor(d_u.p, DType::FP32, {u_rows, tokens});
+        update.rank_offset = offset;
+        update.up          = Tensor(d_up.p, DType::FP32, {update_rank, kExperts});
+        update.scale       = scale;
+        if (gated) {
+            update.pass      = Tensor(d_pass.p, DType::FP32, {update_rank});
+            update.remaining = Tensor(d_remaining.p, DType::FP32, {update_rank});
+        }
+    }
+    const ops::RouteLogitUpdate* lowrank = update_rank > 0 ? &update : nullptr;
     WorkspaceArena workspace(ops::moe_route_workspace_bytes(tokens, kExperts));
-    ops::moe_route(t_m, t_router, t_gate, workspace, t_ids, t_weights, t_shared, nullptr);
+    ops::moe_route(t_m, t_router, t_gate, workspace, t_ids, t_weights, t_shared, nullptr, nullptr,
+                   {}, lowrank);
     cuda_synchronize();
     const auto ids     = from_device<int>(d_ids.data(), static_cast<std::size_t>(kTop) * tokens);
     const auto weights = from_device<float>(d_weights.data(), static_cast<std::size_t>(kTop) * tokens);
@@ -81,7 +117,10 @@ int run(int tokens, bool fp32_input, bool ties, std::uint32_t seed, int kExperts
     const std::string label = "moe_route T=" + std::to_string(tokens) +
                               (fp32_input ? " fp32" : " bf16") + (ties ? " ties" : "") +
                               " E=" + std::to_string(kExperts) +
-                              (nan_token >= 0 ? " NaN token " + std::to_string(nan_token) : "");
+                              (nan_token >= 0 ? " NaN token " + std::to_string(nan_token) : "") +
+                              (update_rank > 0 ? " update R=" + std::to_string(update_rank) +
+                                                     (gated ? " gated" : "")
+                                               : "");
     int failures = 0;
     std::vector<double> expected_weights, got_weights, expected_shared, got_shared;
     for (int t = 0; t < tokens; ++t) {
@@ -100,6 +139,11 @@ int run(int tokens, bool fp32_input, bool ties, std::uint32_t seed, int kExperts
         for (int e = 0; e < kExperts; ++e) {
             double dot = 0;
             for (int d = 0; d < kHidden; ++d) dot += double(router[static_cast<std::size_t>(e) * kHidden + d]) * m[static_cast<std::size_t>(t) * kHidden + d];
+            for (int r = 0; r < update_rank; ++r) {
+                const double g = double(scale) * (1.0 + (gated ? double(pass[r]) + double(remaining[r]) : 0.0));
+                dot += double(up[static_cast<std::size_t>(e) * update_rank + r]) * g *
+                       double(u[static_cast<std::size_t>(t) * u_rows + offset + r]);
+            }
             logits[e] = dot;
         }
         double g = 0;
@@ -139,7 +183,7 @@ int run(int tokens, bool fp32_input, bool ties, std::uint32_t seed, int kExperts
         c_weights.fill(0xff);
         c_shared.fill(0xff);
         ops::moe_route(t_m, t_router, t_gate, workspace, u_ids, u_weights, u_shared, nullptr,
-                       static_cast<std::uint32_t*>(d_done.data()));
+                       static_cast<std::uint32_t*>(d_done.data()), {}, lowrank);
         cuda_synchronize();
         const auto counter = from_device<std::uint32_t>(d_done.data(), 1);
         const auto same    = [&](const GuardedDeviceBuffer& a, const GuardedDeviceBuffer& b) {
@@ -181,6 +225,28 @@ int main() {
     failures += run(2, false, true, 9205u, 256);
     failures += run(3, true, false, 9209u, 512, 1);
     failures += run(2, true, false, 9210u, 256, 0);
+    failures += run(4, false, false, 9211u); // the most tokens of the staged kernel
+    // A loop adapter's router update (rank 16), gated and not: decode, the counter form's widest
+    // call, and the GEMM form past eight tokens.
+    failures += run(1, false, false, 9212u, 512, -1, 16, true);
+    failures += run(8, false, false, 9213u, 512, -1, 16, false);
+    failures += run(9, false, false, 9214u, 512, -1, 16, true);
+    failures += run(300, false, false, 9215u, 512, -1, 16, true);
+    failures += run(3, true, false, 9216u, 256, -1, 4, true);
+
+    // Qwen4-35B-A3B: 256 experts, eight a token, over hidden 2048, at decode, the staged kernel's
+    // widest call, verify, the GEMV/GEMM seam and prefill widths, with ties and a NaN token.
+    use_geometry(2048, 8);
+    failures += run(1, true, false, 9211u, 256);
+    failures += run(4, false, false, 9218u, 256);
+    failures += run(8, false, false, 9212u, 256);
+    failures += run(9, true, false, 9213u, 256);
+    failures += run(1024, false, true, 9214u, 256);
+    failures += run(3, true, true, 9215u, 256);
+    failures += run(3, false, false, 9216u, 256, 1);
+    // The loop adapter's router update at this geometry: the counter form and the GEMM form.
+    failures += run(1, false, false, 9217u, 256, -1, 16, true);
+    failures += run(40, false, false, 9219u, 256, -1, 8, false);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " moe_route\n";
     return failures == 0 ? 0 : 1;
 }

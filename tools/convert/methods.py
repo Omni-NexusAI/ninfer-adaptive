@@ -307,10 +307,13 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
     _preflight(request)
     n, k = request.target.shape
     scale_dtype = torch.float16 if request.target.format.endswith("_fp16") else torch.bfloat16
+    # Rows quantize independently, so the chunk only sets the cost per call: narrow matrices such
+    # as the 160M-row n-gram table of width 128 read at least 2M values a chunk.
+    chunk = max(request.rows_per_chunk, (1 << 21) // k)
 
     def produce(output):
-        for begin in range(0, n, request.rows_per_chunk):
-            end = min(n, begin + request.rows_per_chunk)
+        for begin in range(0, n, chunk):
+            end = min(n, begin + chunk)
             values = (
                 request.values(begin * k, end * k)
                 .reshape(end - begin, k)
@@ -323,11 +326,11 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
 
 
 def import_encoded(request: PrepareRequest) -> PreparedMethod:
-    """Preserve compatible FP8/NVFP4/T2/Q2/Q8/GGUF source codes, scales, weight divisor and
+    """Preserve compatible FP8/NVFP4/T2/Q2/Q8/MXFP8/GGUF source codes, scales, weight divisor and
     stored input order."""
     if (
         request.target.format not in ("nvfp4", "fp8_e4m3fn_row_bf16", "fp8_e4m3fn_row_fp16",
-                                      "t2_g128_fp16", "q2_g64_fp16", "q8_g32_fp16")
+                                      "t2_g128_fp16", "q2_g64_fp16", "q8_g32_fp16", "mxfp8")
         and request.target.format not in GGUF_FORMATS
     ) or len(request.target.shape) != 2:
         raise ValueError("import_encoded requires a known encoded matrix target")

@@ -68,7 +68,9 @@ struct MemorySummary {
     int device                                = 0;
     std::uint32_t max_context                 = 0;
     KvCapacityMode kv_capacity_mode           = KvCapacityMode::Explicit;
-    std::uint32_t kv_capacity                 = 0; // Resolved page-aligned Main KV capacity.
+    // Resolved page-aligned Main KV capacity; for an Engine without KV pages (kv_capacity_page_groups
+    // 0) max_context times its sequences, each of which keeps a cache of its own.
+    std::uint32_t kv_capacity                 = 0;
     std::uint32_t kv_capacity_page_groups     = 0;
     std::uint32_t kv_capacity_max_page_groups = 0;
     KvCacheStorage kv_cache                   = KvCacheStorage::BFloat16;
@@ -91,10 +93,17 @@ struct MemorySummary {
     // than the card holds), which leaves the difference only a lower bound.
     std::optional<std::size_t> cuda_graph_measured_bytes = 0;
     std::size_t kv_payload_bytes                  = 0;
+    // KV host tier: the pinned host memory backing the KV pool's last pages, and how many of the
+    // Main pool's pages (and of the MTP pool's) lie there; zero without a tier.
+    std::size_t kv_host_tier_bytes   = 0;
+    std::uint32_t kv_host_tier_pages = 0;
     std::uint32_t host_state_capacity_slots       = 0;
     std::uint32_t host_state_occupied_slots       = 0;
     std::size_t host_kv_capacity_bytes            = 0;
     std::size_t host_kv_occupied_bytes            = 0;
+    // Of the budget asked for an Engine's own host images, the bytes the host refused to pin at
+    // startup, which host_kv_capacity_bytes no longer counts; 0 when it pinned them all.
+    std::size_t host_cache_refused_bytes = 0;
     // Host retention-tier unit costs. Every Host StateImage slot pins image_bytes regardless of
     // the prefix depth it resumes, and Host KV pins bytes per page group, so the split of a
     // budget between the two is the depth-versus-positions trade made visible.

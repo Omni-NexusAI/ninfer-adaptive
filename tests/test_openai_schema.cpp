@@ -126,7 +126,7 @@ int test_request_envelope_and_sampling() {
     failures +=
         check(options(parse(post_thinking).generation).execution.post_thinking_sampling.has_value(),
               "an empty post_thinking object selects the preset");
-    for (const Json& bad : {Json(0.2), Json{{"temperature", 2.5}}, Json{{"top_k", -1}},
+    for (const Json& bad : {Json(0.2), Json{{"temperature", -2.5}}, Json{{"top_k", -1}},
                             Json{{"stop", "x"}}, Json{{"seed", 1.5}}}) {
         post_thinking["post_thinking"] = bad;
         failures +=
@@ -232,6 +232,34 @@ int test_structured_output() {
                           json_prompt.messages.front().parts.back().text.find("raw JSON") !=
                               std::string::npos,
                       "JSON response contract is visible to the model");
+    {
+        // --no-structured-output-instruction keeps the caller's messages, with or without a
+        // leading system message, while the grammar still reaches the Engine.
+        ServeOptions server;
+        server.structured_output_instruction = false;
+        const auto as_sent = [&](const GenerationRequest& request) {
+            return to_prompt_input(request, resolve_prompt_semantics(request, server), {});
+        };
+        const auto user_only = as_sent(generation);
+        failures += check(user_only.messages.size() == 1 &&
+                              user_only.messages.front().role == ninfer::ChatRole::User &&
+                              user_only.messages.front().parts.size() == 1 &&
+                              user_only.messages.front().parts.front().text == "hello",
+                          "--no-structured-output-instruction added a message");
+        auto with_system        = body;
+        with_system["messages"] = Json::array({Json{{"role", "system"}, {"content", "Be brief."}},
+                                               Json{{"role", "user"}, {"content", "hello"}}});
+        const auto system_prompt = as_sent(parse(with_system).generation);
+        failures += check(system_prompt.messages.size() == 2 &&
+                              system_prompt.messages.front().parts.size() == 1 &&
+                              system_prompt.messages.front().parts.front().text == "Be brief.",
+                          "--no-structured-output-instruction changed the system message");
+        failures += check(to_request_options(generation, server,
+                                             resolve_prompt_semantics(generation, server), true)
+                                  .execution.structured_output.kind ==
+                              ninfer::StructuredOutputKind::JsonObject,
+                          "--no-structured-output-instruction dropped the constraint");
+    }
     body["response_format"] = Json{
         {"type", "json_schema"},
         {"json_schema", Json{{"name", "answer"},
@@ -684,6 +712,12 @@ int test_tools() {
             resolve_prompt_semantics(parse(plain).generation, effort_server);
         failures += check(explicit_effort.reasoning_effort == ninfer::ReasoningEffort::High,
                           "a request effort overrides the server default effort");
+        plain["reasoning_effort"] = "off";
+        const ResolvedPromptSemantics off_effort =
+            resolve_prompt_semantics(parse(plain).generation, effort_server);
+        failures += check(off_effort.enable_thinking == false &&
+                              off_effort.reasoning_effort == ninfer::ReasoningEffort::None,
+                          "reasoning_effort='off' aliases 'none' and disables thinking");
         plain.erase("reasoning_effort");
         plain["enable_thinking"] = false;
         const ResolvedPromptSemantics disabled =
@@ -1155,6 +1189,36 @@ int test_reasoning_and_extensions() {
     return failures;
 }
 
+// vLLM's bad_words: normalized into the Engine's options, malformed fields refused on the field,
+// and refused on a server without grammar masks whatever --unconstrained-response-format says.
+int test_bad_words() {
+    int failures      = 0;
+    Json body         = base_request();
+    body["bad_words"] = Json::array({"<message", "  <think", "<message"});
+    const GenerationRequest banned = parse(body).generation;
+    failures += check(banned.bad_words == std::vector<std::string>{"<message", "<think"},
+                      "bad_words lose leading whitespace and duplicates");
+    failures += check(options(banned).execution.bad_words == banned.bad_words,
+                      "bad_words reach the Engine's options");
+    for (const Json& malformed : {Json("<message"), Json::array({"<a", 3}), Json::array({" "}),
+                                  Json::array({std::string(300, 'x')})}) {
+        body["bad_words"]    = malformed;
+        const ApiError error = api_error([&] { (void)parse(body); });
+        failures += check(error.param == "bad_words" && error.code == "invalid_bad_words",
+                          "malformed bad_words refused: " + malformed.dump().substr(0, 40));
+    }
+    body["bad_words"] = nullptr;
+    failures += check(parse(body).generation.bad_words.empty(), "null bad_words ban nothing");
+    const ApiError unavailable =
+        api_error([&] { (void)drop_unavailable_constraints(banned, false, true); });
+    failures += check(unavailable.code == "bad_words_not_supported" &&
+                          unavailable.param == "bad_words",
+                      "bad_words ran unenforced on a server without grammar masks");
+    failures += check(!drop_unavailable_constraints(banned, true, false),
+                      "a server with grammar masks dropped bad_words");
+    return failures;
+}
+
 int test_stops_and_ranges() {
     int failures                            = 0;
     Json body                               = base_request();
@@ -1207,15 +1271,24 @@ int test_stops_and_ranges() {
     failures += check(api_error([&] { (void)parse(body); }).param == "ignore_eos",
                       "a non-boolean ignore_eos is rejected");
 
-    // The translator owns the sampler value range. Above the 20-candidate domain it clamps, so a
-    // client carrying the llama.cpp/Ollama default of 40 is served; negative values stay errors.
+    // The translator owns the sampler value range. Above the 64-candidate domain it clamps;
+    // negative values stay errors. Temperature has no upper bound and penalties none at all.
     body                                 = base_request();
-    body["top_k"]                        = 40;
+    body["top_k"]                        = 100;
+    body["temperature"]                  = 3.5;
+    body["presence_penalty"]             = 4.0;
+    body["frequency_penalty"]            = -3.0;
     const GenerationRequest wide_top_k   = parse(body).generation;
-    failures += check(options(wide_top_k).execution.sampling.top_k == 20,
-                      "Engine translator did not clamp top_k to the candidate domain");
-    body["post_thinking"]                = Json{{"top_k", 64}};
-    failures += check(options(parse(body).generation).execution.post_thinking_sampling->top_k == 20,
+    failures += check(options(wide_top_k).execution.sampling.top_k == 64 &&
+                          options(wide_top_k).execution.sampling.temperature == 3.5F &&
+                          options(wide_top_k).execution.sampling.presence_penalty == 4.0F &&
+                          options(wide_top_k).execution.sampling.frequency_penalty == -3.0F,
+                      "Engine translator did not keep wide sampling values (top_k clamped to 64)");
+    body.erase("temperature");
+    body.erase("presence_penalty");
+    body.erase("frequency_penalty");
+    body["post_thinking"]                = Json{{"top_k", 65}};
+    failures += check(options(parse(body).generation).execution.post_thinking_sampling->top_k == 64,
                       "post_thinking top_k was not clamped to the candidate domain");
     body.erase("post_thinking");
     body["top_k"]                        = -3;
@@ -1415,6 +1488,30 @@ int test_stream_response() {
             tool_delta["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "Edit" &&
             parse_sse(tool_events[1])["choices"][0]["finish_reason"] == "tool_calls",
         "stream encoder owns stable OpenAI tool-call shape");
+    return failures;
+}
+
+// Reasoning after content (a template that opens the text block in the prompt, Inkling 2) streams
+// as reasoning_content deltas after the content ones, live and as a terminal tail.
+int test_stream_reasoning_after_content() {
+    int failures = 0;
+    OpenAIChatStream stream(identity(), false);
+    (void)stream.start();
+    (void)stream.content_delta("answer");
+    const Json late = parse_sse(stream.reasoning_delta("checked"));
+    failures += check(late["choices"][0]["delta"]["reasoning_content"] == "checked" &&
+                          !late["choices"][0]["delta"].contains("content"),
+                      "reasoning after content did not stream as a reasoning_content delta");
+    GenerationOutcome outcome             = sample_outcome();
+    outcome.text                          = "answer";
+    outcome.reasoning                     = "checked twice";
+    const std::vector<std::string> events = stream.finish(outcome);
+    failures += check(events.size() == 3 &&
+                          parse_sse(events[0])["choices"][0]["delta"]["reasoning_content"] ==
+                              " twice" &&
+                          parse_sse(events[1])["choices"][0]["finish_reason"] == "stop" &&
+                          events[2] == "data: [DONE]\n\n",
+                      "a terminal reasoning tail after content was not emitted");
     return failures;
 }
 
@@ -1748,8 +1845,10 @@ int main() {
     failures += test_messages_and_media();
     failures += test_reasoning_and_extensions();
     failures += test_stops_and_ranges();
+    failures += test_bad_words();
     failures += test_aggregate_response();
     failures += test_stream_response();
+    failures += test_stream_reasoning_after_content();
     failures += test_stream_observations();
     failures += test_common_objects();
     failures += test_assistant_continuation_mode();

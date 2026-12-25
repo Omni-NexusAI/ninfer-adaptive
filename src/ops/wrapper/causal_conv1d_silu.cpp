@@ -1,6 +1,7 @@
 // ninfer::ops - causal_conv1d wrapper: public api validation and launcher dispatch.
 #include "ninfer/ops/causal_conv1d_silu.h"
 
+#include "ninfer/ops/gdn_gating.h"
 #include "ops/launcher/causal_conv1d.h" // detail::causal_conv1d_*_launch
 
 #include <cstdint>
@@ -279,7 +280,30 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& con
 
 void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                               Tensor& conv_state_out, Tensor& out0, Tensor& out1, Tensor& out2,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, const GdnGatingOperands* gating) {
+    if (gating != nullptr) {
+        // The gates' own contract first (gdn_gating's validation), then the convolution's.
+        const GdnGatingOperands& o = *gating;
+        if (o.a == nullptr || o.b == nullptr || o.A_log == nullptr || o.dt_bias == nullptr ||
+            o.g == nullptr || o.beta == nullptr) {
+            throw std::invalid_argument("causal_conv1d: gating operands must all be given");
+        }
+        const bool fused =
+            x.ne[1] <= detail::kCausalConvParallelMaxTokens && weight.dtype == DType::BF16 &&
+            x.numel() > 0 && o.g->numel() > 0 && o.a->is_contiguous() && o.b->is_contiguous() &&
+            o.g->is_contiguous() && o.beta->is_contiguous() && o.a->dtype == DType::BF16 &&
+            o.b->dtype == DType::BF16 && o.g->dtype == DType::FP32 &&
+            o.beta->dtype == DType::FP32 && o.A_log->dtype == DType::FP32 &&
+            o.dt_bias->dtype == DType::FP32 && o.a->ne[0] == o.A_log->numel() &&
+            o.a->numel() == o.g->numel() && o.b->numel() == o.g->numel() &&
+            o.beta->numel() == o.g->numel() && o.dt_bias->numel() == o.A_log->numel();
+        if (!fused) {
+            causal_conv1d_silu_split(x, weight, conv_state_in, conv_state_out, out0, out1, out2,
+                                     stream);
+            gdn_gating(*o.a, *o.b, *o.A_log, *o.dt_bias, *o.g, *o.beta, stream, o.a_is_log);
+            return;
+        }
+    }
     if (x.dtype != DType::BF16 || (weight.dtype != DType::BF16 && weight.dtype != DType::FP32) ||
         conv_state_in.dtype != DType::BF16 || conv_state_out.dtype != DType::BF16) {
         throw std::invalid_argument(
@@ -318,12 +342,97 @@ void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, const Tenso
     // threads, so it holds two CTAs per SM to T = 24 and one above that; even at its ceiling of 32
     // it beats the prefill pair, which is flat above it.
     if (x.ne[1] <= detail::kCausalConvParallelMaxTokens) {
+        if (gating != nullptr) {
+            const GdnGatingOperands& o = *gating;
+            const detail::CausalConvGating gates{.a = static_cast<const __nv_bfloat16*>(o.a->data),
+                                                 .b = static_cast<const __nv_bfloat16*>(o.b->data),
+                                                 .A_log = static_cast<const float*>(o.A_log->data),
+                                                 .dt_bias =
+                                                     static_cast<const float*>(o.dt_bias->data),
+                                                 .g        = static_cast<float*>(o.g->data),
+                                                 .beta     = static_cast<float*>(o.beta->data),
+                                                 .n        = o.g->numel(),
+                                                 .heads    = o.a->ne[0],
+                                                 .a_is_log = o.a_is_log};
+            detail::causal_conv1d_smallt_split_launch(x, weight, conv_state_in, conv_state_out,
+                                                      out0, out1, out2, geometry, stream, &gates);
+            return;
+        }
         detail::causal_conv1d_smallt_split_launch(x, weight, conv_state_in, conv_state_out, out0,
                                                   out1, out2, geometry, stream);
     } else {
         detail::causal_conv1d_prefill_split_launch(x, weight, conv_state_in, conv_state_out, out0,
                                                    out1, out2, geometry, stream);
     }
+}
+
+void causal_conv1d_silu_split_slots(const Tensor& x, const Tensor& weight, Tensor& conv_states,
+                                    const Tensor& slots, Tensor& out0, Tensor& out1, Tensor& out2,
+                                    cudaStream_t stream, const GdnGatingOperands* gating) {
+    constexpr std::int32_t kMaximumRows = 64;
+    if (x.dtype != DType::BF16 || weight.dtype != DType::BF16 || conv_states.dtype != DType::BF16 ||
+        slots.dtype != DType::I32) {
+        throw std::invalid_argument(
+            "causal_conv1d: the slot form takes BF16 x, weight and states and I32 slots");
+    }
+    require_x_shape(x);
+    const std::int32_t rows = x.ne[1];
+    if (rows <= 0 || rows > kMaximumRows) {
+        throw std::invalid_argument("causal_conv1d: the slot form takes 1 to 64 sequences");
+    }
+    require_weight_shape(weight, x.ne[0]);
+    if (conv_states.ne[0] != x.ne[0] || conv_states.ne[1] != 3 || conv_states.ne[2] <= 0 ||
+        conv_states.ne[3] != 1) {
+        throw std::invalid_argument("causal_conv1d: conv_states must have shape [C,3,Slots]");
+    }
+    require_selector_shape(slots, rows, "slots");
+    const detail::CausalConvSplitGeometry geometry = resolve_split_geometry(x, out0, out1, out2);
+    const std::pair<const Tensor*, const char*> operands[7] = {
+        {&x, "x"},       {&weight, "weight"}, {&conv_states, "conv_states"}, {&slots, "slots"},
+        {&out0, "out0"}, {&out1, "out1"},     {&out2, "out2"}};
+    for (const auto& operand : operands) {
+        require_accessible(*operand.first, operand.second);
+        require_pair_aligned(*operand.first, operand.second);
+    }
+    require_split_nonoverlap(x, weight, conv_states, conv_states, out0, out1, out2);
+    if (overlaps(slots, out0) || overlaps(slots, out1) || overlaps(slots, out2) ||
+        overlaps(slots, conv_states)) {
+        throw std::invalid_argument("causal_conv1d: slots must not overlap a written operand");
+    }
+    if (gating == nullptr) {
+        detail::causal_conv1d_smallt_split_slots_launch(x, weight, conv_states, slots, out0, out1,
+                                                        out2, geometry, stream);
+        return;
+    }
+    const GdnGatingOperands& o = *gating;
+    if (o.a == nullptr || o.b == nullptr || o.A_log == nullptr || o.dt_bias == nullptr ||
+        o.g == nullptr || o.beta == nullptr) {
+        throw std::invalid_argument("causal_conv1d: gating operands must all be given");
+    }
+    const std::int64_t heads = o.A_log->numel();
+    const bool shaped =
+        heads > 0 && o.a->is_contiguous() && o.b->is_contiguous() && o.g->is_contiguous() &&
+        o.beta->is_contiguous() && o.a->dtype == DType::BF16 && o.b->dtype == DType::BF16 &&
+        o.g->dtype == DType::FP32 && o.beta->dtype == DType::FP32 &&
+        o.A_log->dtype == DType::FP32 && o.dt_bias->dtype == DType::FP32 && o.a->ne[0] == heads &&
+        o.dt_bias->numel() == heads && o.a->numel() == heads * rows &&
+        o.b->numel() == heads * rows && o.g->numel() == heads * rows &&
+        o.beta->numel() == heads * rows;
+    if (!shaped) {
+        throw std::invalid_argument(
+            "causal_conv1d: the slot form's gates are BF16 a and b and FP32 g and beta [heads,B]");
+    }
+    const detail::CausalConvGating gates{.a        = static_cast<const __nv_bfloat16*>(o.a->data),
+                                         .b        = static_cast<const __nv_bfloat16*>(o.b->data),
+                                         .A_log    = static_cast<const float*>(o.A_log->data),
+                                         .dt_bias  = static_cast<const float*>(o.dt_bias->data),
+                                         .g        = static_cast<float*>(o.g->data),
+                                         .beta     = static_cast<float*>(o.beta->data),
+                                         .n        = o.g->numel(),
+                                         .heads    = static_cast<std::int32_t>(heads),
+                                         .a_is_log = o.a_is_log};
+    detail::causal_conv1d_smallt_split_slots_launch(x, weight, conv_states, slots, out0, out1, out2,
+                                                    geometry, stream, &gates);
 }
 
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, Tensor& conv_state, Tensor& out,

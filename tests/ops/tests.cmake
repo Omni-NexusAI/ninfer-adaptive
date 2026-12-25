@@ -5,6 +5,7 @@ set(ninfer_op_tests
   silu_mul
   residual_add
   steer_residual
+  loop
   sigmoid_mul
   hyper_connection
   ple_inject
@@ -17,8 +18,10 @@ set(ninfer_op_tests
   moe_experts_gguf
   moe_latent_gguf
   moe_experts_native
+  moe_expert_prefetch
   rmsnorm
   rmsnorm_pack_tail
+  rmsnorm_quantize
   gated_rmsnorm
   l2norm
   gated_delta_net
@@ -47,6 +50,10 @@ foreach(op IN LISTS ninfer_op_tests)
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
     LIBRARIES ninfer_ops)
 endforeach()
+
+ninfer_add_op_test(ninfer_q8_1_value_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_1_value.cu"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_gguf_moe_geglu_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_geglu.cpp"
@@ -110,14 +117,14 @@ add_test(NAME ninfer_softmax_attention_int8_prompt_test
   COMMAND ninfer_tests ninfer_softmax_attention_test --int8-prompt-only)
 add_test(NAME ninfer_softmax_attention_prompt_split_test
   COMMAND ninfer_tests ninfer_softmax_attention_test --prompt-splits-only)
-# The pipelined small-T tier in both PV forms; the switch is read once per process.
-add_test(NAME ninfer_softmax_attention_small_t_pipelined_test
-  COMMAND ninfer_tests ninfer_softmax_attention_test --small-t-pipelined-only)
-add_test(NAME ninfer_softmax_attention_small_t_pipelined_pv_f16_test
-  COMMAND ninfer_tests ninfer_softmax_attention_test --small-t-pipelined-only)
-set_tests_properties(ninfer_softmax_attention_small_t_pipelined_test
+# Every INT8-family small-T tier in both PV forms; the switch is read once per process.
+add_test(NAME ninfer_softmax_attention_small_t_tiers_test
+  COMMAND ninfer_tests ninfer_softmax_attention_test --small-t-tiers-only)
+add_test(NAME ninfer_softmax_attention_small_t_tiers_pv_f16_test
+  COMMAND ninfer_tests ninfer_softmax_attention_test --small-t-tiers-only)
+set_tests_properties(ninfer_softmax_attention_small_t_tiers_test
   PROPERTIES ENVIRONMENT NINFER_SMALLT_PV_F16=0)
-set_tests_properties(ninfer_softmax_attention_small_t_pipelined_pv_f16_test
+set_tests_properties(ninfer_softmax_attention_small_t_tiers_pv_f16_test
   PROPERTIES ENVIRONMENT NINFER_SMALLT_PV_F16=1)
 add_test(NAME ninfer_softmax_attention_fp8_prompt_test
   COMMAND ninfer_tests ninfer_softmax_attention_test --fp8-prompt-only)
@@ -133,8 +140,8 @@ set_tests_properties(
   ninfer_softmax_attention_dflash2_test
   ninfer_softmax_attention_int8_prompt_test
   ninfer_softmax_attention_prompt_split_test
-  ninfer_softmax_attention_small_t_pipelined_test
-  ninfer_softmax_attention_small_t_pipelined_pv_f16_test
+  ninfer_softmax_attention_small_t_tiers_test
+  ninfer_softmax_attention_small_t_tiers_pv_f16_test
   ninfer_softmax_attention_fp8_prompt_test
   ninfer_softmax_attention_pack_gqa_test
   ninfer_softmax_attention_position_split_test

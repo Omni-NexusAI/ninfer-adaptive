@@ -116,9 +116,9 @@ def nvidia_q8_ngram_source(store: SafetensorsSource, descriptor: dict) -> Logica
     if len(scales) != 1:
         raise ValueError("NVIDIA PLE requires exactly one ngram_embedding.weight_scale")
     info = store.describe(scales[0])
-    if info.dtype != "BF16" or info.shape != (1,):
-        raise ValueError("NVIDIA PLE weight_scale must be one BF16 value")
-    scale = float(store.read_flat(scales[0]).float()[0])
+    if info.dtype not in ("BF16", "F32") or info.shape not in ((), (1,)):
+        raise ValueError("NVIDIA PLE weight_scale must be one BF16 or F32 scalar value")
+    scale = float(store.read_flat(scales[0]).float().reshape(-1)[0])
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("NVIDIA PLE weight_scale must be finite and positive")
     width = descriptor["row_width"]
@@ -228,7 +228,8 @@ def encoded_table_digest(source: LogicalSource, *, rows_per_chunk: int = 1 << 18
 
 
 def configure_ngram(model, recipe, table) -> None:
-    """Select HF FP8 rows, Strata's FP8 table or IQ4_NL/Q8_0 GGUF rows for either text recipe."""
+    """Select HF FP8 rows, Strata's FP8 table or BF16/IQ4_NL/Q8_0 GGUF rows for either text
+    recipe."""
     from .qwen4_exp_gguf import configure_ngram_gguf
     from .sources.gguf import GGUFFile
 
@@ -248,7 +249,8 @@ def configure_ngram(model, recipe, table) -> None:
         configure_ngram_gguf(model, recipe, table)
         return
     if not isinstance(table, SafetensorsSource):
-        raise ValueError("--source ngram must name an HF safetensors table or an IQ4_NL/Q8_0 GGUF")
+        raise ValueError("--source ngram must name an HF safetensors table or a BF16, IQ4_NL or "
+                         "Q8_0 GGUF")
     descriptor = model.components["ngram"]["config"]
     if any(name.endswith("ngram_embedding.weight_scale") for name in table.weight_map):
         source = nvidia_q8_ngram_source(table, descriptor)

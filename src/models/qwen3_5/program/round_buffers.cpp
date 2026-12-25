@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 
 namespace ninfer::models::qwen3_5 {
@@ -56,7 +57,12 @@ void validate_spec(const RoundStateSpec& spec) {
             "RoundState verify window must cover the draft window within the verify domain");
     }
     if (spec.batch_capacity == 0 || spec.batch_capacity > kMaximumConcurrency) {
-        throw std::invalid_argument("RoundState batch capacity must be in [1,8]");
+        throw std::invalid_argument("RoundState batch capacity must be in [1," +
+                                    std::to_string(kMaximumConcurrency) + "]");
+    }
+    if (is_masked_draft_backend(spec.backend) && spec.batch_capacity > kMaximumSpeculativeRows) {
+        throw std::invalid_argument("a masked-draft RoundState holds at most " +
+                                    std::to_string(kMaximumSpeculativeRows) + " rows");
     }
     (void)checked_i32(static_cast<std::uint64_t>(spec.draft_window) + 1ULL,
                       "RoundState draft window exceeds int32");
@@ -64,11 +70,19 @@ void validate_spec(const RoundStateSpec& spec) {
 
 } // namespace
 
+std::uint32_t speculative_round_rows(const RoundStateSpec& spec) noexcept {
+    return std::min(spec.batch_capacity, kMaximumSpeculativeRows);
+}
+
 RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundStateSpec& spec) {
     validate_spec(spec);
     RoundStateLayout layout;
     layout.spec = spec;
-    if (!spec.causal_scoring && spec.backend == SpeculativeBackend::None) {
+    // Under MTP, rounds of more rows than a speculative round holds are ordinary rounds whose MTP
+    // layer writes each row's KV at the round's position.
+    const bool mtp_ordinary =
+        spec.backend == SpeculativeBackend::Mtp && spec.batch_capacity > kMaximumSpeculativeRows;
+    if (!spec.causal_scoring && (spec.backend == SpeculativeBackend::None || mtp_ordinary)) {
         OrdinaryDecodeStateLayout& ordinary = layout.ordinary.emplace();
         ordinary.ingress =
             builder.add(sizeof(OrdinaryDecodeIngress), 256, "ordinary decode ingress");
@@ -81,6 +95,12 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
             add_tensor(builder, DType::BF16,
                        {spec.hidden, checked_i32(spec.batch_capacity, "RoundState batch capacity")},
                        "ordinary decode hidden");
+        if (mtp_ordinary) {
+            ordinary.mtp_hidden = add_tensor(
+                builder, DType::BF16,
+                {spec.hidden, checked_i32(spec.batch_capacity, "RoundState batch capacity")},
+                "ordinary decode MTP hidden");
+        }
     }
     if (!spec.causal_scoring) {
         layout.token    = add_tensor(builder, DType::I32, {1}, "step token");
@@ -93,6 +113,14 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
             add_tensor(builder, spec.logits_dtype, {spec.output_rows, 1}, "step logits");
     }
     layout.text_kv_table_row = add_tensor(builder, DType::I32, {1}, "step Text KV table row");
+    if (spec.loop_lanes != 0) {
+        layout.loop_lane_omega =
+            add_tensor(builder, DType::FP32,
+                       {checked_i32(spec.loop_lanes, "RoundState loop lanes")}, "LoopCD lane weights");
+        layout.loop_column_rows = add_tensor(
+            builder, DType::I32, {checked_i32(spec.loop_columns, "RoundState loop columns")},
+            "LoopCD column rows");
+    }
     if (!spec.causal_scoring) {
         layout.backend_kv_table_row =
             add_tensor(builder, DType::I32, {1}, "step backend KV table row");
@@ -100,7 +128,8 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
             spec.backend == SpeculativeBackend::None
                 ? 1U
                 : std::max(spec.draft_window, spec.verify_window) + 1U;
-        const std::int32_t rows = checked_i32(spec.batch_capacity * width, "logprob rows");
+        const std::int32_t rows = checked_i32(
+            std::max(spec.batch_capacity, speculative_round_rows(spec) * width), "logprob rows");
         layout.logprob_ids =
             add_tensor(builder, DType::I32, {ops::kLogprobTopK, rows}, "logprob top ids");
         layout.logprob_values =
@@ -118,7 +147,8 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
                                          const OrdinaryDecodeStateLayout& layout,
                                          std::uint32_t batch_capacity) {
     if (batch_capacity == 0 || batch_capacity > kMaximumConcurrency) {
-        throw std::invalid_argument("ordinary decode batch capacity must be in [1,8]");
+        throw std::invalid_argument("ordinary decode batch capacity must be in [1," +
+                                    std::to_string(kMaximumConcurrency) + "]");
     }
     static_assert(std::is_standard_layout_v<OrdinaryDecodeIngress>);
     static_assert(std::is_standard_layout_v<OrdinaryDecodeEgress>);
@@ -148,6 +178,13 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
                             DType::I32, {count});
     logits         = layout.logits.bind(backing);
     hidden         = layout.hidden.bind(backing);
+    if (layout.mtp_hidden) {
+        mtp_kv_table_rows =
+            ingress_tensor(offsetof(OrdinaryDecodeIngress, mtp_kv_table_rows), DType::I32);
+        mtp_valid_columns =
+            ingress_tensor(offsetof(OrdinaryDecodeIngress, mtp_valid_columns), DType::I32);
+        mtp_hidden = layout.mtp_hidden->bind(backing);
+    }
 }
 
 void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layout) {
@@ -183,8 +220,8 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
         MtpDecodeStateLayout& decode = *layout.mtp_decode;
         decode.ingress = builder.add(sizeof(MtpDecodeIngress), kArenaAlign, "MTP decode ingress");
         decode.egress  = builder.add(sizeof(MtpDecodeEgress), kArenaAlign, "MTP decode egress");
-        const auto batch =
-            checked_i32(layout.spec.batch_capacity, "RoundState MTP batch capacity exceeds int32");
+        const auto batch = checked_i32(speculative_round_rows(layout.spec),
+                                       "RoundState MTP batch capacity exceeds int32");
         decode.verify_ids =
             add_tensor(builder, DType::I32, {verify_columns, batch}, "MTP decode verify ids");
         decode.target_positions =
@@ -272,7 +309,7 @@ DFlashPrefillState::DFlashPrefillState(DeviceSpan backing, const DFlashPrefillSt
 MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& layout,
                                std::uint32_t batch_capacity, std::uint32_t draft_window,
                                std::uint32_t verify_window) {
-    if (batch_capacity == 0 || batch_capacity > kMaximumConcurrency || draft_window == 0 ||
+    if (batch_capacity == 0 || batch_capacity > kMaximumSpeculativeRows || draft_window == 0 ||
         draft_window > kMtpDecodeMaximumDrafts || verify_window < draft_window ||
         verify_window > kMtpVerifyMaximumDrafts) {
         throw std::invalid_argument("MTP decode state dimensions are outside the supported domain");
@@ -412,7 +449,7 @@ DFlashDecodeState DFlashDecodeState::narrowed(std::uint32_t k) const {
 
 DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,
                                      std::uint32_t batch_capacity, std::uint32_t verify_window) {
-    if (batch_capacity == 0 || batch_capacity > kMaximumConcurrency || verify_window == 0 ||
+    if (batch_capacity == 0 || batch_capacity > kMaximumSpeculativeRows || verify_window == 0 ||
         verify_window > kDFlashVerifyMaximumDrafts) {
         throw std::invalid_argument(
             "DFlash decode state dimensions are outside the supported domain");
@@ -484,6 +521,10 @@ RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
     }
     rope_delta        = layout.rope_delta.bind(backing);
     text_kv_table_row = layout.text_kv_table_row.bind(backing);
+    if (layout.spec.loop_lanes != 0) {
+        loop_lane_omega  = layout.loop_lane_omega.bind(backing);
+        loop_column_rows = layout.loop_column_rows.bind(backing);
+    }
     if (!layout.spec.causal_scoring) {
         token                = layout.token.bind(backing);
         pos                  = layout.pos.bind(backing);
@@ -502,7 +543,7 @@ RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
     const std::uint32_t verify_window =
         std::max(layout.spec.draft_window, layout.spec.verify_window);
     if (layout.mtp_decode) {
-        mtp_decode.emplace(backing, *layout.mtp_decode, layout.spec.batch_capacity,
+        mtp_decode.emplace(backing, *layout.mtp_decode, speculative_round_rows(layout.spec),
                            layout.spec.draft_window, verify_window);
     }
     if (layout.dflash_decode) {

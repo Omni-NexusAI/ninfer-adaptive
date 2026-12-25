@@ -11,6 +11,7 @@
 #include "core/expert_split.h"
 #include "core/file_read_queue.h"
 #include "core/growable_region.h"
+#include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/vmm.h"
 
@@ -34,6 +35,10 @@ namespace {
 
 // A round's copies a call's post work issues at most: experts, and bytes read from files.
 constexpr std::size_t kRoundExperts = 8;
+// Copy kernel segments between waits for the copies stream (a call's pieces, staged runs, zeros
+// and table uploads) and the rounds stream; a fuller list waits for its stream first.
+constexpr std::size_t kCallSegments  = 4096;
+constexpr std::size_t kRoundSegments = 256;
 constexpr std::uint64_t kRoundFileBytes = 8ULL << 20;
 
 // needed[e] of a call: its pairs routed to expert e, and whether the table entry the split read
@@ -311,6 +316,7 @@ struct ExpertDelivery::Impl {
     struct Piece {
         std::byte* target = nullptr;
         const std::byte* pinned = nullptr;
+        const std::byte* pinned_device = nullptr; // where the copy kernel reads `pinned`
         std::uintptr_t region = 0;
         std::vector<ExpertExtent> extents;
         std::uint64_t bytes = 0;
@@ -383,6 +389,11 @@ struct ExpertDelivery::Impl {
     std::chrono::steady_clock::time_point cpu_until{};
     std::optional<CudaHostHandshake> handshake;
     cudaStream_t copies = nullptr;
+    // With the copy kernel (ExpertDeliveryOptions::copy_kernel): the queues of `copies` and
+    // `rounds`, and -1 ids for a failed call's missing pairs.
+    bool copy_kernel = false;
+    std::unique_ptr<SegmentCopies> call_queue, round_queue;
+    std::unique_ptr<PinnedHostBuffer> unrouted;
     cudaEvent_t copied[2]{};
     std::uint64_t half_bytes = 0;
     int half = 0;
@@ -407,15 +418,19 @@ struct ExpertDelivery::Impl {
     ExpertDeliveryStats counters;
     ExpertDeliveryMemory allocation;
     bool released = false;
-    // The call being served and its post work: layer, bank, whether wide, and its routed experts.
+    // The call being served and its post work: layer, bank, whether wide, whether it came with
+    // the CPU's operands, and its routed experts.
     // Between a call's ready signal and the next request the GPU may read any layer's table (the
     // next split, then that call's cached pairs), so post work writes only free slots. Cached
     // experts are replaced only while a request is served, never one it routes.
     std::int64_t previous_layer = -1;
     bool previous_wide          = false;
+    // A prompt's routes joined the tier (top_k): the next narrow call settles the cache.
+    bool settle_pending         = false;
     std::size_t call_layer      = 0;
     int call_bank               = 0;
     bool call_wide              = false;
+    bool call_cpu_operands      = false;
     std::vector<unsigned char> call_routed, call_cpu;
     std::vector<std::uint32_t> call_count;
     std::vector<Piece> pieces;
@@ -570,7 +585,8 @@ struct ExpertDelivery::Impl {
         cached_experts  = static_cast<std::int32_t*>(lists.p);
         missing_experts = cached_experts + 1 + max_experts;
         handshake.emplace(rank,
-                          reinterpret_cast<std::uint32_t*>(missing_experts + 1 + max_experts));
+                          reinterpret_cast<std::uint32_t*>(missing_experts + 1 + max_experts),
+                          "expert delivery");
         // Mapped: the split writes it.
         needed_host = std::make_unique<PinnedHostBuffer>(std::size_t(max_experts) * 4);
         std::memset(needed_host->data(), 0, needed_host->size());
@@ -774,9 +790,18 @@ struct ExpertDelivery::Impl {
         }
         CUDA_CHECK(cudaFuncSetAttribute(split_routes, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         int(max_experts * 4)));
-        CUDA_CHECK(cudaStreamCreateWithFlags(&copies, cudaStreamNonBlocking));
-        CUDA_CHECK(cudaStreamCreateWithFlags(&rounds, cudaStreamNonBlocking));
+        copy_kernel = options.copy_kernel.value_or(copy_kernel_default(options.device_waits));
+        copies      = create_copy_stream(copy_kernel);
         try {
+            rounds = create_copy_stream(copy_kernel);
+            if (copy_kernel) {
+                call_queue  = std::make_unique<SegmentCopies>(copies, kCallSegments);
+                round_queue = std::make_unique<SegmentCopies>(rounds, kRoundSegments);
+                unrouted = std::make_unique<PinnedHostBuffer>(std::size_t(options.pair_capacity) * 4);
+                std::memset(unrouted->data(), 0xff, unrouted->size());
+                allocation.pinned_bytes += call_queue->pinned_bytes() +
+                                           round_queue->pinned_bytes() + unrouted->size();
+            }
             for (auto& event : copied) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
             CUDA_CHECK(cudaEventCreateWithFlags(&round_staged, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreate(&copies_begun));
@@ -788,7 +813,7 @@ struct ExpertDelivery::Impl {
                 if (event) { cudaEventDestroy(event); }
             }
             cudaStreamDestroy(copies);
-            cudaStreamDestroy(rounds);
+            if (rounds) { cudaStreamDestroy(rounds); }
             throw;
         }
     }
@@ -820,6 +845,53 @@ struct ExpertDelivery::Impl {
     void check() const {
         std::lock_guard lock(mutex);
         if (failure) { std::rethrow_exception(failure); }
+    }
+
+    // With the copy kernel, the queue of `stream` (copies or rounds); else null.
+    [[nodiscard]] SegmentCopies* queue_of(cudaStream_t stream) const noexcept {
+        if (!copy_kernel) { return nullptr; }
+        return stream == copies ? call_queue.get() : round_queue.get();
+    }
+    // `bytes` from `source` to `target` on `stream`: a copy-engine copy, or a segment of the
+    // stream's next copy kernel launch that reads `device_source`, where the device reads a host
+    // source in place.
+    void transfer(cudaStream_t stream, void* target, const void* source, const void* device_source,
+                  std::size_t bytes, cudaMemcpyKind kind) {
+        if (auto* queue = queue_of(stream)) {
+            queue->queue(target, device_source, bytes);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(target, source, bytes, kind, stream));
+        }
+    }
+    // A source the device reads at its host address: device memory, cudaHostAlloc memory, the
+    // direct window.
+    void transfer(cudaStream_t stream, void* target, const void* source, std::size_t bytes,
+                  cudaMemcpyKind kind) {
+        transfer(stream, target, source, source, bytes, kind);
+    }
+    void zero(cudaStream_t stream, void* target, std::size_t bytes) {
+        if (auto* queue = queue_of(stream)) {
+            queue->queue(target, nullptr, bytes);
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(target, 0, bytes, stream));
+        }
+    }
+    // Starts the copies queued on `stream`: a wide call's on the queue's fewer wide blocks.
+    void launch(cudaStream_t stream) {
+        if (auto* queue = queue_of(stream)) { queue->launch(call_wide); }
+    }
+    void record(cudaEvent_t event, cudaStream_t stream) {
+        launch(stream);
+        CUDA_CHECK(cudaEventRecord(event, stream));
+    }
+    // Waits for every copy queued on `stream`.
+    void finish(cudaStream_t stream) {
+        launch(stream);
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        if (auto* queue = queue_of(stream)) { queue->restart(); }
+    }
+    [[nodiscard]] static const void* device_source(const ExpertBlob& blob) noexcept {
+        return blob.pinned_device ? blob.pinned_device : blob.pinned;
     }
 
     template <typename Function> void each_storage(Function&& function) {
@@ -981,7 +1053,10 @@ struct ExpertDelivery::Impl {
         }
         bank_state[std::size_t(k)].layer = -1;
         std::fill(bank_state[std::size_t(k)].valid.begin(), bank_state[std::size_t(k)].valid.end(), 0);
-        CUDA_CHECK(cudaMemsetAsync(banks[std::size_t(k)].p, 0, banks[std::size_t(k)].bytes, copies));
+        zero(copies, banks[std::size_t(k)].p, banks[std::size_t(k)].bytes);
+        // The segments of one copy kernel launch run in no order: the call's misses may enter the
+        // bank's slots, so its zeros launch first.
+        launch(copies);
         for (std::uint32_t i = 0; i < per_bank; ++i) {
             auto& slot = lent_slots[std::size_t(k) * per_bank + i];
             slot.layer = slot.expert = -1;
@@ -1080,9 +1155,9 @@ struct ExpertDelivery::Impl {
             layer.next_upload = 1 - u;
             CUDA_CHECK(ninfer::wait_for_event(layer.uploaded[u]));
             std::memcpy(layer.upload[u]->data(), layer.mirror->data(), layer.mirror->size());
-            CUDA_CHECK(cudaMemcpyAsync(layer.tables.p, layer.upload[u]->data(), layer.mirror->size(),
-                                       cudaMemcpyHostToDevice, copies));
-            CUDA_CHECK(cudaEventRecord(layer.uploaded[u], copies));
+            transfer(copies, layer.tables.p, layer.upload[u]->data(), layer.mirror->size(),
+                     cudaMemcpyHostToDevice);
+            record(layer.uploaded[u], copies);
             layer.dirty = false;
         }
     }
@@ -1095,7 +1170,9 @@ struct ExpertDelivery::Impl {
             const bool target_follows = last.target + last.bytes == target;
             if (target_follows && blob.pinned && last.pinned && blob.pinned_region != 0 &&
                 blob.pinned_region == last.region &&
-                last.pinned + last.bytes == static_cast<const std::byte*>(blob.pinned)) {
+                last.pinned + last.bytes == static_cast<const std::byte*>(blob.pinned) &&
+                last.pinned_device + last.bytes ==
+                    static_cast<const std::byte*>(device_source(blob))) {
                 last.bytes += blob.bytes;
                 return;
             }
@@ -1115,6 +1192,7 @@ struct ExpertDelivery::Impl {
         Piece piece;
         piece.target = target;
         piece.pinned = static_cast<const std::byte*>(blob.pinned);
+        piece.pinned_device = static_cast<const std::byte*>(device_source(blob));
         piece.region = blob.pinned_region;
         piece.extents = blob.extents;
         piece.bytes = blob.bytes;
@@ -1166,11 +1244,10 @@ struct ExpertDelivery::Impl {
             read_now(batch_reads);
         }
         for (const auto& copy : batch_copies) {
-            CUDA_CHECK(cudaMemcpyAsync(copy.target, copy.source, copy.bytes,
-                                       direct ? cudaMemcpyDefault : cudaMemcpyHostToDevice,
-                                       copies));
+            transfer(copies, copy.target, copy.source, copy.bytes,
+                     direct ? cudaMemcpyDefault : cudaMemcpyHostToDevice);
         }
-        CUDA_CHECK(cudaEventRecord(copied[half], copies));
+        record(copied[half], copies);
         batch_reads.clear();
         direct_reads.clear();
         batch_copies.clear();
@@ -1228,17 +1305,16 @@ struct ExpertDelivery::Impl {
     void flush_pieces(ExpertDeliveryStats& delta) {
         for (const auto& piece : pieces) {
             if (piece.pinned) {
-                CUDA_CHECK(cudaMemcpyAsync(piece.target, piece.pinned, piece.bytes,
-                                           cudaMemcpyHostToDevice, copies));
+                transfer(copies, piece.target, piece.pinned, piece.pinned_device, piece.bytes,
+                         cudaMemcpyHostToDevice);
             } else {
                 stage(piece, delta);
             }
             delta.copied_bytes += piece.bytes;
         }
         flush_reads();
-        for (const auto& [target, bytes] : zeroes) {
-            CUDA_CHECK(cudaMemsetAsync(target, 0, bytes, copies));
-        }
+        for (const auto& [target, bytes] : zeroes) { zero(copies, target, bytes); }
+        launch(copies); // the CPU's products and file reads that follow overlap the copies
         pieces.clear();
         zeroes.clear();
     }
@@ -1345,7 +1421,12 @@ struct ExpertDelivery::Impl {
     // routes); candidates hold their slots pending until post work has copied them in.
     void round(ExpertDeliveryStats& delta) {
         set_free();
-        for (const auto& swap : tier->end_pass()) {
+        apply_swaps(tier->end_pass(), delta);
+    }
+
+    // The swaps of a round or a settle: each candidate's copy is queued for issue_rounds.
+    void apply_swaps(const std::vector<ExpertTier::Swap>& swaps, ExpertDeliveryStats& delta) {
+        for (const auto& swap : swaps) {
             auto& layer = layers[swap.layer];
             if (layer.slot_of[std::size_t(swap.in)] >= 0) { continue; }
             std::int32_t s = -1;
@@ -1372,6 +1453,7 @@ struct ExpertDelivery::Impl {
     // experts and file bytes at a time, so the next call's service is not delayed.
     void issue_rounds(ExpertDeliveryStats& delta) {
         if (queued.empty()) { return; }
+        if (round_queue) { round_queue->restart_if_idle(); }
         const cudaEvent_t done = take_event();
         std::uint64_t staged = 0;
         std::size_t issued = 0;
@@ -1407,8 +1489,8 @@ struct ExpertDelivery::Impl {
                 const auto& blob = expert[b];
                 std::byte* target = slot_blob(d.slot, b);
                 if (blob.pinned) {
-                    CUDA_CHECK(cudaMemcpyAsync(target, blob.pinned, blob.bytes, cudaMemcpyHostToDevice,
-                                               rounds));
+                    transfer(rounds, target, blob.pinned, device_source(blob), blob.bytes,
+                             cudaMemcpyHostToDevice);
                 } else if (direct) {
                     std::uint64_t at = 0;
                     for (const auto& extent : blob.extents) {
@@ -1434,9 +1516,7 @@ struct ExpertDelivery::Impl {
                     delta.read_bytes += blob.bytes;
                 }
                 auto& written = slots[std::size_t(d.slot)].written[b];
-                if (written > blob.bytes) {
-                    CUDA_CHECK(cudaMemsetAsync(target + blob.bytes, 0, written - blob.bytes, rounds));
-                }
+                if (written > blob.bytes) { zero(rounds, target + blob.bytes, written - blob.bytes); }
                 written = blob.bytes;
                 delta.copied_bytes += blob.bytes;
             }
@@ -1448,13 +1528,12 @@ struct ExpertDelivery::Impl {
                 read_now(reads);
             }
             for (const auto& copy : staged_copies) {
-                CUDA_CHECK(cudaMemcpyAsync(copy.target, copy.source, copy.bytes,
-                                           direct ? cudaMemcpyDefault : cudaMemcpyHostToDevice,
-                                           rounds));
+                transfer(rounds, copy.target, copy.source, copy.bytes,
+                         direct ? cudaMemcpyDefault : cudaMemcpyHostToDevice);
             }
-            CUDA_CHECK(cudaEventRecord(round_staged, rounds));
+            record(round_staged, rounds);
         }
-        CUDA_CHECK(cudaEventRecord(done, rounds));
+        record(done, rounds);
         for (std::size_t i = 0; i < issued; ++i) {
             auto d = queued[i];
             d.landed = done;
@@ -1516,15 +1595,15 @@ struct ExpertDelivery::Impl {
     void promote(std::int32_t s, std::size_t li, std::int32_t e, int bank, ExpertDeliveryStats& delta) {
         for (std::size_t b = 0; b < layers[li].source.experts[std::size_t(e)].size(); ++b) {
             const auto bytes = layers[li].source.experts[std::size_t(e)][b].bytes;
-            CUDA_CHECK(cudaMemcpyAsync(slot_blob(s, b), bank_blob(bank, li, e, b), bytes,
-                                       cudaMemcpyDeviceToDevice, copies));
+            transfer(copies, slot_blob(s, b), bank_blob(bank, li, e, b), bytes,
+                     cudaMemcpyDeviceToDevice);
             slot_written(s, b, bytes);
             delta.promoted_bytes += bytes;
         }
         ++delta.admissions;
     }
 
-    // The CPU's share of a narrow call's misses that neither a slot nor the layer's bank holds:
+    // The CPU's share of a call's misses that neither a slot nor the layer's bank holds:
     // the experts with the fewest pairs (a copy serves all of an expert's pairs at once, the CPU's
     // work grows with each). Marks them in call_cpu.
     std::vector<std::int32_t> cpu_share(std::size_t li, const std::uint32_t* needed, int held) {
@@ -1574,7 +1653,7 @@ struct ExpertDelivery::Impl {
             issue();
             if (*flag != 0) {
                 *flag = 0;
-                CUDA_CHECK(cudaMemcpyAsync(cpu_flag.p, flag, 4, cudaMemcpyHostToDevice, copies));
+                transfer(copies, cpu_flag.p, flag, 4, cudaMemcpyHostToDevice);
             }
             return;
         }
@@ -1631,16 +1710,14 @@ struct ExpertDelivery::Impl {
         for (int e = 0; e < experts; ++e) {
             if (left(e)) { listed[1 + listed[0]++] = e; }
         }
-        CUDA_CHECK(cudaMemcpyAsync(missing_ids.p, missing, std::size_t(pairs) * 4, cudaMemcpyHostToDevice,
-                                   copies));
-        CUDA_CHECK(cudaMemcpyAsync(missing_experts, listed, std::size_t(1 + listed[0]) * 4,
-                                   cudaMemcpyHostToDevice, copies));
+        transfer(copies, missing_ids.p, missing, std::size_t(pairs) * 4, cudaMemcpyHostToDevice);
+        transfer(copies, missing_experts, listed, std::size_t(1 + listed[0]) * 4,
+                 cudaMemcpyHostToDevice);
         if (used != 0) {
-            CUDA_CHECK(cudaMemcpyAsync(products.p, host_products->data(), used, cudaMemcpyHostToDevice,
-                                       copies));
+            transfer(copies, products.p, host_products->data(), used, cudaMemcpyHostToDevice);
         }
         *flag = 1;
-        CUDA_CHECK(cudaMemcpyAsync(cpu_flag.p, flag, 4, cudaMemcpyHostToDevice, copies));
+        transfer(copies, cpu_flag.p, flag, 4, cudaMemcpyHostToDevice);
         double work_done = 0;
         for (const auto e : cpu) {
             const int n = int(needed[e] & kCountMask);
@@ -1650,6 +1727,12 @@ struct ExpertDelivery::Impl {
         delta.cpu_experts += cpu.size();
         delta.read_bytes += file_bytes;
         if (options.cpu.balance) { split.computed(work_done, microseconds); }
+    }
+
+    // The step of a request a stall message names (CudaHostHandshake::phase), with how this
+    // delivery copies: a service stuck outside its watched waits shows which CUDA work it began.
+    void step(const char* by_kernel, const char* by_engine) noexcept {
+        handshake->phase(copy_kernel ? by_kernel : by_engine);
     }
 
     void serve(const CudaHostHandshake::Request& request) {
@@ -1678,7 +1761,11 @@ struct ExpertDelivery::Impl {
         }
         delta.routes = routes;
         const bool wide = 2 * routes >= std::uint32_t(experts);
+        step("serving, copies by kernel: querying earlier copies' events",
+             "serving, copies by the copy engine: querying earlier copies' events");
         land(!wide);
+        step("serving, copies by kernel: assigning the call's experts",
+             "serving, copies by the copy engine: assigning the call's experts");
         ++stamp;
         for (int e = 0; e < experts; ++e) {
             const auto l = layer.lent_of[std::size_t(e)];
@@ -1708,8 +1795,10 @@ struct ExpertDelivery::Impl {
         }
         const bool lent = !wide && any_lent();
         std::vector<std::int32_t> lent_taken;
-        const auto cpu = !wide && layer.cpu && (request.flags & kCpuCall) ? cpu_share(li, needed, held)
-                                                                          : std::vector<std::int32_t>{};
+        // A call that came with the CPU's operands (a decode or verification call on the products
+        // the CPU reproduces) leaves the CPU its share of the misses however many experts it routes.
+        const bool cpu_operands = layer.cpu && (request.flags & kCpuCall);
+        const auto cpu = cpu_operands ? cpu_share(li, needed, held) : std::vector<std::int32_t>{};
         if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
         std::vector<std::int32_t> to_bank;
         for (int e = 0; e < experts; ++e) {
@@ -1763,6 +1852,12 @@ struct ExpertDelivery::Impl {
         // after it, carry the round's evictions before any later layer runs.
         const auto learn = [&] {
             if (wide) { return; }
+            if (settle_pending) {
+                // The first narrow call after a prompt: every swap its routes call for.
+                settle_pending = false;
+                set_free();
+                apply_swaps(tier->settle(), delta);
+            }
             if (new_pass) { round(delta); }
             last_narrow = std::int64_t(li);
             std::lock_guard lock(mutex);
@@ -1780,29 +1875,40 @@ struct ExpertDelivery::Impl {
         for (const auto e : to_bank) { point_bank(li, e, k); }
         if (k >= 0 && (held >= 0 || !to_bank.empty())) { last_bank = k; }
         call_bank = (held >= 0 || !to_bank.empty()) ? k : -1;
-        call_wide = wide;
+        call_wide         = wide;
+        call_cpu_operands = cpu_operands;
         if (!to_bank.empty()) { fill_bank(k, li, to_bank); }
         const bool timed = options.cpu.balance && !cpu.empty() && !pieces.empty();
         const auto copied_before = delta.copied_bytes;
 
         const auto issue = [&] {
-            if (timed) { CUDA_CHECK(cudaEventRecord(copies_begun, copies)); }
+            if (timed) { record(copies_begun, copies); }
             flush_pieces(delta);
-            if (timed) { CUDA_CHECK(cudaEventRecord(copies_done, copies)); }
+            if (timed) { record(copies_done, copies); }
             learn();
         };
+        step("serving, copies by kernel: reading the misses, queuing their copies, the CPU share",
+             "serving, copies by the copy engine: reading the misses, issuing their copies, the "
+             "CPU share");
         if (layer.cpu && host_flag) {
             compute_cpu(li, cpu, request.width, needed, delta, issue);
         } else {
             issue();
         }
+        step("serving, copies by kernel: uploading the call's tables",
+             "serving, copies by the copy engine: uploading the call's tables");
         if (ranges_dirty) {
-            CUDA_CHECK(cudaMemcpyAsync(lent_ranges.p, host_ranges->data(), host_ranges->size(),
-                                       cudaMemcpyHostToDevice, copies));
+            transfer(copies, lent_ranges.p, host_ranges->data(), host_ranges->size(),
+                     cudaMemcpyHostToDevice);
             ranges_dirty = false;
         }
         upload_tables();
-        CUDA_CHECK(ninfer::wait_for_stream(copies));
+        step("serving, copies by kernel: launching the call's copy kernel",
+             "serving, copies by the copy engine: launching the call's copies");
+        launch(copies);
+        step("serving, copies by kernel: waiting for the call's copies",
+             "serving, copies by the copy engine: waiting for the call's copies");
+        finish(copies);
         if (timed) {
             float milliseconds = 0;
             CUDA_CHECK(cudaEventElapsedTime(&milliseconds, copies_begun, copies_done));
@@ -1813,10 +1919,11 @@ struct ExpertDelivery::Impl {
         add(delta);
     }
 
-    // After the call's experts are ready: a wide call promotes its most routed bank experts into
-    // free cache slots by device copies, up to the layer's share of the cache, so a first prompt
-    // fills the cache across every layer and evicts nothing. It also starts the bank of the layer
-    // that followed it last time.
+    // After the call's experts are ready: a wide call joins its routes to the tier's counts (with
+    // top_k; the next narrow call settles the cache by them), promotes its most routed bank experts
+    // into free cache slots by device copies, up to the layer's share of the cache, so a first
+    // prompt fills the cache across every layer and evicts nothing, and starts the bank of the
+    // layer that followed it last time.
     void post() {
         const auto started = std::chrono::steady_clock::now();
         ExpertDeliveryStats delta;
@@ -1830,6 +1937,12 @@ struct ExpertDelivery::Impl {
         }
         const std::size_t li = call_layer;
         auto& layer = layers[li];
+        if (options.top_k != 0 && pool_of(li).count != 0) {
+            std::lock_guard lock(mutex);
+            tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
+                         float(options.top_k));
+            settle_pending = true;
+        }
         if (pool_of(li).count != 0 && call_bank >= 0) {
             const auto& bank = bank_state[std::size_t(call_bank)];
             std::vector<std::int32_t> candidates;
@@ -1853,7 +1966,10 @@ struct ExpertDelivery::Impl {
                 deferred.push_back({li, e, s});
             }
         }
-        if (bank_state.size() == 2 && layer.successor >= 0) {
+        // A wide call with the CPU's operands does not bring in the next layer's bank: the next
+        // call's misses are then split between the CPU and the bus by the measured times (a
+        // decode round of many requests), where the whole layer would cross the bus.
+        if (bank_state.size() == 2 && layer.successor >= 0 && !call_cpu_operands) {
             const auto next = std::size_t(layer.successor);
             const bool held = std::any_of(bank_state.begin(), bank_state.end(),
                                           [&](const Bank& b) { return b.layer == std::int64_t(next); });
@@ -1891,16 +2007,31 @@ struct ExpertDelivery::Impl {
         pieces.clear();
         zeroes.clear();
         staging_cursor = 0;
+        if (copy_kernel) {
+            // The failed call's copies not launched yet are dropped; launched ones may still read
+            // their lists.
+            call_queue->discard();
+            round_queue->discard();
+        }
         if (request) {
             // Captured decode can finish safely; the caller checks before publishing output.
-            cudaMemsetAsync(missing_ids.p, 0xff, std::size_t(request->width) * 4, copies);
-            cudaMemsetAsync(missing_experts, 0, 4, copies);
-            if (cpu_flag.bytes) {
-                cudaMemsetAsync(cpu_flag.p, 0, 4, copies);
-                *static_cast<std::int32_t*>(host_flag->data()) = 0;
+            if (copy_kernel) {
+                try {
+                    call_queue->queue(missing_ids.p, unrouted->data(),
+                                      std::size_t(request->width) * 4);
+                    call_queue->queue(missing_experts, nullptr, 4);
+                    if (cpu_flag.bytes) { call_queue->queue(cpu_flag.p, nullptr, 4); }
+                    call_queue->launch();
+                } catch (...) {}
+            } else {
+                cudaMemsetAsync(missing_ids.p, 0xff, std::size_t(request->width) * 4, copies);
+                cudaMemsetAsync(missing_experts, 0, 4, copies);
+                if (cpu_flag.bytes) { cudaMemsetAsync(cpu_flag.p, 0, 4, copies); }
             }
+            if (cpu_flag.bytes) { *static_cast<std::int32_t*>(host_flag->data()) = 0; }
         }
         ninfer::wait_for_stream(copies);
+        if (copy_kernel) { call_queue->restart(); }
     }
 
     void run() {
@@ -1924,14 +2055,18 @@ struct ExpertDelivery::Impl {
                 spinning = true;
             }
             bool served_ok = false;
+            handshake->phase(copy_kernel ? "serving the request, copies by kernel"
+                                         : "serving the request, copies by the copy engine");
             try { check(); serve(*request); served_ok = true; }
             catch (...) { fail(&*request); }
             handshake->prepared(request->sequence);
             served = request->sequence;
             if (served_ok) {
+                handshake->phase("post work: the next layer's bank, promotions, cache rounds");
                 try { post(); }
                 catch (...) { fail(nullptr); }
             }
+            handshake->phase("waiting for a request");
             finished.store(served, std::memory_order_release);
             active_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         }
@@ -1994,8 +2129,8 @@ struct ExpertDelivery::Impl {
                 if (from < end) { continue; }
                 const auto to = inside.back();
                 inside.pop_back();
-                CUDA_CHECK(cudaMemcpyAsync(slot_base(to), slot_base(from), pool.slot_bytes,
-                                           cudaMemcpyDeviceToDevice, copies));
+                transfer(copies, slot_base(to), slot_base(from), pool.slot_bytes,
+                         cudaMemcpyDeviceToDevice);
                 auto& source   = slots[std::size_t(from)];
                 auto& target   = slots[std::size_t(to)];
                 target.layer   = source.layer;
@@ -2010,7 +2145,7 @@ struct ExpertDelivery::Impl {
             pool.count = keep[p];
         }
         upload_tables();
-        CUDA_CHECK(ninfer::wait_for_stream(copies));
+        finish(copies);
         cache.bytes = 0;
         for (const auto& pool : pools) {
             const std::uint64_t end = std::uint64_t(pool.count) * pool.slot_bytes;
@@ -2050,8 +2185,8 @@ struct ExpertDelivery::Impl {
                 want = old + (want - old) / 2;
             }
             if (want <= old) { continue; }
-            CUDA_CHECK(cudaMemsetAsync(slot_base(pool.first + std::int32_t(old)), 0,
-                                       std::uint64_t(want - old) * pool.slot_bytes, copies));
+            zero(copies, slot_base(pool.first + std::int32_t(old)),
+                 std::uint64_t(want - old) * pool.slot_bytes);
             for (auto s = pool.first + std::int32_t(old); s < pool.first + std::int32_t(want);
                  ++s) {
                 std::fill(slots[std::size_t(s)].written.begin(),
@@ -2061,7 +2196,7 @@ struct ExpertDelivery::Impl {
             std::sort(pool.free.begin(), pool.free.end(), std::greater<>());
             pool.count = want;
         }
-        CUDA_CHECK(ninfer::wait_for_stream(copies));
+        finish(copies);
         cache.bytes = 0;
         for (const auto& pool : pools) { cache.bytes += backing(pool, pool.count); }
         set_free();
@@ -2130,6 +2265,15 @@ void ExpertDelivery::await(cudaStream_t stream) {
 }
 const void* const* ExpertDelivery::tables(std::size_t layer) const {
     return static_cast<const void* const*>(impl_->layers.at(layer).tables.p);
+}
+ExpertRouteBias ExpertDelivery::route_bias(std::size_t layer, float bias) const {
+    const auto low = reinterpret_cast<std::uintptr_t>(impl_->cache.p);
+    return {.tables = tables(layer),
+            .low    = low,
+            .high   = low + impl_->cache_span,
+            .ranges = static_cast<const std::uintptr_t*>(impl_->lent_ranges.p),
+            .count  = 2,
+            .bias   = bias};
 }
 bool ExpertDelivery::alias_aligned(std::size_t layer, std::size_t alias,
                                    std::uint64_t bytes) const {
@@ -2288,8 +2432,13 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
     }
     p.flush_pieces(delta);
     p.upload_tables();
-    CUDA_CHECK(ninfer::wait_for_stream(p.copies));
+    p.finish(p.copies);
     p.set_free();
+    if (p.options.top_k != 0) {
+        for (std::size_t li = 0; li < p.layers.size(); ++li) {
+            p.tier->seed(li, counts[li], float(p.options.top_k));
+        }
+    }
     p.counters = p.counters + delta;
 }
 

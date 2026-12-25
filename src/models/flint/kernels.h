@@ -3,7 +3,9 @@
 // Flint's own normalization, attention-input, routing and decode-attention kernels. Activations are
 // token-major: an FP32 residual h[t][i], BF16 projection inputs x[t][k] (a [K, T] Tensor).
 
+#include "core/expert_route_bias.h"
 #include "models/flint/kv_format.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -136,18 +138,30 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream);
 // The router of a MoE block over its input rows x (FP32 [T][H]): logits = router . x (FP32 router
 // [E][H]); the top_k experts by logit (lower id first on equal logits), weighted by their sigmoid
 // scores renormalized over the top_k (s / (sum + 1e-20)). ids/weights [T][top_k]; logits is FP32
-// scratch [T][E].
+// scratch [T][E]. With `held` (core/expert_route_bias.h), the top_k by sigmoid score plus
+// held.bias for a held expert, weighted as without. A `decode` call of up to 64 tokens computes
+// each token's logits as a call of at most 8 tokens does (a prompt chunk's tiled product rounds
+// them differently).
 void route(const float* x, int hidden, int tokens, const float* router, int experts, int top_k,
-           float* logits, std::int32_t* ids, float* weights, cudaStream_t stream);
+           float* logits, std::int32_t* ids, float* weights, cudaStream_t stream,
+           const ExpertRouteBias& held = {}, bool decode = false);
+
+// route()'s logits alone: FP32 [T][E] = router . x for up to 64 tokens, as route() computes them
+// for a decode call.
+void route_logits(const float* x, int hidden, int tokens, const float* router, int experts,
+                  float* logits, cudaStream_t stream);
 
 // route() for at most 8 tokens in one launch (the same logits, experts and weights bit for bit),
 // with the pairs also grouped by expert into the arrays of a gguf::MoeRouting (bounds [E + 1],
 // sorted [T * top_k], active [E], active_count [1]), as moe_sort_routes would group them. `done`: a
 // zeroed device word, zero again when the launch ends (its blocks count themselves there).
+// `clear`, when given, is set to zero ([tokens][hidden]): the fixed-point sum the call's expert
+// products then add into, cleared without a memset of its own on the decode path.
 void route_select(const float* x, int hidden, int tokens, const float* router, int experts,
                   int top_k, float* logits, std::int32_t* ids, float* weights,
                   std::int32_t* bounds, std::int32_t* sorted, std::int32_t* active,
-                  std::int32_t* active_count, std::uint32_t* done, cudaStream_t stream);
+                  std::int32_t* active_count, std::uint32_t* done, cudaStream_t stream,
+                  const ExpertRouteBias& held = {}, unsigned long long* clear = nullptr);
 
 // A matrix activation that keeps each 32 values' sum in F16 (Q4_K, Q5_K and the like,
 // gguf::matrix_activation_f16_sums) is kept to sums of at most this magnitude: a row or column with
@@ -171,6 +185,11 @@ __host__ __device__ inline int f16_sum_exponent(float largest) {
 // product is unchanged and its activation's F16 sums stay finite.
 void swiglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, float* weights,
                  cudaStream_t stream);
+// swiglu_rows's middles without `weights` as the down product's matrix activation `out` of plan
+// `plan` (gguf::moe_matrix_activation of the down type over width, one without F16 sums): the
+// bytes gguf::quantize_moe_matrix_activation writes from them in `routing`'s order.
+void swiglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
+                   const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
 
 // The vector activation (Q8Rows of [pairs][width]) of a decode or verification call's BF16 middle
 // rows [pairs][width] for a down product whose vector dot reads the F16 sums
@@ -213,6 +232,11 @@ struct FfnCombineArgs {
     const float* next_norm  = nullptr;
     __nv_bfloat16* next_out = nullptr;
     Q8Rows next_q;
+    // The next MoE block's router input guessed from the new h, as block_tail's rms_norm computes
+    // it from the h its attention leaves: rms_norm(h) * guess_scale, FP32 [T][H], when given
+    // (ops/moe_expert_prefetch.h).
+    const float* guess_scale = nullptr;
+    float* guess_x           = nullptr;
 };
 void ffn_combine(const FfnCombineArgs& args, cudaStream_t stream);
 

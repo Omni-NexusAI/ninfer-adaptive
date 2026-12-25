@@ -27,6 +27,9 @@
 #include <cstdint>
 #include <cstring>
 
+#include "core/expert_route_bias.h"
+#include "ops/linear/gguf/ggml_bridge.h"
+
 namespace ninfer::models::deepseek_v41::kernels {
 
 // out[t][m] = sum_k w[m][k] x[t][k] in FP32 for w row-major [m][k] and x [n][k]: up to eight rows
@@ -62,10 +65,44 @@ struct HcSplitArgs {
 };
 void hc_split(const HcSplitArgs& args, cudaStream_t stream);
 
+// Split-K factor for fused hc_mix_split at small token counts (<= 8).
+inline constexpr int kHcMixSplits = 4;
+
+// Floats of scratch workspace needed by hc_mix_split for `tokens` rows and `mixes` projections.
+[[nodiscard]] inline constexpr std::size_t hc_mix_scratch_floats(int tokens, int mixes) noexcept {
+    const std::size_t plain = std::size_t(tokens) * std::size_t(mixes);
+    const std::size_t split =
+        std::size_t(tokens) * std::size_t(mixes + 1) * std::size_t(kHcMixSplits);
+    return plain > split ? plain : split;
+}
+
+// Fused projection + norm-squared + Sinkhorn split for a site: computes `fn . flatten(h[t])` and
+// `mean(h[t]^2)` in one pass over `h` with split-K parallelism for decode/verify widths (T <= 8),
+// falling back to gemm_f32 + hc_split for wider chunks. `scratch` holds at least
+// hc_mix_scratch_floats(tokens, (2 + streams) * streams) floats.
+struct HcMixSplitArgs {
+    const float* h     = nullptr; // [T][S][H]
+    const float* fn    = nullptr; // [M][S * H]
+    float* scratch     = nullptr; // hc_mix_scratch_floats(T, M)
+    int tokens = 0, streams = 4, hidden = 0;
+    const float* scale = nullptr; // [3]
+    const float* base  = nullptr; // [M]
+    float norm_eps = 0, hc_eps = 0;
+    int iterations = 20;
+    float* pre  = nullptr; // [T][S]
+    float* post = nullptr; // [T][S]
+    float* comb = nullptr; // [T][S][S]
+};
+void hc_mix_split(const HcMixSplitArgs& args, cudaStream_t stream);
+
 // y = bf16(sum_s mix[t][s] h[t][s]) (stream 0 when mix is null); out[t] = bf16(y * rsqrt(mean(y^2)
-// + eps) * w), and out_f32 (when given) the same BF16 values in FP32.
+// + eps) * w), and out_f32 (when given) the same BF16 values in FP32. When `guard_scale` is given
+// (non-null, requires hidden % 32 == 0 and out != nullptr), applies guard_columns to `out` in
+// registers and writes each column's power-of-two factor to `guard_scale[t]` while keeping
+// `out_f32` unguarded.
 void hc_pre_norm(const float* h, const float* mix, const float* w, int tokens, int streams,
-                 int hidden, float eps, __nv_bfloat16* out, float* out_f32, cudaStream_t stream);
+                 int hidden, float eps, __nv_bfloat16* out, float* out_f32, cudaStream_t stream,
+                 float* guard_scale = nullptr);
 
 // h[t][k] = post[t][k] y[t] + sum_j comb[t][j][k] h[t][j], in place.
 void hc_post(float* h, const float* y, const float* post, const float* comb, int tokens,
@@ -265,11 +302,13 @@ void attention_output(const __nv_bfloat16* o, int tokens, int heads, int groups,
                       __nv_bfloat16* out, cudaStream_t stream);
 
 // The router: scores s = sqrt(softplus(logits)), the top_k experts by s + bias (lower id first on
-// equal values), each weighted s / (sum of the chosen s + 1e-20) * scale. ids/weights [T][top_k].
-// With `image` (a flag per token), an image token's bias is image_bias.
+// equal values), plus held.bias for an expert the device holds (core/expert_route_bias.h), each
+// weighted s / (sum of the chosen s + 1e-20) * scale. ids/weights [T][top_k]. With `image` (a flag
+// per token), an image token's bias is image_bias.
 void route(const float* logits, const float* bias, int tokens, int experts, int top_k, float scale,
            std::int32_t* ids, float* weights, cudaStream_t stream,
-           const float* image_bias = nullptr, const std::uint8_t* image = nullptr);
+           const float* image_bias = nullptr, const std::uint8_t* image = nullptr,
+           const ExpertRouteBias& held = {});
 
 // out[r][i] = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)) for rows of [g (width);
 // u (width)] FP32 x, `x_stride` apart, g and u first multiplied by scale[r / per_token] (when
@@ -277,6 +316,13 @@ void route(const float* logits, const float* bias, int tokens, int experts, int 
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
                     cudaStream_t stream);
+// The same middles of `pairs` rows (x_stride = 2 width, per_token pairs a token) as the down
+// product's matrix activation `out` of plan `plan` (gguf::moe_matrix_activation of the down type
+// over width): the bytes gguf::quantize_moe_matrix_activation writes from them in `routing`'s
+// order.
+void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
+                           int per_token, const ops::gguf::MoeMatrixActivation& plan,
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
 
 // y[t] += the routed experts' output: sum_k weights[t * top_k + k] rows[t * top_k + k], or the
 // 2^-32 fixed-point sums fixed[t].
@@ -348,6 +394,10 @@ inline constexpr int kMarkovRank = 256;
 [[nodiscard]] std::size_t markov_scratch_bytes();
 void markov_step(const float* logits, const __nv_bfloat16* head, const __nv_bfloat16* embed,
                  int domain, std::int32_t* ids, int step, void* scratch, cudaStream_t stream);
+// A sampled step's scores: scores[v] = logits[v] + sum_r head[v][r] embed[ids[step]][r] for every
+// v < domain, the values markov_step takes the maximum of, for a sampler to draw ids[step + 1].
+void markov_scores(const float* logits, const __nv_bfloat16* head, const __nv_bfloat16* embed,
+                   int domain, const std::int32_t* ids, int step, float* scores, cudaStream_t stream);
 
 // The drafter's confidence of each row t: sigmoid(sum_i x[i] w[i] + sum_r embed[ids[t]][r]
 // w[hidden + r]) for the FP32 collapse x = sum_s pre[t][s] h[t][s] (h [T][S][H], pre [T][S]).

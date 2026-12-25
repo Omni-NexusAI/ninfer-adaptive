@@ -15,6 +15,8 @@
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/sampling.h"
 #include "core/decode_graph.h"
+#include "models/qwen3_5/execution/expert_read_ahead.h"
+#include "models/weight_read_ahead.h"
 #include "models/qwen3_5/execution/expert_runtime.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/steering.h"
@@ -239,6 +241,8 @@ struct RequestBasePlanImpl {
     bool logprobs = false;
     // With logprobs: the token ids read out exactly on the first generated token.
     std::vector<TokenId> readout_tokens;
+    // The prompt's last tokens the penalties count (runtime::ResolvedExecutionOptions).
+    std::uint32_t penalized_prompt_tokens = 0;
     // A branched read's branches (runtime::ResolvedExecutionOptions::branches), or null.
     std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
     // The speculative drafter serves this request (ExecutionOptions::speculative_drafting, or a
@@ -312,6 +316,7 @@ struct AdmissionCandidateImpl : ResourceCandidateState {
     std::shared_ptr<text::GrammarState> grammar;
     bool logprobs                             = false;
     std::vector<TokenId> readout_tokens;
+    std::uint32_t penalized_prompt_tokens     = 0;
     std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
     bool drafting                             = true;
     std::uint32_t text_kv_page_entitlement    = 0;
@@ -337,6 +342,7 @@ struct HybridQuoteImpl {
     std::shared_ptr<text::GrammarState> grammar;
     bool logprobs                             = false;
     std::vector<TokenId> readout_tokens;
+    std::uint32_t penalized_prompt_tokens     = 0;
     std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
     bool drafting                             = true;
     std::uint32_t text_kv_page_entitlement    = 0;
@@ -965,7 +971,7 @@ public:
     const KvCacheStorage kv_storage;
     const ProposalHead proposal_head;
     const ops::RopeYarn rope_yarn;
-    const std::uint32_t mtp_attention_window;
+    const MtpAttentionWindow mtp_attention_window;
 
     // A checkpoint captured under one execution profile (backend, proposal head, KV coding) must
     // never be replayed under another. Capture and reuse-lookup derive the tag from this one place:
@@ -983,6 +989,7 @@ public:
     // columns they fill.
     const bool gumbel_sampling;
     const std::size_t kv_payload_bytes;
+    const std::uint32_t kv_host_pages;
     const std::size_t graph_allowance_bytes;
     // Free device memory CUDA Graph preparation consumed at startup (instantiate, upload and one
     // launch of every executable), for comparison with graph_allowance_bytes; empty when no free
@@ -1087,6 +1094,11 @@ public:
     std::unique_ptr<execution::NativeExpertRuntime> experts;
     // LoRA adapters and control vectors on every rank; null without either.
     std::unique_ptr<execution::SteeringView> steering;
+    // One device with resident MoE experts: ordinary decode reads its guessed experts ahead.
+    std::unique_ptr<execution::ExpertReadAhead> read_ahead;
+    // One device that runs every layer: narrow decode and verification passes read each layer's
+    // weights ahead on these lanes.
+    std::unique_ptr<WeightReadAhead> weight_ahead;
     ExpertDeliveryStats expert_startup_stats;
     // One device with host or disk experts: free KV pages fund the elastic expert cache. Declared
     // after the arena, the decoder's pools and the experts, whose recall hooks it clears first.
@@ -1108,7 +1120,9 @@ public:
     // Engine commits it. The host copy of the device gather lands in logprobs_host, and
     // logprobs_armed mirrors the device flag that enables the gather, unknown after a resume.
     std::array<runtime::RawTokenLogprob,
-               kMaximumConcurrency * std::max(kMtpDecodeMaximumWidth, kDFlashVerifyMaximumWidth)>
+               std::max(kMaximumConcurrency,
+                        kMaximumSpeculativeRows *
+                            std::max(kMtpDecodeMaximumWidth, kDFlashVerifyMaximumWidth))>
         round_logprobs{};
     std::optional<PinnedHostBuffer> logprobs_host;
     std::optional<bool> logprobs_armed;
@@ -1551,9 +1565,10 @@ private:
     void hybrid_hold_drop(HybridLaneState& lane) noexcept;
 
     // Stop-string hold of a catalog Program (models::stop_hold_slots): the state where a stop
-    // string's match began, in the lane's own image past the catalog's slots. A turn that ends at
-    // that stop string returns to it before it is published, so its endpoint is the state a turn
-    // that ended there leaves, and the next turn resumes from it like from any endpoint.
+    // string's match began, in a hold image past the catalog's slots that the lane holds until it
+    // ends. A turn that ends at that stop string returns to it before it is published, so its
+    // endpoint is the state a turn that ended there leaves, and the next turn resumes from it like
+    // from any endpoint.
     struct StopHold {
         std::uint32_t frontier = 0;
         // A masked-draft backend: the frontier the image's draft context reaches.
@@ -1564,6 +1579,12 @@ private:
     };
     std::uint32_t stop_hold_slots_ = 0;
     std::array<std::optional<StopHold>, kMaximumConcurrency> stop_holds_;
+    // The hold image each lane holds (an index among the last stop_hold_slots_ pool slots), and
+    // the free ones (bit i: image i). Past kDefaultCheckpointImages lanes the images are shared.
+    std::array<std::optional<std::uint32_t>, kMaximumConcurrency> stop_hold_images_;
+    std::uint64_t stop_hold_free_ = 0;
+    // Drops the lane's hold and gives its image back.
+    void stop_hold_release(std::uint32_t lane) noexcept;
     // Drops the lane's hold and returns the pool slot a hold at `frontier` is written to, when
     // the lane keeps one.
     [[nodiscard]] std::optional<std::int32_t> stop_hold_slot(SequenceState& sequence,
@@ -1869,11 +1890,14 @@ private:
     void prepare_graphs();
     // Writes the request's sampler and its MTP proposal sampler to the lane's device records.
     void upload_sampling(std::uint32_t lane, RequestControl& request);
+    // `penalized` are the prompt's tokens the penalties count as generated ones.
     void install_sampling(SequenceState& sequence, RequestControl& request,
-                          const ops::SamplingConfig& config);
+                          const ops::SamplingConfig& config,
+                          std::span<const TokenId> penalized = {});
     void set_device_i32(Tensor& tensor, std::int32_t value);
     // Writes the adapter scales `prompt` runs under to the lane scales of the sequence's KV table
-    // row on every rank, ahead of its passes; a no-op without adapters.
+    // row on every rank, and its LoopCD-Hidden weight, ahead of its passes; a no-op without
+    // either.
     void write_lane_scales(const SequenceState& sequence, const PreparedPromptData& prompt);
     // Binds and uploads the loaded adapters and control vectors on every rank, before the graphs
     // that read them are captured.

@@ -69,6 +69,7 @@ int main() {
     outcome.metrics.prefix_cache_hit_tokens     = 300;
     outcome.metrics.speculative_draft_tokens    = 30;
     outcome.metrics.speculative_accepted_tokens = 21;
+    outcome.bad_words = ninfer::BadWordsStats{.rewinds = 2, .dropped_tokens = 5, .rewind_seconds = 0.25};
     metrics.record_done(outcome);
     metrics.record_done(outcome);
     metrics.record_failure();
@@ -109,6 +110,10 @@ int main() {
                           values.at("ninfer:reused_prompt_tokens_total") == 700.0 &&
                           values.at("ninfer:engine_recoveries_total") == 1.0,
                       "ninfer series accumulate reuse, speculation and recoveries");
+    failures += check(values.at("ninfer:bad_words_rewinds_total") == 4.0 &&
+                          values.at("ninfer:bad_words_dropped_tokens_total") == 10.0 &&
+                          values.at("ninfer:bad_words_rewind_seconds_total") == 0.5,
+                      "banned-word rewinds, dropped tokens and their delay accumulate");
     const auto at = [&](const char* series) { return values.at(series); };
     failures += check(at("ninfer:context_selections_total{source=\"root\"}") == 3.0 &&
                           at("ninfer:context_selections_total"
@@ -161,6 +166,25 @@ int main() {
     failures += check(gpu_values.count("ninfer:gpu_power_watts{device=\"3\"}") == 0 &&
                           gpu_body.find("# TYPE ninfer:gpu_power_watts gauge") != std::string::npos,
                       "a field NVML did not read gives no sample, not a zero");
+
+    // An Engine without KV pages (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next)
+    // counts its device KV in tokens, the compatibility gauges included, and publishes no pools
+    // it does not have.
+    LoadCapacity pageless      = capacity;
+    pageless.kv_capacity_pages = 0;
+    LoadSample unpaged         = sample;
+    unpaged.stats.device_main_kv_occupied_pages = 0;
+    unpaged.stats.device_kv_occupied_tokens     = 65536;
+    const auto own = samples(metrics.render(pageless, unpaged));
+    failures += check(own.at("llamacpp:kv_cache_tokens") == 65536.0 &&
+                          own.at("llamacpp:kv_cache_usage_ratio") == 0.5 &&
+                          own.at("ninfer:context_occupancy{pool=\"device_kv_tokens\"}") == 65536.0 &&
+                          own.count("ninfer:context_occupancy{pool=\"device_main_kv_pages\"}") == 0 &&
+                          own.count("ninfer:context_occupancy{pool=\"device_state_slots\"}") == 0 &&
+                          own.count("ninfer:context_occupancy{pool=\"host_kv_bytes\"}") == 1,
+                      "an Engine without KV pages reports its device KV tokens");
+    failures += check(values.at("ninfer:context_occupancy{pool=\"device_kv_tokens\"}") == 32768.0,
+                      "a paged Engine's KV tokens follow its pages");
 
     const auto empty = samples(ServeMetrics{}.render(LoadCapacity{}, LoadSample{}));
     failures += check(empty.at("llamacpp:predicted_tokens_seconds") == 0.0 &&

@@ -15,6 +15,9 @@
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/gguf/matrix_activation.cuh"
+#include "core/pdl_arch.cuh"
+#include "ops/moe_experts/moe_experts_nvfp4_tc.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -27,10 +30,17 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr int kHidden  = 2560;
-constexpr int kWidth   = 640;
-constexpr int kExperts = 512;
-constexpr int kTopK    = 10;
+// The implemented geometries: hidden 2560, experts 640 wide, ten a token (Qwen3.8-Flash-Next),
+// or hidden 2048, 512 wide, eight a token (Qwen4-35B-A3B). GgufMoeWeights::hidden selects one.
+struct Shape {
+    int hidden, width, top;
+};
+constexpr Shape kFlashNext{2560, 640, 10};
+constexpr Shape kMoeA3B{2048, 512, 8};
+constexpr int kExperts = 512; // the most a routed bank holds
+// The bound of a shared expert run on its own, which Flash-Next's latent layers call.
+constexpr int kHidden = kFlashNext.hidden;
+constexpr int kWidth  = kFlashNext.width;
 // Wider calls take the matrix kernel (up to kGgufMoeSplitTokens, for their experts with more than
 // kGgufMoeVectorPairs pairs).
 constexpr int kVectorTokens = 8;
@@ -47,6 +57,14 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("moe_experts_gguf: ") + message); }
 }
 
+bool known(std::int64_t hidden) { return hidden == kFlashNext.hidden || hidden == kMoeA3B.hidden; }
+
+Shape shape_of(std::int64_t hidden) {
+    if (hidden == kFlashNext.hidden) { return kFlashNext; }
+    if (hidden == kMoeA3B.hidden) { return kMoeA3B; }
+    throw std::invalid_argument("moe_experts_gguf: hidden 2560 or 2048 is the implemented width");
+}
+
 bool shaped(const Tensor& tensor, DType dtype, std::int32_t n0, std::int32_t n1) {
     return tensor.dtype == dtype && tensor.is_contiguous() && tensor.data != nullptr &&
            tensor.ne[0] == n0 && tensor.ne[1] == n1 && tensor.ne[2] == 1 && tensor.ne[3] == 1;
@@ -60,7 +78,7 @@ int chunk_for(std::int64_t pairs, std::int64_t experts) {
 
 gguf::MoeTable table(const GgufExpertTable& bank, int rows, int k) {
     require(bank.experts != nullptr && bank.row_bytes > 0, "an expert table is empty");
-    return gguf::MoeTable{bank.experts, bank.row_bytes, rows, k, bank.aligned16};
+    return gguf::MoeTable{bank.experts, bank.row_bytes, rows, k, bank.aligned16, bank.a4};
 }
 
 bool fusable(const GgufExpertTable& gate, const GgufExpertTable& up) {
@@ -71,8 +89,7 @@ bool fusable(const GgufExpertTable& gate, const GgufExpertTable& up) {
 // (ops/common/silu.h), so every path computes the same middle.
 __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                               __nv_bfloat16* __restrict__ out, std::int64_t count,
-                              const std::int32_t* ids = nullptr, const float* scales = nullptr,
-                              int rows = kWidth) {
+                              const std::int32_t* ids, const float* scales, int rows) {
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     if (scales != nullptr) {
@@ -84,6 +101,33 @@ __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __res
         out[i] = __float2bfloat16(portable_silu(gate[i]) * up[i]);
     }
 }
+
+// swiglu_kernel's middles of pair p, values i0 .. i0 + 3, for quantize_moe_glu_activation.
+struct SwigluMiddle {
+    const float* __restrict__ gate;
+    const float* __restrict__ up;
+    const std::int32_t* __restrict__ ids;
+    const float* __restrict__ scales;
+    int rows;
+
+    __device__ __forceinline__ float4 operator()(int p, int i0) const {
+        const std::int64_t at = std::int64_t(p) * rows + i0;
+        const float4 g        = *reinterpret_cast<const float4*>(gate + at);
+        const float4 u        = *reinterpret_cast<const float4*>(up + at);
+        const auto bf16       = [](float v) { return __bfloat162float(__float2bfloat16(v)); };
+        if (scales != nullptr) {
+            const int e = ids[p];
+            if (e < 0) { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
+            const float sg = scales[3 * e], su = scales[3 * e + 1];
+            const auto one = [&](float a, float b) {
+                return bf16(portable_silu(a * sg) * (b * su));
+            };
+            return make_float4(one(g.x, u.x), one(g.y, u.y), one(g.z, u.z), one(g.w, u.w));
+        }
+        const auto one = [&](float a, float b) { return bf16(portable_silu(a) * b); };
+        return make_float4(one(g.x, u.x), one(g.y, u.y), one(g.z, u.z), one(g.w, u.w));
+    }
+};
 
 // fixed[t][r] += each of token t's pairs' contribution weights[p] * down[p][r] in 2^-32 fixed
 // point, rounded per pair as the vector products round it. One thread per (token, row).
@@ -113,19 +157,21 @@ __global__ void decode_store_kernel(const unsigned long long* __restrict__ fixed
                                     const float* __restrict__ products,
                                     const std::int32_t* __restrict__ pairs,
                                     const std::int32_t* __restrict__ count,
-                                    const float* __restrict__ weights, int tokens,
-                                    float* __restrict__ y) {
+                                    const float* __restrict__ weights, int tokens, int hidden,
+                                    int top, float* __restrict__ y) {
+    ninfer::pdl::arch_release_wait();
+    fixed                = ninfer::pdl::arch_coherent(fixed);
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= std::int64_t(tokens) * kHidden) { return; }
+    if (i >= std::int64_t(tokens) * hidden) { return; }
     unsigned long long sum = fixed[i];
     if (products != nullptr) {
-        const int t = int(i / kHidden), r = int(i % kHidden);
+        const int t = int(i / hidden), r = int(i % hidden);
         const int n = *count;
         for (int j = 0; j < n; ++j) {
             const int pair = pairs[j];
-            if (pair / kTopK != t) { continue; }
+            if (pair / top != t) { continue; }
             sum += static_cast<unsigned long long>(
-                fixed_product(products[std::int64_t(j) * kHidden + r], weights[pair]));
+                fixed_product(products[std::int64_t(j) * hidden + r], weights[pair]));
         }
     }
     y[i] = static_cast<float>(static_cast<double>(static_cast<long long>(sum)) *
@@ -168,19 +214,21 @@ __global__ void combine_fixed_kernel(PartSet parts, float* __restrict__ y, std::
 }
 
 // fixed[pair's token][r] += weights[pair] * values[i][r] for the listed pairs, rounded per pair
-// as the vector products round theirs. One block row per listed pair.
+// as the vector products round theirs. Block row y takes listed pairs y, y + gridDim.y, ...
 __global__ void add_products_kernel(const float* __restrict__ values,
                                     const std::int32_t* __restrict__ pairs,
                                     const std::int32_t* __restrict__ count, int per_token,
-                                    const float* __restrict__ weights,
+                                    int hidden, const float* __restrict__ weights,
                                     unsigned long long* __restrict__ fixed) {
-    const int i = blockIdx.y;
-    if (i >= *count) { return; }
-    const int pair = pairs[i];
-    for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < kHidden; r += gridDim.x * blockDim.x) {
-        atomicAdd(fixed + std::int64_t(pair / per_token) * kHidden + r,
-                  static_cast<unsigned long long>(
-                      fixed_product(values[std::int64_t(i) * kHidden + r], weights[pair])));
+    const int n = *count;
+    for (int i = blockIdx.y; i < n; i += gridDim.y) {
+        const int pair = pairs[i];
+        for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < hidden;
+             r += gridDim.x * blockDim.x) {
+            atomicAdd(fixed + std::int64_t(pair / per_token) * hidden + r,
+                      static_cast<unsigned long long>(
+                          fixed_product(values[std::int64_t(i) * hidden + r], weights[pair])));
+        }
     }
 }
 
@@ -202,7 +250,7 @@ bool matrix_capable(std::int32_t tokens, std::int32_t pairs, std::int32_t expert
     return tokens > kVectorTokens &&
            (type != gguf::GgmlType::IQ1_M ||
             (iq1m_matrix && gguf::iq1m_moe_matrix_pays(gate_up, pairs, experts))) &&
-           gguf::moe_matrix_supported(type, rows, k, true);
+           gguf::moe_matrix_supported(type, rows, k, true, table.a4);
 }
 
 // The vector kernel's gate and up products of `routing`'s active experts into `middle_p`.
@@ -225,16 +273,16 @@ void vector_gate_up(const gguf::MoeRouting& routing, int active, int per_token,
 }
 
 // One bank's pass: the middle of every pair, then its weighted down product into `fixed`. The
-// experts are `width` wide: kWidth, or a device's run of the shared expert. A projection that is
+// experts are `width` wide: the geometry's, or a device's run of the shared expert. A projection that is
 // matrix_capable runs on the matrix kernel (`split.matrix`), in a call of up to
 // kGgufMoeSplitTokens tokens only for experts with more than kGgufMoeVectorPairs pairs, the others
 // then taking the vector products (`split.vector`); the middle is one plane by pair for both.
 void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t experts, int per_token,
               const float* pair_weights, const __nv_bfloat16* m, const void* activation,
               std::int32_t tokens, const GgufExpertTable& gate, const GgufExpertTable& up,
-              const GgufExpertTable& down, int width, bool device_resident, bool iq1m_matrix,
-              WorkspaceArena& workspace, unsigned long long* fixed, cudaStream_t stream,
-              const float* scales = nullptr) {
+              const GgufExpertTable& down, int hidden, int width, bool device_resident,
+              bool iq1m_matrix, WorkspaceArena& workspace, unsigned long long* fixed,
+              cudaStream_t stream, const float* scales = nullptr) {
     require(tokens <= kVectorTokens || device_resident,
             "a call of more than eight tokens needs device-resident banks");
     auto scope = workspace.scope();
@@ -243,8 +291,8 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
         return matrix_capable(tokens, pairs, experts, iq1m_matrix, gate_up, t, rows, k);
     };
     const bool gate_up_matrix =
-        matrix(gate, true, width, kHidden) && matrix(up, true, width, kHidden);
-    const bool down_matrix = matrix(down, false, kHidden, width);
+        matrix(gate, true, width, hidden) && matrix(up, true, width, hidden);
+    const bool down_matrix = matrix(down, false, hidden, width);
     // A call whose matrix projections leave its few-pair experts to the vector products.
     const bool divided = (gate_up_matrix || down_matrix) && tokens <= kGgufMoeSplitTokens;
     gguf::MoeSplitRouting split;
@@ -265,10 +313,23 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
     }
     const int active                = std::min(pairs, experts);
     const int chunk                 = divided ? kDividedVectorChunk : chunk_for(pairs, active);
-    Tensor middle                   = workspace.alloc(DType::BF16, {width, pairs});
-    auto* middle_p                  = static_cast<__nv_bfloat16*>(middle.data);
-    const gguf::MoeTable gate_table = table(gate, width, kHidden);
-    const gguf::MoeTable up_table   = table(up, width, kHidden);
+    const auto down_type            = detail::gguf_type(down.format);
+    // An undivided call whose three projections all take the matrix kernel computes the middles
+    // into the down product's activation as it quantizes them (gguf::quantize_moe_glu_activation),
+    // in the room of the BF16 middle plane it never writes.
+    const bool straight = gate_up_matrix && down_matrix && !divided;
+    Tensor middle, middle_x;
+    __nv_bfloat16* middle_p = nullptr;
+    if (straight) {
+        middle_x = workspace.alloc(
+            DType::U8,
+            {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(width, pairs))});
+    } else {
+        middle   = workspace.alloc(DType::BF16, {width, pairs});
+        middle_p = static_cast<__nv_bfloat16*>(middle.data);
+    }
+    const gguf::MoeTable gate_table = table(gate, width, hidden);
+    const gguf::MoeTable up_table   = table(up, width, hidden);
     {
         // Released before the down product's input, as moe_experts_gguf_workspace_bytes counts it.
         auto planes       = workspace.scope();
@@ -282,16 +343,17 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
             const auto gate_type = detail::gguf_type(gate.format),
                        up_type   = detail::gguf_type(up.format);
             const auto activation_bytes =
-                static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(kHidden, pairs));
+                static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(hidden, pairs));
             Tensor gate_x = workspace.alloc(DType::U8, {activation_bytes});
-            gguf::quantize_moe_matrix_activation(gate_type, m, kHidden, split.all, pairs,
-                                                 per_token, gate_x.data, stream);
+            const auto gate_plan = gguf::moe_matrix_activation(gate_type, hidden, gate.a4),
+                       up_plan   = gguf::moe_matrix_activation(up_type, hidden, up.a4);
+            gguf::quantize_moe_matrix_activation(gate_plan, m, split.all, pairs, per_token,
+                                                 gate_x.data, stream);
             Tensor up_x = gate_x;
-            if (gguf::matrix_activation_layout(up_type) !=
-                gguf::matrix_activation_layout(gate_type)) {
+            if (up_plan.layout != gate_plan.layout || up_plan.fp4 != gate_plan.fp4) {
                 up_x = workspace.alloc(DType::U8, {activation_bytes});
-                gguf::quantize_moe_matrix_activation(up_type, m, kHidden, split.all, pairs,
-                                                     per_token, up_x.data, stream);
+                gguf::quantize_moe_matrix_activation(up_plan, m, split.all, pairs, per_token,
+                                                     up_x.data, stream);
             }
             Tensor up_plane = workspace.alloc(DType::FP32, {width, pairs});
             gguf::moe_matrix_product(gate_type, gate_table, split.matrix, active, pairs, true,
@@ -307,11 +369,19 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
                                          gguf::MoeOutput{.f32 = static_cast<float*>(up_plane.data)},
                                          chunk, stream);
             }
-            const std::int64_t count = std::int64_t(width) * pairs;
-            swiglu_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
-                gate_p, static_cast<const float*>(up_plane.data), middle_p, count, ids_p, scales,
-                width);
-            CUDA_CHECK(cudaGetLastError());
+            if (straight) {
+                gguf::quantize_moe_glu_activation(
+                    gguf::moe_matrix_activation(down_type, width, down.a4), split.all, pairs,
+                    SwigluMiddle{gate_p, static_cast<const float*>(up_plane.data), ids_p, scales,
+                                 width},
+                    middle_x.data, stream);
+            } else {
+                const std::int64_t count = std::int64_t(width) * pairs;
+                swiglu_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+                    gate_p, static_cast<const float*>(up_plane.data), middle_p, count, ids_p,
+                    scales, width);
+                CUDA_CHECK(cudaGetLastError());
+            }
             if (divided && scales == nullptr) {
                 vector_gate_up(split.vector, active, per_token, activation, tokens, gate, up,
                                gate_table, up_table, gate_p, middle_p, chunk, stream);
@@ -335,8 +405,7 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
                            up_table, gate_p, middle_p, chunk, stream);
         }
     }
-    const auto down_type = detail::gguf_type(down.format);
-    const gguf::MoeTable down_table = table(down, kHidden, width);
+    const gguf::MoeTable down_table = table(down, hidden, width);
     // The vector kernel's down products of `routing`'s experts into `out`.
     const auto down_vector = [&](const gguf::MoeRouting& routing, const gguf::MoeOutput& out) {
         Tensor middle_q = workspace.alloc(
@@ -352,15 +421,14 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
     // The middle in routing order, its values padded to whole 256-value steps. In a divided call
     // the vector products write their experts' rows beside the matrix kernel's, and one pass adds
     // every pair's weighted row into the fixed-point sum, rounded as the vector products round it.
-    Tensor middle_x;
-    if (down_matrix) {
+    if (down_matrix && !straight) {
         middle_x = workspace.alloc(
             DType::U8,
             {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(width, pairs))});
-        gguf::quantize_moe_matrix_activation(down_type, middle_p, width, split.all, pairs, 1,
-                                             middle_x.data, stream);
+        gguf::quantize_moe_matrix_activation(gguf::moe_matrix_activation(down_type, width, down.a4),
+                                             middle_p, split.all, pairs, 1, middle_x.data, stream);
     }
-    Tensor down_plane = workspace.alloc(DType::FP32, {kHidden, pairs});
+    Tensor down_plane = workspace.alloc(DType::FP32, {hidden, pairs});
     auto* down_p      = static_cast<float*>(down_plane.data);
     if (down_matrix) {
         gguf::moe_matrix_product(down_type, down_table, split.matrix, active, pairs, true,
@@ -369,10 +437,10 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
     if (!down_matrix || divided) {
         down_vector(down_matrix ? split.vector : split.all, gguf::MoeOutput{.f32 = down_p});
     }
-    const std::int64_t count = std::int64_t(kHidden) * tokens;
+    const std::int64_t count = std::int64_t(hidden) * tokens;
     accumulate_fixed_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
         down_p, pair_weights, static_cast<const std::int32_t*>(routing_ids.data), per_token,
-        kHidden, count, fixed, scales);
+        hidden, count, fixed, scales);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -407,8 +475,8 @@ void run_shared_vector(const float* shared_weights, const void* activation, std:
     const int chunk                 = chunk_for(tokens, 1);
     Tensor middle                   = workspace.alloc(DType::BF16, {width, tokens});
     auto* middle_p                  = static_cast<__nv_bfloat16*>(middle.data);
-    const gguf::MoeTable gate_table = table(banks.shared_gate, width, kHidden);
-    const gguf::MoeTable up_table   = table(banks.shared_up, width, kHidden);
+    const gguf::MoeTable gate_table = table(banks.shared_gate, width, banks.hidden);
+    const gguf::MoeTable up_table   = table(banks.shared_up, width, banks.hidden);
     if (fusable(banks.shared_gate, banks.shared_up)) {
         gguf::moe_vector_swiglu(detail::gguf_type(banks.shared_gate.format), gate_table, up_table,
                                 routing, 1, 1, activation, tokens, middle_p, chunk, stream);
@@ -426,20 +494,22 @@ void run_shared_vector(const float* shared_weights, const void* activation, std:
         DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(width, tokens))});
     gguf::quantize_vector_activation(middle_p, width, tokens, nullptr, middle_q.data, stream);
     gguf::moe_vector_product(
-        detail::gguf_type(banks.shared_down.format), table(banks.shared_down, kHidden, width),
+        detail::gguf_type(banks.shared_down.format), table(banks.shared_down, banks.hidden, width),
         routing, 1, 1, 1, middle_q.data, tokens,
         gguf::MoeOutput{.weighted = fixed, .weights = shared_weights}, chunk, stream);
 }
 
 } // namespace
 
-std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens, bool scaled) {
-    require(tokens > 0, "tokens must be positive");
-    const std::int32_t pairs = tokens * kTopK;
+std::size_t moe_experts_gguf_workspace_bytes(std::int32_t hidden, std::int32_t experts,
+                                             std::int32_t tokens, bool scaled) {
+    require(tokens > 0 && experts > 0, "tokens and experts must be positive");
+    const Shape g            = shape_of(hidden);
+    const std::int32_t pairs = tokens * g.top;
     WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::U8,
-                       {static_cast<std::int32_t>(gguf::vector_activation_bytes(kHidden, tokens))});
-    (void)layout.alloc(DType::I64, {kHidden, tokens});
+    (void)layout.alloc(
+        DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(g.hidden, tokens))});
+    (void)layout.alloc(DType::I64, {g.hidden, tokens});
     (void)layout.alloc(DType::I32, {tokens});
     // The larger of the two banks' passes, which run one after the other in the same scope: the
     // routing (with its split in a wide call) and the middle, then gate and up (the vector path's
@@ -449,61 +519,70 @@ std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens, bool scaled) {
     const bool wide = tokens > kVectorTokens;
     (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(
                                       wide && tokens <= kGgufMoeSplitTokens
-                                          ? gguf::moe_split_routing_bytes(kExperts, pairs)
-                                          : gguf::moe_routing_bytes(kExperts, pairs))});
-    (void)layout.alloc(DType::BF16, {kWidth, pairs});
+                                          ? gguf::moe_split_routing_bytes(experts, pairs)
+                                          : gguf::moe_routing_bytes(experts, pairs))});
+    (void)layout.alloc(DType::BF16, {g.width, pairs});
     {
         auto planes = layout.scope();
-        (void)layout.alloc(DType::FP32, {kWidth, pairs});
-        if (scaled && !wide) { (void)layout.alloc(DType::FP32, {kWidth, pairs}); }
+        (void)layout.alloc(DType::FP32, {g.width, pairs});
+        if (scaled && !wide) { (void)layout.alloc(DType::FP32, {g.width, pairs}); }
         if (wide) {
             const auto activation_bytes =
-                static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(kHidden, pairs));
+                static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(g.hidden, pairs));
             (void)layout.alloc(DType::U8, {activation_bytes});
             (void)layout.alloc(DType::U8, {activation_bytes});
-            (void)layout.alloc(DType::FP32, {kWidth, pairs});
+            (void)layout.alloc(DType::FP32, {g.width, pairs});
         }
     }
     if (wide) {
         (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(
-                                          gguf::moe_matrix_activation_bytes(kWidth, pairs))});
-        (void)layout.alloc(DType::FP32, {kHidden, pairs});
+                                          gguf::moe_matrix_activation_bytes(g.width, pairs))});
+        (void)layout.alloc(DType::FP32, {g.hidden, pairs});
     } else if (scaled) {
-        (void)layout.alloc(DType::FP32, {kHidden, pairs});
+        (void)layout.alloc(DType::FP32, {g.hidden, pairs});
     }
     if (!wide || tokens <= kGgufMoeSplitTokens) {
         (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(
-                                          gguf::vector_activation_bytes(kWidth, pairs))});
+                                          gguf::vector_activation_bytes(g.width, pairs))});
     }
-    return std::max(layout.peak_bytes(1), moe_experts_gguf_decode_workspace_bytes(tokens));
+    return std::max(layout.peak_bytes(1), moe_experts_gguf_decode_workspace_bytes(hidden, tokens));
 }
 
 namespace {
 void require_shared_width(const GgufMoeWeights& banks) {
-    require(banks.shared_width > 0 && banks.shared_width <= kWidth && banks.shared_width % 32 == 0,
-            "the shared expert's width must be a multiple of 32 in (0, 640]");
+    const Shape g = shape_of(banks.hidden);
+    require(banks.shared_width > 0 && banks.shared_width <= g.width && banks.shared_width % 32 == 0,
+            "the shared expert's width must be a multiple of 32 up to the experts' width");
 }
 
-void check_stage_inputs(const Tensor& m, const Tensor& ids, const Tensor& weights) {
+// The call's geometry (banks.hidden), with m, ids and weights in it.
+Shape check_stage_inputs(const Tensor& m, const Tensor& ids, const Tensor& weights,
+                         const GgufMoeWeights& banks) {
+    const Shape g             = shape_of(banks.hidden);
     const std::int32_t tokens = m.ne[1];
-    require(tokens > 0 && shaped(m, DType::BF16, kHidden, tokens), "m must be BF16 [2560, tokens]");
-    require(tokens * kTopK <= 65535, "at most 6553 tokens per call");
-    require(shaped(ids, DType::I32, kTopK, tokens), "ids must be I32 [10, tokens]");
-    require(shaped(weights, DType::FP32, kTopK, tokens), "weights must be FP32 [10, tokens]");
+    require(tokens > 0 && shaped(m, DType::BF16, g.hidden, tokens),
+            "m must be BF16 [hidden, tokens]");
+    require(shaped(ids, DType::I32, g.top, tokens), "ids must be I32 [top-k, tokens]");
+    require(shaped(weights, DType::FP32, g.top, tokens), "weights must be FP32 [top-k, tokens]");
+    return g;
 }
 } // namespace
 
 GgufMoeStage moe_experts_gguf_begin(const Tensor& m, WorkspaceArena& workspace,
                                     cudaStream_t stream) {
     const std::int32_t tokens = m.ne[1];
-    require(tokens > 0 && shaped(m, DType::BF16, kHidden, tokens), "m must be BF16 [2560, tokens]");
+    const Shape g             = shape_of(m.ne[0]);
+    require(tokens > 0 && shaped(m, DType::BF16, g.hidden, tokens),
+            "m must be BF16 [hidden, tokens]");
     GgufMoeStage stage;
     stage.tokens      = tokens;
+    stage.hidden      = g.hidden;
+    stage.top         = g.top;
     Tensor activation = workspace.alloc(
-        DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(kHidden, tokens))});
-    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(m.data), kHidden, tokens,
+        DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(g.hidden, tokens))});
+    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(m.data), g.hidden, tokens,
                                      nullptr, activation.data, stream);
-    Tensor fixed = workspace.alloc(DType::I64, {kHidden, tokens});
+    Tensor fixed = workspace.alloc(DType::I64, {g.hidden, tokens});
     CUDA_CHECK(cudaMemsetAsync(fixed.data, 0, fixed.bytes(), stream));
     stage.activation = activation.data;
     stage.fixed      = static_cast<unsigned long long*>(fixed.data);
@@ -514,13 +593,15 @@ void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tens
                           const Tensor& weights, const Tensor* shared,
                           const GgufMoeWeights& banks, WorkspaceArena& workspace,
                           cudaStream_t stream) {
-    check_stage_inputs(m, ids, weights);
-    require(m.ne[1] == stage.tokens && stage.fixed != nullptr, "the stage began with other tokens");
-    require(banks.experts >= kTopK && banks.experts <= kExperts, "experts must be in [10, 512]");
+    const Shape g = check_stage_inputs(m, ids, weights, banks);
+    require(m.ne[1] == stage.tokens && stage.fixed != nullptr && stage.hidden == g.hidden,
+            "the stage began with other tokens");
+    require(banks.experts >= g.top && banks.experts <= kExperts,
+            "experts must be in [top-k, 512]");
     const std::int32_t tokens = stage.tokens;
     const auto* m_p           = static_cast<const __nv_bfloat16*>(m.data);
-    run_bank(ids, tokens * kTopK, banks.experts, kTopK, static_cast<const float*>(weights.data),
-             m_p, stage.activation, tokens, banks.gate, banks.up, banks.down, kWidth,
+    run_bank(ids, tokens * g.top, banks.experts, g.top, static_cast<const float*>(weights.data),
+             m_p, stage.activation, tokens, banks.gate, banks.up, banks.down, g.hidden, g.width,
              banks.device_resident, banks.iq1m_matrix, workspace, stage.fixed, stream,
              banks.expert_scales);
     if (shared != nullptr) {
@@ -533,8 +614,8 @@ void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tens
         CUDA_CHECK(cudaMemsetAsync(shared_ids.data, 0, shared_ids.bytes(), stream));
         run_bank(shared_ids, tokens, 1, 1, static_cast<const float*>(shared->data), m_p,
                  stage.activation, tokens, banks.shared_gate, banks.shared_up, banks.shared_down,
-                 banks.shared_width, banks.device_resident, banks.iq1m_matrix, workspace,
-                 stage.fixed, stream);
+                 g.hidden, banks.shared_width, banks.device_resident, banks.iq1m_matrix,
+                 workspace, stage.fixed, stream);
     }
 }
 
@@ -542,18 +623,20 @@ void moe_experts_gguf_add_products(const GgufMoeStage& stage, const float* value
                                    const std::int32_t* pairs, const std::int32_t* count,
                                    std::int32_t max_count, const Tensor& weights,
                                    cudaStream_t stream) {
-    require(stage.fixed != nullptr && max_count >= 0 && max_count <= stage.tokens * kTopK,
+    require(stage.fixed != nullptr && max_count >= 0 && max_count <= stage.tokens * stage.top,
             "invalid product count");
     if (max_count == 0) { return; }
-    add_products_kernel<<<dim3(5, static_cast<unsigned>(max_count)), 512, 0, stream>>>(
-        values, pairs, count, kTopK, static_cast<const float*>(weights.data), stage.fixed);
+    add_products_kernel<<<dim3(static_cast<unsigned>((stage.hidden + 511) / 512),
+                               static_cast<unsigned>(std::min(max_count, 65535))),
+                          512, 0, stream>>>(values, pairs, count, stage.top, stage.hidden,
+                                            static_cast<const float*>(weights.data), stage.fixed);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void moe_experts_gguf_finish(const GgufMoeStage& stage, Tensor& y, cudaStream_t stream) {
-    require(stage.fixed != nullptr && shaped(y, DType::FP32, kHidden, stage.tokens),
-            "y must be FP32 [2560, tokens]");
-    const std::int64_t count = std::int64_t(kHidden) * stage.tokens;
+    require(stage.fixed != nullptr && shaped(y, DType::FP32, stage.hidden, stage.tokens),
+            "y must be FP32 [hidden, tokens]");
+    const std::int64_t count = std::int64_t(stage.hidden) * stage.tokens;
     store_fixed_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
         stage.fixed, static_cast<float*>(y.data), count);
     CUDA_CHECK(cudaGetLastError());
@@ -568,15 +651,29 @@ const std::uint8_t* const* table_of(const GgufExpertTable& table) {
 } // namespace
 
 namespace {
-bool down_fits(const GgufExpertTable& table) {
-    return kWidth % gguf_block_shape(table.format).elements == 0;
+bool down_fits(const GgufExpertTable& table, int width) {
+    return width % gguf_block_shape(table.format).elements == 0;
 }
 
 // The shared expert takes the fused decode kernels too when it is whole, its gate and up share a
 // block type and its down rows split into whole blocks; otherwise the generic vector path.
 bool shared_decodes(const GgufMoeWeights& banks) {
-    return banks.shared_width == kWidth && fusable(banks.shared_gate, banks.shared_up) &&
-           down_fits(banks.shared_down);
+    if (!known(banks.hidden)) { return false; }
+    const Shape g = shape_of(banks.hidden);
+    return banks.shared_width == g.width && fusable(banks.shared_gate, banks.shared_up) &&
+           down_fits(banks.shared_down, g.width);
+}
+
+// The words of a decode call's sum, zeroed by its preparation: the fixed-point sum
+// [tokens][hidden], a completion counter, then the up launches' counts of every pair's middle
+// groups [pairs][width / 32] (32-bit, two to a word).
+std::int32_t sum_words(std::int32_t hidden, std::int32_t width, std::int32_t pairs,
+                       std::int32_t tokens) {
+    return hidden * tokens + 1 + (pairs * (width / 32) + 1) / 2;
+}
+
+unsigned int* group_counts(unsigned long long* fixed, std::int32_t hidden, std::int32_t tokens) {
+    return reinterpret_cast<unsigned int*>(fixed + std::int64_t(hidden) * tokens + 1);
 }
 
 // The prepared inputs of a decode call: q8_1 values, (d, sum) and integer sums per 32 values.
@@ -596,53 +693,71 @@ Prepared prepared_at(void* base, std::int32_t k, std::int32_t columns) {
     auto* sum = reinterpret_cast<int*>(ds + std::size_t(columns) * (k / 32));
     return {qs, ds, sum};
 }
+
+// Whether a decode call's routed experts take the tensor-core form (moe_experts_nvfp4_tc.h): NVFP4
+// device banks at 16-byte boundaries, the owner's permission and BF16 tensor cores.
+bool tensor_core(const GgufMoeWeights& banks) {
+    const auto whole = [](const GgufExpertTable& table) {
+        return table.format == QType::GGUF_NVFP4 && table.aligned16;
+    };
+    return banks.tensor_core && banks.device_resident && whole(banks.gate) && whole(banks.up) &&
+           whole(banks.down) && detail::nvfp4_tc_device();
+}
 } // namespace
 
 bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks, std::int32_t tokens) {
-    return banks.expert_scales == nullptr && tokens > 0 && tokens <= kVectorTokens &&
-           fusable(banks.gate, banks.up) && down_fits(banks.down);
+    // The fused kernels apply an expert's multipliers in their NVFP4 instances only; banks of
+    // another format with multipliers take the bank pass.
+    const bool scales = banks.expert_scales == nullptr || (banks.gate.format == QType::GGUF_NVFP4 &&
+                                                           banks.up.format == QType::GGUF_NVFP4 &&
+                                                           banks.down.format == QType::GGUF_NVFP4);
+    return known(banks.hidden) && scales && tokens > 0 && tokens <= kVectorTokens &&
+           fusable(banks.gate, banks.up) && down_fits(banks.down, shape_of(banks.hidden).width);
 }
 
-std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t tokens) {
+std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t hidden, std::int32_t tokens) {
+    const Shape g = shape_of(hidden);
     WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::BF16, {kWidth, tokens * kTopK});
-    (void)layout.alloc(DType::BF16, {kWidth, tokens});
-    (void)layout.alloc(DType::I64, {kHidden * tokens + 1});
+    (void)layout.alloc(DType::BF16, {g.width, tokens * g.top});
+    (void)layout.alloc(DType::BF16, {g.width, tokens});
+    (void)layout.alloc(DType::I64, {sum_words(g.hidden, g.width, tokens * g.top, tokens)});
     (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(gguf::MoeDecodeRecord)) *
-                                   tokens * kTopK});
-    (void)layout.alloc(DType::U8, {prepared_bytes(kHidden, tokens)});
-    (void)layout.alloc(DType::U8, {prepared_bytes(kWidth, tokens * kTopK)});
+                                   tokens * g.top});
+    (void)layout.alloc(DType::U8, {prepared_bytes(g.hidden, tokens)});
+    (void)layout.alloc(DType::U8, {prepared_bytes(g.width, tokens * g.top)});
+    // The tensor-core form's inputs take less than the two prepared planes it leaves out.
     // A shared expert on the generic path: its activation, ids and the bank pass's workspace.
-    (void)layout.alloc(DType::U8,
-                       {static_cast<std::int32_t>(gguf::vector_activation_bytes(kHidden, tokens))});
+    (void)layout.alloc(
+        DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(g.hidden, tokens))});
     (void)layout.alloc(DType::I32, {tokens});
     (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(gguf::moe_routing_bytes(1, tokens))});
-    (void)layout.alloc(DType::BF16, {kWidth, tokens});
-    (void)layout.alloc(DType::FP32, {kWidth, tokens});
+    (void)layout.alloc(DType::BF16, {g.width, tokens});
+    (void)layout.alloc(DType::FP32, {g.width, tokens});
     (void)layout.alloc(DType::U8,
-                       {static_cast<std::int32_t>(gguf::vector_activation_bytes(kWidth, tokens))});
+                       {static_cast<std::int32_t>(gguf::vector_activation_bytes(g.width, tokens))});
     return layout.peak_bytes(1);
 }
 
 namespace {
-// The shared expert of a decode call, weighted into its fixed-point sum: the fused decode kernels
-// when its banks allow them, else the generic vector path.
-void run_shared(const Tensor& m, const Tensor& shared, const GgufMoeWeights& banks,
-                WorkspaceArena& workspace, const GgufMoeDecode& out, int chunk,
-                cudaStream_t stream) {
+// The shared expert's gate and up of a decode call through the fused decode kernels, its middles
+// into the call's state. It reads the call's prepared inputs when its gate reads them in the
+// routed gate's form, else quantizes them itself.
+void run_shared_up(const Tensor& m, const GgufMoeWeights& banks, const GgufMoeDecode& out,
+                   int chunk, cudaStream_t stream) {
     const std::int32_t tokens = out.tokens;
-    if (!shared_decodes(banks)) {
-        Tensor activation = workspace.alloc(
-            DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(kHidden, tokens))});
-        gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(m.data), kHidden,
-                                         tokens, nullptr, activation.data, stream);
-        run_shared_vector(static_cast<const float*>(shared.data), activation.data, tokens,
-                          banks, workspace, out.fixed, stream);
-        return;
-    }
-    // The shared expert quantizes its inputs and middles itself: its block types may differ.
+    const Shape g             = shape_of(banks.hidden);
     gguf::MoeDecodeUpArgs shared_up;
+    if (out.inputs != nullptr &&
+        gguf::moe_decode_transposed(detail::gguf_type(banks.shared_gate.format)) ==
+            gguf::moe_decode_transposed(detail::gguf_type(banks.gate.format))) {
+        const Prepared inputs = prepared_at(out.inputs, g.hidden, tokens);
+        shared_up.qs          = inputs.qs;
+        shared_up.ds          = inputs.ds;
+        shared_up.qsum        = inputs.qsum;
+    }
     shared_up.m         = static_cast<const __nv_bfloat16*>(m.data);
+    shared_up.k         = g.hidden;
+    shared_up.rows      = g.width;
     shared_up.slots     = tokens;
     shared_up.per_token = 1;
     shared_up.gate      = table_of(banks.shared_gate);
@@ -650,7 +765,16 @@ void run_shared(const Tensor& m, const Tensor& shared, const GgufMoeWeights& ban
     shared_up.row_bytes = banks.shared_gate.row_bytes;
     shared_up.middle    = static_cast<__nv_bfloat16*>(out.shared_middle);
     gguf::moe_decode_up(detail::gguf_type(banks.shared_gate.format), shared_up, chunk, stream);
+}
+
+// Its down rows over those middles (which it quantizes itself), weighted into the sum.
+void run_shared_down(const Tensor& shared, const GgufMoeWeights& banks, const GgufMoeDecode& out,
+                     int chunk, cudaStream_t stream) {
+    const std::int32_t tokens = out.tokens;
+    const Shape g             = shape_of(banks.hidden);
     gguf::MoeDecodeDownArgs down;
+    down.rows      = g.hidden;
+    down.k         = g.width;
     down.ids_a     = nullptr;
     down.slots     = tokens;
     down.per_token = 1;
@@ -662,67 +786,126 @@ void run_shared(const Tensor& m, const Tensor& shared, const GgufMoeWeights& ban
     down.tokens    = tokens;
     gguf::moe_decode_down(detail::gguf_type(banks.shared_down.format), down, chunk, stream);
 }
+
+// The shared expert of a decode call, weighted into its fixed-point sum: the fused decode kernels
+// when its banks allow them, else the generic vector path.
+void run_shared(const Tensor& m, const Tensor& shared, const GgufMoeWeights& banks,
+                WorkspaceArena& workspace, const GgufMoeDecode& out, int chunk,
+                cudaStream_t stream) {
+    const std::int32_t tokens = out.tokens;
+    if (!shared_decodes(banks)) {
+        const int hidden  = banks.hidden;
+        Tensor activation = workspace.alloc(
+            DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(hidden, tokens))});
+        gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(m.data), hidden, tokens,
+                                         nullptr, activation.data, stream);
+        run_shared_vector(static_cast<const float*>(shared.data), activation.data, tokens, banks,
+                          workspace, out.fixed, stream);
+        return;
+    }
+    run_shared_up(m, banks, out, chunk, stream);
+    run_shared_down(shared, banks, out, chunk, stream);
+}
 } // namespace
 
 namespace {
 
-// The decode form's begin, with the shared expert when `shared` is given.
-GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* shared,
-                           const GgufMoeWeights& banks, WorkspaceArena& workspace,
-                           cudaStream_t stream, const GgufMoeSide* side) {
-    const std::int32_t tokens = m.ne[1];
-    require(shaped(m, DType::BF16, kHidden, tokens) && moe_experts_gguf_decode_supported(banks, tokens),
-            "decode form: m must be BF16 [2560, 1..8] over fusable banks");
-    require(shaped(ids, DType::I32, kTopK, tokens), "ids must be I32 [10, tokens]");
-    require(shared == nullptr || (shared->dtype == DType::FP32 && shared->numel() == tokens),
-            "shared must be FP32 [tokens]");
-    if (shared != nullptr) { require_shared_width(banks); }
+// A decode call's buffers, from the workspace scope the caller keeps open to finish.
+GgufMoeDecode decode_buffers(std::int32_t tokens, const Shape& g, const GgufMoeWeights& banks,
+                             WorkspaceArena& workspace) {
     GgufMoeDecode out;
     out.tokens = tokens;
-    out.middle        = workspace.alloc(DType::BF16, {kWidth, tokens * kTopK}).data;
-    out.shared_middle = workspace.alloc(DType::BF16, {kWidth, tokens}).data;
-    out.fixed = static_cast<unsigned long long*>(workspace.alloc(DType::I64, {kHidden * tokens + 1}).data);
+    out.hidden = g.hidden;
+    out.width  = g.width;
+    out.top    = g.top;
+    const std::int32_t pairs = tokens * g.top;
+    out.middle        = workspace.alloc(DType::BF16, {g.width, pairs}).data;
+    out.shared_middle = workspace.alloc(DType::BF16, {g.width, tokens}).data;
+    const std::int32_t words = sum_words(g.hidden, g.width, pairs, tokens);
+    out.fixed = static_cast<unsigned long long*>(workspace.alloc(DType::I64, {words}).data);
     out.records = workspace.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(gguf::MoeDecodeRecord)) *
-                                              tokens * kTopK}).data;
-    out.inputs  = workspace.alloc(DType::U8, {prepared_bytes(kHidden, tokens)}).data;
-    out.middles = workspace.alloc(DType::U8, {prepared_bytes(kWidth, tokens * kTopK)}).data;
-    const int chunk = decode_chunk(tokens);
-    // Once for every block: the slots' pairs, the inputs quantized, the sum zeroed.
-    const Prepared inputs = prepared_at(out.inputs, kHidden, tokens);
+                                              pairs}).data;
+    out.tensor_core = tensor_core(banks);
+    if (out.tensor_core) {
+        out.permuted = workspace.alloc(DType::BF16, {g.hidden, tokens}).data;
+        return out;
+    }
+    out.inputs  = workspace.alloc(DType::U8, {prepared_bytes(g.hidden, tokens)}).data;
+    out.middles = workspace.alloc(DType::U8, {prepared_bytes(g.width, pairs)}).data;
+    return out;
+}
+
+// The preparation of a call: the tokens' inputs quantized once for all blocks and the sum zeroed,
+// with every slot's pairs listed when `ids` is given (else the up blocks scan the ids). The
+// tensor-core form reorders the inputs instead, and its up blocks always list the pairs.
+void prepare(const Tensor& m, const std::int32_t* ids, const GgufMoeWeights& banks,
+             const GgufMoeDecode& out, cudaStream_t stream) {
+    const Shape g            = shape_of(banks.hidden);
+    const std::int32_t pairs = out.tokens * g.top;
+    if (out.tensor_core) {
+        detail::Nvfp4TcPrepArgs prep;
+        prep.m          = static_cast<const __nv_bfloat16*>(m.data);
+        prep.k          = g.hidden;
+        prep.tokens     = out.tokens;
+        prep.permuted   = static_cast<std::uint32_t*>(out.permuted);
+        prep.zero       = out.fixed;
+        prep.zero_count = sum_words(g.hidden, g.width, pairs, out.tokens);
+        detail::nvfp4_tc_prep(prep, stream);
+        return;
+    }
+    const Prepared inputs    = prepared_at(out.inputs, g.hidden, out.tokens);
     gguf::MoeDecodePrepArgs prep;
     prep.m          = static_cast<const __nv_bfloat16*>(m.data);
-    prep.tokens     = tokens;
-    prep.ids        = static_cast<const std::int32_t*>(ids.data);
-    prep.slots      = tokens * kTopK;
-    prep.per_token  = kTopK;
+    prep.k          = g.hidden;
+    prep.tokens     = out.tokens;
+    prep.ids        = ids;
+    prep.slots      = ids != nullptr ? pairs : 0;
+    prep.per_token  = g.top;
     prep.records    = static_cast<gguf::MoeDecodeRecord*>(out.records);
     prep.qs         = inputs.qs;
     prep.ds         = inputs.ds;
     prep.qsum       = inputs.qsum;
     prep.zero       = out.fixed;
-    prep.zero_count = kHidden * tokens + 1;
+    prep.zero_count = sum_words(g.hidden, g.width, pairs, out.tokens);
     gguf::moe_decode_prep(detail::gguf_type(banks.gate.format), prep, stream);
-    const Prepared middles = prepared_at(out.middles, kWidth, tokens * kTopK);
-    gguf::MoeDecodeUpArgs up;
-    up.m          = static_cast<const __nv_bfloat16*>(m.data);
-    up.ids        = static_cast<const std::int32_t*>(ids.data);
-    up.slots      = tokens * kTopK;
-    up.per_token  = kTopK;
-    up.gate       = table_of(banks.gate);
-    up.up         = table_of(banks.up);
-    up.row_bytes  = banks.gate.row_bytes;
-    up.middle     = static_cast<__nv_bfloat16*>(out.middle);
-    up.records    = prep.records;
-    up.qs         = inputs.qs;
-    up.ds         = inputs.ds;
-    up.qsum       = inputs.qsum;
-    up.middle_qs         = middles.qs;
-    up.middle_ds         = middles.ds;
-    up.middle_qsum       = middles.qsum;
-    up.middle_transposed = gguf::moe_decode_transposed(detail::gguf_type(banks.down.format));
+}
+
+// The decode form's begin, with the shared expert when `shared` is given; `opened` is the call's
+// state from moe_experts_gguf_decode_open (its buffers, prepared beside the routing).
+GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* shared,
+                           const GgufMoeWeights& banks, WorkspaceArena& workspace,
+                           cudaStream_t stream, const GgufMoeSide* side,
+                           const GgufMoeDecode* opened) {
+    const std::int32_t tokens = m.ne[1];
+    require(moe_experts_gguf_decode_supported(banks, tokens), "decode form: unsupported banks");
+    const Shape g = shape_of(banks.hidden);
+    require(shaped(m, DType::BF16, g.hidden, tokens), "decode form: m must be BF16 [hidden, 1..8]");
+    require(shaped(ids, DType::I32, g.top, tokens), "ids must be I32 [top, tokens]");
+    require(shared == nullptr || (shared->dtype == DType::FP32 && shared->numel() == tokens),
+            "shared must be FP32 [tokens]");
+    if (shared != nullptr) { require_shared_width(banks); }
+    require(opened == nullptr || (opened->tokens == tokens && opened->hidden == g.hidden &&
+                                  opened->prepared != nullptr),
+            "decode form: the opened state must be the call's");
+    require(opened == nullptr || !opened->shared_begun || (shared != nullptr && side != nullptr),
+            "decode form: the opened state began the shared expert");
+    GgufMoeDecode out =
+        opened != nullptr ? *opened : decode_buffers(tokens, g, banks, workspace);
+    require(out.tensor_core == tensor_core(banks), "decode form: the opened state's banks differ");
+    if (opened == nullptr) { out.read_ahead = side != nullptr && side->read_ahead; }
+    const std::int32_t pairs = tokens * g.top;
+    const int chunk          = decode_chunk(tokens);
+    if (opened != nullptr) {
+        // The inputs and the zeroed sum come from the side stream; the up blocks list the pairs.
+        CUDA_CHECK(cudaStreamWaitEvent(stream, opened->prepared, 0));
+        out.prepared = nullptr;
+    } else {
+        prepare(m, static_cast<const std::int32_t*>(ids.data), banks, out, stream);
+    }
     // The shared expert after the preparation has zeroed the sum, on the side stream when given:
     // it reads only the inputs and adds into the sum, whose integer additions commute.
-    if (shared != nullptr) {
+    const auto run_shared_expert = [&] {
+        if (shared == nullptr) { return; }
         cudaStream_t shared_stream = stream;
         if (side != nullptr) {
             CUDA_CHECK(cudaEventRecord(side->fork, stream));
@@ -730,20 +913,96 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
             shared_stream = side->stream;
             out.join      = side->join;
         }
-        run_shared(m, *shared, banks, workspace, out, chunk, shared_stream);
+        if (out.shared_begun) {
+            // Open ran its gate and up beside the routing; the down rows take the router's weight.
+            run_shared_down(*shared, banks, out, chunk, shared_stream);
+        } else {
+            run_shared(m, *shared, banks, workspace, out, chunk, shared_stream);
+        }
         if (side != nullptr) { CUDA_CHECK(cudaEventRecord(side->join, side->stream)); }
+    };
+    if (out.tensor_core) {
+        run_shared_expert();
+        detail::Nvfp4TcUpArgs up;
+        up.permuted  = static_cast<const std::uint32_t*>(out.permuted);
+        up.k         = g.hidden;
+        up.rows      = g.width;
+        up.ids       = static_cast<const std::int32_t*>(ids.data);
+        up.slots     = pairs;
+        up.per_token = g.top;
+        up.gate      = table_of(banks.gate);
+        up.up        = table_of(banks.up);
+        up.row_bytes = banks.gate.row_bytes;
+        up.scales    = banks.expert_scales;
+        up.middle    = static_cast<__nv_bfloat16*>(out.middle);
+        detail::nvfp4_tc_up(up, out.read_ahead, stream);
+        return out;
     }
+    const Prepared inputs  = prepared_at(out.inputs, g.hidden, tokens);
+    const Prepared middles = prepared_at(out.middles, g.width, pairs);
+    gguf::MoeDecodeUpArgs up;
+    up.m          = static_cast<const __nv_bfloat16*>(m.data);
+    up.k          = g.hidden;
+    up.rows       = g.width;
+    up.ids        = static_cast<const std::int32_t*>(ids.data);
+    up.slots      = pairs;
+    up.per_token  = g.top;
+    up.gate       = table_of(banks.gate);
+    up.up         = table_of(banks.up);
+    up.row_bytes  = banks.gate.row_bytes;
+    up.middle     = static_cast<__nv_bfloat16*>(out.middle);
+    if (opened != nullptr) {
+        up.write_records = static_cast<gguf::MoeDecodeRecord*>(out.records);
+        up.record_source = 0;
+    } else {
+        up.records = static_cast<const gguf::MoeDecodeRecord*>(out.records);
+    }
+    up.qs         = inputs.qs;
+    up.ds         = inputs.ds;
+    up.qsum       = inputs.qsum;
+    up.middle_qs         = middles.qs;
+    up.middle_ds         = middles.ds;
+    up.middle_qsum       = middles.qsum;
+    up.middle_transposed = gguf::moe_decode_transposed(detail::gguf_type(banks.down.format));
+    up.group_done        = group_counts(out.fixed, g.hidden, tokens);
+    up.scales            = banks.expert_scales;
+    run_shared_expert();
     gguf::moe_decode_up(detail::gguf_type(banks.gate.format), up, chunk, stream);
     return out;
 }
 
 } // namespace
 
+GgufMoeDecode moe_experts_gguf_decode_open(const Tensor& m, const GgufMoeWeights& banks,
+                                           WorkspaceArena& workspace, cudaStream_t stream,
+                                           const GgufMoeSide& side, bool shared) {
+    const std::int32_t tokens = m.ne[1];
+    require(moe_experts_gguf_decode_supported(banks, tokens), "decode form: unsupported banks");
+    const Shape g = shape_of(banks.hidden);
+    require(shaped(m, DType::BF16, g.hidden, tokens), "decode form: m must be BF16 [hidden, 1..8]");
+    GgufMoeDecode out = decode_buffers(tokens, g, banks, workspace);
+    out.read_ahead    = side.read_ahead;
+    // The preparation reads only m: it runs on the side stream while the caller routes the call.
+    CUDA_CHECK(cudaEventRecord(side.fork, stream));
+    CUDA_CHECK(cudaStreamWaitEvent(side.stream, side.fork, 0));
+    prepare(m, nullptr, banks, out, side.stream);
+    CUDA_CHECK(cudaEventRecord(side.join, side.stream));
+    out.prepared = side.join;
+    if (shared && out.tensor_core && shared_decodes(banks)) {
+        // The tensor-core form's routed products leave the shared expert the longer chain: its
+        // gate and up read only m, so they start here, beside the routing.
+        require_shared_width(banks);
+        run_shared_up(m, banks, out, decode_chunk(tokens), side.stream);
+        out.shared_begun = true;
+    }
+    return out;
+}
+
 GgufMoeDecode moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids,
-                                            const Tensor& shared, const GgufMoeWeights& banks,
+                                            const Tensor* shared, const GgufMoeWeights& banks,
                                             WorkspaceArena& workspace, cudaStream_t stream,
-                                            const GgufMoeSide* side) {
-    return decode_begin(m, ids, &shared, banks, workspace, stream, side);
+                                            const GgufMoeSide* side, const GgufMoeDecode* opened) {
+    return decode_begin(m, ids, shared, banks, workspace, stream, side, opened);
 }
 
 cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
@@ -751,7 +1010,9 @@ cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
                                     unsigned long long* fixed, cudaStream_t stream,
                                     const GgufMoeSide* side) {
     const std::int32_t tokens = m.ne[1];
-    require(tokens > 0 && shaped(m, DType::BF16, kHidden, tokens), "m must be BF16 [2560, tokens]");
+    const Shape g             = shape_of(banks.hidden);
+    require(tokens > 0 && shaped(m, DType::BF16, g.hidden, tokens),
+            "m must be BF16 [hidden, tokens]");
     require(shared.dtype == DType::FP32 && shared.is_contiguous() && shared.numel() == tokens,
             "shared must be FP32 [tokens]");
     require(fixed != nullptr, "the shared expert needs a sum");
@@ -759,21 +1020,24 @@ cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
     if (tokens > kVectorTokens) {
         // The bank pass keeps its scope to itself, so it stays on the call's stream.
         Tensor activation = workspace.alloc(
-            DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(kHidden, tokens))});
+            DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(g.hidden, tokens))});
         const auto* m_p = static_cast<const __nv_bfloat16*>(m.data);
-        gguf::quantize_vector_activation(m_p, kHidden, tokens, nullptr, activation.data, stream);
+        gguf::quantize_vector_activation(m_p, g.hidden, tokens, nullptr, activation.data, stream);
         Tensor shared_ids = workspace.alloc(DType::I32, {tokens});
         CUDA_CHECK(cudaMemsetAsync(shared_ids.data, 0, shared_ids.bytes(), stream));
         run_bank(shared_ids, tokens, 1, 1, static_cast<const float*>(shared.data), m_p,
                  activation.data, tokens, banks.shared_gate, banks.shared_up, banks.shared_down,
-                 banks.shared_width, banks.device_resident, banks.iq1m_matrix, workspace, fixed,
-                 stream);
+                 g.hidden, banks.shared_width, banks.device_resident, banks.iq1m_matrix,
+                 workspace, fixed, stream);
         return nullptr;
     }
     GgufMoeDecode out;
     out.tokens        = tokens;
+    out.hidden        = g.hidden;
+    out.width         = g.width;
+    out.top           = g.top;
     out.fixed         = fixed;
-    out.shared_middle = workspace.alloc(DType::BF16, {kWidth, tokens}).data;
+    out.shared_middle = workspace.alloc(DType::BF16, {g.width, tokens}).data;
     cudaStream_t run  = stream;
     if (side != nullptr) {
         CUDA_CHECK(cudaEventRecord(side->fork, stream));
@@ -834,14 +1098,18 @@ std::size_t moe_experts_gguf_shared_workspace_bytes(std::int32_t tokens) {
 void moe_experts_gguf_decode_missing(const GgufMoeDecode& state, const Tensor& m,
                                      const Tensor& ids, const GgufMoeWeights& banks,
                                      cudaStream_t stream) {
-    require(state.fixed != nullptr && shaped(ids, DType::I32, kTopK, state.tokens),
-            "decode form: missing ids must be I32 [10, tokens]");
-    const Prepared inputs = prepared_at(state.inputs, kHidden, state.tokens);
+    require(state.fixed != nullptr && state.hidden == banks.hidden &&
+                shaped(ids, DType::I32, state.top, state.tokens),
+            "decode form: missing ids must be I32 [top, tokens] of the begun call");
+    require(!state.tensor_core, "decode form: the tensor-core form has no second stage");
+    const Prepared inputs = prepared_at(state.inputs, state.hidden, state.tokens);
     gguf::MoeDecodeUpArgs up;
     up.m         = static_cast<const __nv_bfloat16*>(m.data);
+    up.k         = state.hidden;
+    up.rows      = state.width;
     up.ids       = static_cast<const std::int32_t*>(ids.data);
-    up.slots     = state.tokens * kTopK;
-    up.per_token = kTopK;
+    up.slots     = state.tokens * state.top;
+    up.per_token = state.top;
     up.gate      = table_of(banks.gate);
     up.up        = table_of(banks.up);
     up.row_bytes = banks.gate.row_bytes;
@@ -850,12 +1118,14 @@ void moe_experts_gguf_decode_missing(const GgufMoeDecode& state, const Tensor& m
     up.ds        = inputs.ds;
     up.qsum      = inputs.qsum;
     // The second stage lists its slots and quantizes their middles.
-    const Prepared middles = prepared_at(state.middles, kWidth, state.tokens * kTopK);
+    const Prepared middles = prepared_at(state.middles, state.width, state.tokens * state.top);
     up.middle_qs         = middles.qs;
     up.middle_ds         = middles.ds;
     up.middle_qsum       = middles.qsum;
     up.middle_transposed = gguf::moe_decode_transposed(detail::gguf_type(banks.down.format));
+    up.group_done        = group_counts(state.fixed, state.hidden, state.tokens);
     up.write_records     = static_cast<gguf::MoeDecodeRecord*>(state.records);
+    up.scales            = banks.expert_scales;
     gguf::moe_decode_up(detail::gguf_type(banks.gate.format), up, decode_chunk(state.tokens), stream);
 }
 
@@ -866,19 +1136,41 @@ void decode_down(const GgufMoeDecode& state, const Tensor& ids, const Tensor* mi
                  const Tensor& weights, const GgufMoeWeights& banks,
                  const GgufMoeWeights* missing_banks, cudaStream_t stream) {
     require(state.fixed != nullptr, "the decode form has not begun");
-    require(shaped(weights, DType::FP32, kTopK, state.tokens), "weights must be FP32 [10, tokens]");
+    require(shaped(weights, DType::FP32, state.top, state.tokens), "weights must be FP32 [top, tokens]");
     require((missing_ids == nullptr) == (missing_banks == nullptr), "missing ids need their banks");
+    if (state.tensor_core) {
+        require(missing_ids == nullptr && tensor_core(banks),
+                "decode form: the tensor-core form has no second stage");
+        detail::Nvfp4TcDownArgs down;
+        down.rows      = state.hidden;
+        down.k         = state.width;
+        down.ids       = static_cast<const std::int32_t*>(ids.data);
+        down.slots     = state.tokens * state.top;
+        down.per_token = state.top;
+        down.tokens    = state.tokens;
+        down.table     = table_of(banks.down);
+        down.row_bytes = banks.down.row_bytes;
+        down.scales    = banks.expert_scales;
+        down.middle    = static_cast<const __nv_bfloat16*>(state.middle);
+        down.weights   = static_cast<const float*>(weights.data);
+        down.fixed     = state.fixed;
+        detail::nvfp4_tc_down(down, state.read_ahead, stream);
+        if (state.join != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(stream, state.join, 0)); }
+        return;
+    }
     // The up launches listed every slot and quantized its pairs' middles.
-    const Prepared middles = prepared_at(state.middles, kWidth, state.tokens * kTopK);
+    const Prepared middles = prepared_at(state.middles, state.width, state.tokens * state.top);
     gguf::MoeDecodeDownArgs down;
+    down.rows      = state.hidden;
+    down.k         = state.width;
     down.ids_a     = static_cast<const std::int32_t*>(ids.data);
     down.ids_b     = missing_ids ? static_cast<const std::int32_t*>(missing_ids->data) : nullptr;
     down.records   = static_cast<const gguf::MoeDecodeRecord*>(state.records);
     down.qs        = middles.qs;
     down.ds        = middles.ds;
     down.qsum      = middles.qsum;
-    down.slots     = state.tokens * kTopK;
-    down.per_token = kTopK;
+    down.slots     = state.tokens * state.top;
+    down.per_token = state.top;
     down.table_a   = table_of(banks.down);
     down.table_b   = missing_banks ? table_of(missing_banks->down) : nullptr;
     down.row_bytes = banks.down.row_bytes;
@@ -886,6 +1178,7 @@ void decode_down(const GgufMoeDecode& state, const Tensor& ids, const Tensor* mi
     down.weights   = static_cast<const float*>(weights.data);
     down.fixed     = state.fixed;
     down.tokens    = state.tokens;
+    down.scales    = banks.expert_scales;
     // The store runs as its own launch: one block finishing it serially was the call's tail.
     down.y         = nullptr;
     gguf::moe_decode_down(detail::gguf_type(banks.down.format), down, decode_chunk(state.tokens),
@@ -902,21 +1195,24 @@ void moe_experts_gguf_decode_finish(const GgufMoeDecode& state, const Tensor& id
                                     const std::int32_t* product_pairs,
                                     const std::int32_t* product_count, Tensor& y,
                                     cudaStream_t stream) {
-    require(state.fixed != nullptr && shaped(y, DType::FP32, kHidden, state.tokens),
-            "y must be FP32 [2560, tokens]");
+    require(state.fixed != nullptr && shaped(y, DType::FP32, state.hidden, state.tokens),
+            "y must be FP32 [hidden, tokens]");
+    require(!state.tensor_core || products == nullptr,
+            "decode form: the tensor-core form takes no external products");
     decode_down(state, ids, missing_ids, weights, banks, missing_banks, stream);
-    const std::int64_t count = std::int64_t(kHidden) * state.tokens;
-    decode_store_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
-        state.fixed, products, product_pairs, product_count, static_cast<const float*>(weights.data),
-        state.tokens, static_cast<float*>(y.data));
+    const std::int64_t count = std::int64_t(state.hidden) * state.tokens;
+    ninfer::pdl::launch_arch(dim3(static_cast<unsigned>((count + 255) / 256)), dim3(256), 0, stream,
+                             decode_store_kernel, state.fixed, products, product_pairs,
+                             product_count, static_cast<const float*>(weights.data), state.tokens,
+                             state.hidden, state.top, static_cast<float*>(y.data));
     CUDA_CHECK(cudaGetLastError());
 }
 
 void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
-                      const Tensor& shared, const GgufMoeWeights& banks, WorkspaceArena& workspace,
+                      const Tensor* shared, const GgufMoeWeights& banks, WorkspaceArena& workspace,
                       Tensor& y, cudaStream_t stream) {
-    check_stage_inputs(m, ids, weights);
-    require(shaped(y, DType::FP32, kHidden, m.ne[1]), "y must be FP32 [2560, tokens]");
+    const Shape g = check_stage_inputs(m, ids, weights, banks);
+    require(shaped(y, DType::FP32, g.hidden, m.ne[1]), "y must be FP32 [hidden, tokens]");
     auto scope = workspace.scope();
     if (moe_experts_gguf_decode_supported(banks, m.ne[1])) {
         const auto state = moe_experts_gguf_decode_begin(m, ids, shared, banks, workspace, stream);
@@ -925,17 +1221,46 @@ void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
         return;
     }
     const auto stage  = moe_experts_gguf_begin(m, workspace, stream);
-    moe_experts_gguf_add(stage, m, ids, weights, &shared, banks, workspace, stream);
+    moe_experts_gguf_add(stage, m, ids, weights, shared, banks, workspace, stream);
     moe_experts_gguf_finish(stage, y, stream);
 }
 
-std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t tokens, bool scaled) {
+namespace {
+__global__ void add_scaled_kernel(const float* __restrict__ expert, const float* __restrict__ shared,
+                                  std::int32_t rows, std::int64_t count, float* __restrict__ y) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    y[i] = fmaf(shared[i / rows], expert[i], y[i]);
+}
+} // namespace
+
+void moe_experts_add_scaled(const Tensor& expert, const Tensor& shared, Tensor& y,
+                            cudaStream_t stream) {
+    const std::int32_t rows   = expert.ne[0];
+    const std::int32_t tokens = expert.ne[1];
+    require(expert.dtype == DType::FP32 && expert.is_contiguous() && expert.data != nullptr &&
+                rows > 0 && tokens > 0 && expert.ne[2] == 1 && expert.ne[3] == 1,
+            "expert must be a contiguous FP32 [N, tokens] tensor");
+    require(y.dtype == DType::FP32 && y.is_contiguous() && y.data != nullptr && y.ne[0] == rows &&
+                y.ne[1] == tokens && y.data != expert.data,
+            "y must be a contiguous FP32 tensor of expert's shape apart from it");
+    require(shared.dtype == DType::FP32 && shared.is_contiguous() && shared.data != nullptr &&
+                shared.numel() == tokens,
+            "shared must be FP32 [tokens]");
+    const std::int64_t count = std::int64_t(rows) * tokens;
+    add_scaled_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+        static_cast<const float*>(expert.data), static_cast<const float*>(shared.data), rows, count,
+        static_cast<float*>(y.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t hidden, std::int32_t experts,
+                                                  std::int32_t tokens, bool scaled) {
     require(tokens > 0, "tokens must be positive");
     WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::I32, {kTopK, tokens});
-    (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(
-                                      std::max(moe_experts_gguf_workspace_bytes(tokens, scaled),
-                                               moe_experts_gguf_decode_workspace_bytes(tokens)))});
+    (void)layout.alloc(DType::I32, {shape_of(hidden).top, tokens});
+    (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(moe_experts_gguf_workspace_bytes(
+                                      hidden, experts, tokens, scaled))});
     return layout.peak_bytes(1);
 }
 
@@ -944,23 +1269,23 @@ void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& wei
                            std::int32_t expert_begin, std::int32_t expert_end,
                            WorkspaceArena& workspace, Tensor& fixed, cudaStream_t stream,
                            const GgufMoeSide* side) {
-    check_stage_inputs(m, ids, weights);
+    const Shape g             = check_stage_inputs(m, ids, weights, banks);
     const std::int32_t tokens = m.ne[1];
     require(fixed.dtype == DType::I64 && fixed.is_contiguous() && fixed.data != nullptr &&
-                fixed.numel() == std::int64_t(kHidden) * tokens,
-            "fixed must be I64 [2560, tokens]");
+                fixed.numel() == std::int64_t(g.hidden) * tokens,
+            "fixed must be I64 [hidden, tokens]");
     require(expert_begin >= 0 && expert_begin <= expert_end && expert_end <= banks.experts,
             "the expert range must lie in the bank");
     auto scope               = workspace.scope();
-    Tensor kept              = workspace.alloc(DType::I32, {kTopK, tokens});
-    const std::int32_t pairs = kTopK * tokens;
+    Tensor kept              = workspace.alloc(DType::I32, {g.top, tokens});
+    const std::int32_t pairs = g.top * tokens;
     keep_range_kernel<<<static_cast<unsigned>((pairs + 255) / 256), 256, 0, stream>>>(
         static_cast<const std::int32_t*>(ids.data), pairs, expert_begin, expert_end,
         static_cast<std::int32_t*>(kept.data));
     CUDA_CHECK(cudaGetLastError());
-    const std::size_t bytes = std::size_t(kHidden) * tokens * sizeof(unsigned long long);
+    const std::size_t bytes = std::size_t(g.hidden) * tokens * sizeof(unsigned long long);
     if (moe_experts_gguf_decode_supported(banks, tokens)) {
-        const auto state = decode_begin(m, kept, shared, banks, workspace, stream, side);
+        const auto state = decode_begin(m, kept, shared, banks, workspace, stream, side, nullptr);
         decode_down(state, kept, nullptr, weights, banks, nullptr, stream);
         CUDA_CHECK(
             cudaMemcpyAsync(fixed.data, state.fixed, bytes, cudaMemcpyDeviceToDevice, stream));
@@ -974,16 +1299,19 @@ void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& wei
 void moe_experts_gguf_combine(std::span<const Tensor> parts, Tensor& y, cudaStream_t stream) {
     require(!parts.empty() && parts.size() <= std::size_t(kMaxParts), "one to eight parts");
     const std::int32_t tokens = y.ne[1];
-    require(tokens > 0 && shaped(y, DType::FP32, kHidden, tokens), "y must be FP32 [2560, tokens]");
+    const Shape g             = shape_of(y.ne[0]);
+    require(tokens > 0 && shaped(y, DType::FP32, g.hidden, tokens),
+            "y must be FP32 [hidden, tokens]");
     PartSet set{};
     for (std::size_t p = 0; p < parts.size(); ++p) {
         require(parts[p].dtype == DType::I64 && parts[p].is_contiguous() &&
-                    parts[p].data != nullptr && parts[p].numel() == std::int64_t(kHidden) * tokens,
-                "a part must be I64 [2560, tokens]");
+                    parts[p].data != nullptr &&
+                    parts[p].numel() == std::int64_t(g.hidden) * tokens,
+                "a part must be I64 [hidden, tokens]");
         set.part[p] = static_cast<const unsigned long long*>(parts[p].data);
     }
     set.count                = static_cast<int>(parts.size());
-    const std::int64_t count = std::int64_t(kHidden) * tokens;
+    const std::int64_t count = std::int64_t(g.hidden) * tokens;
     combine_fixed_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
         set, static_cast<float*>(y.data), count);
     CUDA_CHECK(cudaGetLastError());

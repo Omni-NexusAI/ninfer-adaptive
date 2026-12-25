@@ -66,12 +66,14 @@ struct PrefillObserver final : OutputSink {
     void publish(OutputDelta) override {}
 };
 
+// A prompt of `length` tokens whose prompt steps leave a cancellation boundary before it completes:
+// with experts on the GPU every chunk of 2048 tokens, with host or disk experts every span (up to
+// 16,384 tokens, a whole prompt within a smaller context).
 void cancel_prefill(Engine& engine, const std::vector<TokenId>& source,
-                    const RequestOptions& request, const char* scenario) {
+                    const RequestOptions& request, const char* scenario, std::size_t length) {
     const auto reference = engine.generate(engine.prepare_tokens(prompt(source, 31), false), request);
     PrefillObserver observer;
-    // A third prompt chunk leaves a cancellation boundary before the prompt completes.
-    auto handle = engine.submit(engine.prepare_tokens(prompt(source, 4609), false), request,
+    auto handle = engine.submit(engine.prepare_tokens(prompt(source, length), false), request,
                                  OutputConsumerMode::Streaming, {.prompt_progress = true});
     const auto cancelled = handle.wait(&observer, CancellationView([&] { return observer.incomplete; }));
     if (!observer.incomplete || cancelled.finish_reason != FinishReason::Cancelled) {
@@ -87,6 +89,16 @@ void cancel_prefill(Engine& engine, const std::vector<TokenId>& source,
         {"next_request_tokens_equal", true}}.dump() << std::endl;
 }
 
+RequestOptions greedy_request() {
+    RequestOptions request;
+    request.execution.requested_output_tokens = 16;
+    request.execution.sampling.temperature = 0.0f;
+    request.execution.allow_prefix_reuse = false;
+    request.stop.include_model_defaults = false;
+    request.output.raw = true;
+    return request;
+}
+
 Result run(const Scenario& scenario, const char* artifact, const std::vector<TokenId>& source) {
     Result result;
     EngineOptions options;
@@ -95,11 +107,21 @@ Result run(const Scenario& scenario, const char* artifact, const std::vector<Tok
     options.max_concurrency = scenario.concurrency;
     options.expert_residency = scenario.residency;
     options.expert_cache_bytes = scenario.cache;
-    options.use_cuda_graph = scenario.graphs;
+    options.cuda_graph_mode =
+        scenario.graphs ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
     options.context_cache.enabled = false;
     if (scenario.mtp) {
         options.speculative.backend = SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;
+    }
+    if (scenario.cancel_prefill && scenario.residency != ExpertResidency::Device) {
+        // Host and disk prompt steps are spans within the context: one sequence whose context holds
+        // a span of 16,384 tokens and the prompt's rest, before the scenario's Engine starts.
+        EngineOptions spans    = options;
+        spans.max_context      = 20480;
+        spans.max_concurrency  = 1;
+        Engine engine(spans);
+        cancel_prefill(engine, source, greedy_request(), scenario.name, 18689);
     }
     {
         Engine engine(options);
@@ -108,12 +130,7 @@ Result run(const Scenario& scenario, const char* artifact, const std::vector<Tok
             throw std::runtime_error("public expert counters include startup warmup");
         }
         const auto initial_slots = previous.slots;
-        RequestOptions request;
-        request.execution.requested_output_tokens = 16;
-        request.execution.sampling.temperature = 0.0f;
-        request.execution.allow_prefix_reuse = false;
-        request.stop.include_model_defaults = false;
-        request.output.raw = true;
+        const RequestOptions request = greedy_request();
         std::uint64_t speculative_rounds = 0, drafted_tokens = 0, accepted_tokens = 0, fallback_steps = 0;
         std::size_t completed_requests = 0;
         const auto record_generation = [&](GenerationResult generated, bool single_request) {
@@ -142,20 +159,27 @@ Result run(const Scenario& scenario, const char* artifact, const std::vector<Tok
             ++completed_requests;
             result.tokens.push_back(std::move(generated.generated_token_ids));
         };
-        if (scenario.cancel_prefill) {
-            cancel_prefill(engine, source, request, scenario.name);
+        if (scenario.cancel_prefill && scenario.residency == ExpertResidency::Device) {
+            // A third prompt chunk leaves a cancellation boundary before the prompt completes.
+            cancel_prefill(engine, source, request, scenario.name, 4609);
             monotonic(previous, engine.runtime_stats().experts);
         }
-        // The long prompt crosses the 2048-token chunk without intermediate logits. Repeats
-        // cover captured decode/verification and changing batched route sets.
+        // The long prompt crosses the 2048-token chunk without intermediate logits. Its message
+        // checkpoint lies at 2048 with every placement: device experts split a prompt there, host
+        // and disk experts keep it on their step grid, and a prompt cut elsewhere (2305 tokens:
+        // 1792 against 2048) rounds differently. Repeats cover captured decode/verification and
+        // changing batched route sets.
         for (int repeat = 0; repeat < 2; ++repeat) {
-            record_generation(engine.generate(engine.prepare_tokens(prompt(source, 2305), false), request), true);
+            record_generation(engine.generate(engine.prepare_tokens(prompt(source, 2600), false), request), true);
             monotonic(previous, engine.runtime_stats().experts);
-            std::vector<GenerationHandle> handles;
+            // One group: the requests reach the Engine at one boundary, so their prompts share the
+            // same passes in every scenario (a row's rounding follows its pass's width).
+            std::vector<GenerationSubmission> group;
             for (std::uint32_t row = 0; row < scenario.concurrency; ++row) {
-                handles.push_back(engine.submit(engine.prepare_tokens(prompt(source, 17 + row), false), request));
+                group.push_back({.prompt  = engine.prepare_tokens(prompt(source, 17 + row), false),
+                                 .options = request});
             }
-            for (auto& handle : handles) {
+            for (auto& handle : engine.submit_group(std::move(group))) {
                 record_generation(handle.wait(), false);
                 monotonic(previous, engine.runtime_stats().experts);
             }
@@ -224,8 +248,9 @@ Result run(const Scenario& scenario, const char* artifact, const std::vector<Tok
     return result;
 }
 // Non-finite logits end one request and leave the Engine serving (the seam of worker_fault.h).
-// While generating, the batch's other row finishes as it does alone. At the end of a prompt, the
-// stored prefixes of that prompt go, so the same prompt computes again from its first token.
+// While generating, the batch's other row finishes as it does in the same batch without the fault.
+// At the end of a prompt, the stored prefixes of that prompt go, so the same prompt computes again
+// from its first token.
 void numerical_failures(const char* artifact, const std::vector<TokenId>& source) {
     RequestOptions request;
     request.execution.requested_output_tokens = 16;
@@ -253,15 +278,23 @@ void numerical_failures(const char* artifact, const std::vector<TokenId>& source
         options.max_concurrency = 2;
         Engine engine(options);
         const std::array<std::size_t, 2> lengths{17, 18};
-        std::array<GenerationResult, 2> alone;
-        for (std::size_t row = 0; row < 2; ++row) {
-            alone[row] =
-                engine.generate(engine.prepare_tokens(prompt(source, lengths[row]), false), fresh);
+        // One group, so both prompts share one pass with and without the fault (a row's rounding
+        // follows its pass's width).
+        const auto pair = [&] {
+            std::vector<GenerationSubmission> group;
+            for (std::size_t row = 0; row < 2; ++row) {
+                group.push_back({.prompt  = engine.prepare_tokens(prompt(source, lengths[row]), false),
+                                 .options = fresh});
+            }
+            return engine.submit_group(std::move(group));
+        };
+        std::array<GenerationResult, 2> clean;
+        {
+            auto handles = pair();
+            for (std::size_t row = 0; row < 2; ++row) { clean[row] = handles[row].wait(); }
         }
         runtime::arm_decode_numerical_faults(1);
-        std::array<GenerationHandle, 2> handles{
-            engine.submit(engine.prepare_tokens(prompt(source, lengths[0]), false), fresh),
-            engine.submit(engine.prepare_tokens(prompt(source, lengths[1]), false), fresh)};
+        auto handles = pair();
         std::array<GenerationResult, 2> together;
         std::array<bool, 2> failed{};
         for (std::size_t row = 0; row < 2; ++row) {
@@ -272,7 +305,7 @@ void numerical_failures(const char* artifact, const std::vector<TokenId>& source
             throw std::runtime_error("a decode numerical fault did not end exactly one request");
         }
         const std::size_t kept = failed[0] ? 1 : 0;
-        if (together[kept].generated_token_ids != alone[kept].generated_token_ids) {
+        if (together[kept].generated_token_ids != clean[kept].generated_token_ids) {
             throw std::runtime_error("the row beside a numerical failure changed its tokens");
         }
         decode_failed_row = failed[0] ? 0 : 1;
@@ -365,6 +398,11 @@ int main(int argc, char** argv) {
             {ExpertResidency::Disk, 1536ULL << 20, true, false, false, 8, "disk-mixed-graph"},
             {ExpertResidency::Host, std::nullopt, true, false, false, 8, "host-auto-graph"},
             {ExpertResidency::Disk, std::nullopt, true, false, true, 8, "disk-auto-graph"},
+            // Rounds of 16 rows: decode calls past the vector kernels' eight columns, with the
+            // CPU's share of the host and disk experts' misses.
+            {ExpertResidency::Device, 0, true, false, false, 16, "device-wide"},
+            {ExpertResidency::Host, 1536ULL << 20, true, false, false, 16, "host-mixed-wide"},
+            {ExpertResidency::Disk, 0, true, false, false, 16, "disk-zero-wide"},
             // The host and disk rounds run before any device-resident one: their verification graphs
             // wait on the device for the experts' service, so the Engine must have loaded every
             // round kernel at startup (a lazy load while such a graph waits never finishes).
@@ -406,10 +444,19 @@ int main(int argc, char** argv) {
             }
             placements.emplace_back(&scenario, std::move(result));
         }
+        // Rounds of more than eight rows run the vector kernels only where experts can miss, so
+        // the resident control runs the matrix kernel there: the first host or disk placement of
+        // such rounds is the others' control.
+        std::map<std::tuple<bool, bool, std::uint32_t>, const Result*> wide_controls;
         for (const auto& [placed, result] : placements) {
             const Scenario& scenario = *placed;
-            const auto& baseline =
-                controls.at(std::tuple{scenario.graphs, scenario.mtp, scenario.concurrency});
+            const auto key = std::tuple{scenario.graphs, scenario.mtp, scenario.concurrency};
+            if (scenario.concurrency > 8 && wide_controls.emplace(key, &result).second) {
+                std::cout << nlohmann::json{{"kind", "placement-control"}, {"scenario", scenario.name},
+                    {"concurrency", scenario.concurrency}}.dump() << std::endl;
+                continue;
+            }
+            const auto& baseline = scenario.concurrency > 8 ? *wide_controls.at(key) : controls.at(key);
             const bool tokens_equal = result.tokens == baseline.tokens;
             const bool scores_equal = result.scores == baseline.scores;
             auto token_differences = nlohmann::json::array();

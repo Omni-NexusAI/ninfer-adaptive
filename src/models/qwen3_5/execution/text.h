@@ -5,6 +5,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/gdn_replay_records.h"
+#include "core/graph_branch.h"
 #include "core/linear_attention_state.h"
 #include "core/tensor.h"
 #include "core/weight.h"
@@ -29,10 +30,15 @@
 #include <span>
 #include <vector>
 
+namespace ninfer::models {
+class WeightReadAhead;
+}
+
 namespace ninfer::models::qwen3_5::execution {
 
 class NativeExpertRuntime;
 class PagedKvStream;
+class ExpertReadAhead;
 
 using Phase = qwen3_5::TextPhase;
 
@@ -141,6 +147,13 @@ public:
     ~TextContext();
 
     void set_expert_runtime(NativeExpertRuntime* experts) noexcept { experts_ = experts; }
+    // Present on one device whose MoE layers keep resident experts: a one-column pass reads each
+    // MoE layer's guessed experts into L2 beside its mixer (ExpertReadAhead).
+    void set_read_ahead(ExpertReadAhead* read_ahead) noexcept { read_ahead_ = read_ahead; }
+    // Present on one device that runs every layer: a decode or verification pass of up to the
+    // lanes' columns() columns, four at most, reads each layer's weights into L2 at the layer's
+    // start (BlockParameters::read_ahead).
+    void set_weight_read_ahead(WeightReadAhead* lanes) noexcept { weight_ahead_ = lanes; }
 
     void set_paged_kv_streams(std::span<PagedKvStream* const> streams) noexcept {
         kv_streams_ = streams;
@@ -188,7 +201,9 @@ public:
 
     // Keys before its first query that the MTP draft attention reads past its one-page sink;
     // zero reads the whole history.
-    void set_mtp_attention_window(std::uint32_t keys) noexcept { mtp_attention_window_ = keys; }
+    void set_mtp_attention_window(MtpAttentionWindow window) noexcept {
+        mtp_attention_window_ = window;
+    }
 
     // Present when the model is split over several devices; see StageRuntime.
     void set_stage_runtime(StageRuntime* runtime) noexcept { stage_runtime_ = runtime; }
@@ -289,11 +304,20 @@ public:
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
                              ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                              Tensor& logits, Tensor& target_tokens, DFlashFeatureSink& sink);
+    // `draft_hidden`: `hidden` is the MTP head's own output of the step before (a draft chain),
+    // not the target's.
     void mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidden,
                                   const Tensor& cache_positions, const Tensor& rope_positions,
                                   const Tensor& valid_columns, const Tensor& kv_table_rows,
                                   ops::CausalAttentionExecutionEnvelope envelope,
-                                  Tensor& mtp_hidden);
+                                  Tensor& mtp_hidden, bool draft_hidden = false);
+    // An ordinary round's alignment: the MTP layer's K and V at each row's one column, which the
+    // next speculative round attends to. A divided layer runs whole (mtp_hidden is its scratch).
+    void mtp_align_decode_batch(const Tensor& ids, const Tensor& hidden,
+                                const Tensor& cache_positions, const Tensor& rope_positions,
+                                const Tensor& valid_columns, const Tensor& kv_table_rows,
+                                ops::CausalAttentionExecutionEnvelope envelope,
+                                Tensor& mtp_hidden);
     void mtp_propose_batch(const Tensor& hidden, Tensor& logits, Tensor& draft_tokens);
     void mtp_forward_batch(const Tensor& ids, const Tensor& hidden, const Tensor& positions,
                            ops::CausalAttentionExecutionEnvelope envelope, Tensor& mtp_hidden,
@@ -325,6 +349,48 @@ private:
     // factors (frontend/steering.h); `layer` adds that layer's control vector to a Write, -1 none.
     void steer(ops::SteerResidualStep step, std::uint32_t site, std::int32_t layer, Tensor& x);
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;
+    // The running visit's low-rank update of `role` (TextConfig::loop), or null.
+    [[nodiscard]] const LoopLora* loop_update(LoopLoraRole role) const noexcept {
+        return loop_visit_ != nullptr ? loop_visit_->update(role) : nullptr;
+    }
+    // u = [A_0; A_1; ...] input, FP32 [sum of ranks, T] in the workspace, for the roles' updates
+    // that read `input` (null roles skipped); `offsets` receives each role's first rank row.
+    Tensor loop_project(const Tensor& input, std::span<const LoopLora* const> roles,
+                        std::span<std::int32_t> offsets);
+    // destination += up (g .* u[offset, offset + rank)) for one role's update.
+    void loop_expand(const Tensor& u, std::int32_t offset, const LoopLora& lora, const Tensor& up,
+                     Tensor& destination);
+    // An output projection's update x += B (g .* A input): loop_output_begin() captures the
+    // product A input beside the projection, before it runs; loop_output_finish() joins the
+    // product and adds the update after it. A null role does nothing.
+    struct LoopOutput {
+        const LoopLora* lora = nullptr;
+        Tensor u;
+        GraphBranch branch;
+    };
+    [[nodiscard]] LoopOutput loop_output_begin(const Tensor& input, const LoopLora* lora);
+    void loop_output_finish(LoopOutput& update, Tensor& x);
+    // A narrow call's pass mixes from u computed at its entry: loop_mixes_begin forks the pass's
+    // products (ops::loop_mix_project) beside the entry, and loop_mix joins them before its first
+    // mixer and lands each mixer from its rows (ops::loop_mix_apply). Without u (a wide call, no
+    // mixers) loop_mix runs each mixer whole (ops::loop_mix).
+    struct LoopMixesTogether {
+        Tensor u, stats;
+        GraphBranch branch;
+        bool joined       = true;
+        std::int32_t next = 0;
+    };
+    [[nodiscard]] LoopMixesTogether loop_mixes_together(const LoopParameters& loop,
+                                                        std::int32_t columns);
+    void loop_mixes_begin(LoopMixesTogether& mixes, const LoopParameters& loop, std::size_t rank,
+                          std::size_t layer, const Tensor& previous);
+    void loop_mix(LoopMixesTogether& mixes, const LoopMixer& mixer, Tensor& x,
+                  const Tensor& previous);
+    // A Dense FFN with the visit's updates of up and down, unfused (mlp_tail).
+    void loop_mlp(const BlockParameters& weights, Tensor& x, Phase phase);
+    // LoopCD-Hidden of the last pass's output against `reference`, by each column's lane
+    // (RoundState::loop_lane_omega).
+    void loop_contrast(Tensor& x, const Tensor& reference);
 
     // Per-request width of a bound sequence batch; an unbatched call is one row of all columns.
     [[nodiscard]] std::int32_t row_width(std::int32_t columns) const noexcept {
@@ -351,9 +417,11 @@ private:
                    : config_;
     }
     // A mixer's output projection: added to the residual, or in a tensor-parallel pass written to
-    // the rank's FP32 partial, which the exchange adds.
+    // the rank's FP32 partial, which the exchange adds. `vector_input`: input's GGUF q8_1 vector
+    // activation in the form ops::gguf_vector_input names, which the residual projection reads.
     void project_residual(const Tensor& input, const LinearParameters& p, Tensor& x,
-                          InputBasis basis, bool wide_verification);
+                          InputBasis basis, bool wide_verification,
+                          const void* vector_input = nullptr);
     // The Linear Attention state pool holding GDN layer `layer`, and its index within that pool.
     struct GdnStateRef {
         LinearAttentionStatePool* pool;
@@ -451,6 +519,8 @@ private:
     DeviceContext& ctx_;
     const Parameters& parameters_;
     NativeExpertRuntime* experts_ = nullptr;
+    ExpertReadAhead* read_ahead_  = nullptr;
+    WeightReadAhead* weight_ahead_ = nullptr;
     const TextConfig& config_;
     WorkspaceArena& work_;
     qwen3_5::PagedKVCacheView kv_;
@@ -478,6 +548,8 @@ private:
     // During prefill_final_batch: each column's KV table row, the lane its steering scales are read
     // from.
     const Tensor* active_column_rows_                                              = nullptr;
+    // A later pipeline stage's or tensor-parallel rank's copy of RoundState::loop_lane_omega.
+    const Tensor* active_loop_lane_omega_                                          = nullptr;
     std::int32_t rope_delta_                                                       = 0;
     std::int32_t linear_state_source_slot_                                         = 0;
     std::int32_t linear_state_destination_slot_                                    = 0;
@@ -510,10 +582,14 @@ private:
     std::int32_t readout_count_                 = 0;
     std::function<void()> first_token_hook_;
     ops::RopeYarn rope_yarn_;
-    std::uint32_t mtp_attention_window_         = 0;
+    MtpAttentionWindow mtp_attention_window_;
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
     const SteeringView* steering_               = nullptr;
+    // The MTP stem's hidden is the head's own previous output, not the target's (a draft chain).
+    bool mtp_draft_hidden_                      = false;
+    // The visit run_stage_layers is issuing when it carries low-rank updates.
+    const LoopVisitParameters* loop_visit_      = nullptr;
     // A tensor-parallel pass: the rank whose share is being issued, and where its output
     // projections write their FP32 partial instead of adding to the residual.
     std::size_t tensor_rank_  = 0;

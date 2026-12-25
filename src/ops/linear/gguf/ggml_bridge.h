@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops::gguf {
 
@@ -38,6 +39,7 @@ enum class GgmlType : int {
     MXFP4   = 39,
     NVFP4   = 40,
     Q2_0    = 42,
+    PTQ1_0  = 143, // PrismML's ternary blocks (dense products only)
 };
 
 struct BlockShape {
@@ -55,22 +57,37 @@ struct BlockShape {
 // (moe_matrix_supported), off sm_70.
 [[nodiscard]] bool has_matrix_kernel(GgmlType type);
 
-// Columns the vector kernel takes in one launch; wider products take the matrix kernel.
+// Columns every type's vector kernel takes in one launch; wider products take the matrix kernel.
 inline constexpr int kMaxVectorColumns = 8;
+// The most columns any type's vector kernel takes (vector_columns).
+inline constexpr int kMaxTypeVectorColumns = 20;
+// Columns the type's vector kernel takes in one launch on the current device: kMaxVectorColumns, or
+// for PTQ1_0 on sm_80 and newer kMaxTypeVectorColumns (its tensor-core form).
+[[nodiscard]] int vector_columns(GgmlType type);
 
 // Activation for the vector kernel: q8_1 blocks of 32 values, [columns][k / 32].
 [[nodiscard]] std::size_t vector_activation_bytes(int k, int columns);
 // Its layout: int8 values [columns][k] from byte 0, then half2 (d, sum) pairs [columns][k / 32]
 // from this byte offset; d = max|x| / 127 over the 32 values, sum their (unquantized) total.
+// PTQ1_0's lane kernel reads a transposed form of the same bytes (vector_activation_transposed): a
+// column's value e of 128-value block b at byte (e / 16) * (k / 128) * 16 + 16 b + e % 16 of the
+// column, so that the lanes reading neighbouring blocks read neighbouring 16 bytes, and in place
+// of each pair's sum the exact total of its 32 int8 values, an int16 in the half's bits.
 [[nodiscard]] std::size_t vector_activation_scales_offset(int k, int columns);
+// Whether `type`'s vector product of `columns` columns reads the transposed form: PTQ1_0 where its
+// lane kernel takes the columns (one column on sm_80 and newer, up to eight before).
+[[nodiscard]] bool vector_activation_transposed(GgmlType type, int columns);
 // `input_columns` (optional, [k]) makes element c of each column x[input_columns[c]].
+// `transposed` writes the transposed form (k a multiple of 128).
 void quantize_vector_activation(const __nv_bfloat16* x, int k, int columns,
-                                const std::int32_t* input_columns, void* out, cudaStream_t stream);
+                                const std::int32_t* input_columns, void* out, cudaStream_t stream,
+                                bool transposed = false);
 // The same activation from FP32 columns: output column c holds x column source[c] (zeros for a
 // negative entry; column c without `source`), each value first multiplied by scale[i] when `scale`
 // ([k]) is given, quantized as the BF16 form quantizes its values.
 void quantize_vector_activation_f32(const float* x, int k, int columns, const std::int32_t* source,
-                                    const float* scale, void* out, cudaStream_t stream);
+                                    const float* scale, void* out, cudaStream_t stream,
+                                    bool transposed = false);
 
 struct VectorOutput {
     __nv_bfloat16* bf16 = nullptr; // exactly one of bf16 / f32
@@ -83,10 +100,25 @@ struct VectorOutput {
 };
 
 // out[r, c] <- epilogue(sum_k W[r, k] x[k, c]) for rows [0, rows) and columns [0, columns),
-// columns <= kMaxVectorColumns. `weight` points at row 0; rows are `row_bytes` apart.
+// columns <= vector_columns(type). `weight` points at row 0; rows are `row_bytes` apart. The
+// activation is transposed where vector_activation_transposed(type, columns) says so.
 void vector_product(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
                     const void* activation, int columns, const VectorOutput& out,
                     cudaStream_t stream);
+
+// One of vector_products' products: `rows` rows of `weight` times `activation` into `out`.
+struct VectorJob {
+    const void* weight     = nullptr;
+    int rows               = 0;
+    const void* activation = nullptr;
+    VectorOutput out;
+};
+inline constexpr int kMaxVectorJobs = 4;
+
+// vector_product for up to kMaxVectorJobs weights of one block type, K and row size in one launch,
+// each with its own activation and output (the products of one layer's input).
+void vector_products(GgmlType type, std::int64_t row_bytes, int k,
+                     std::span<const VectorJob> products, int columns, cudaStream_t stream);
 
 // out[r, c] = act(gate_r . x_c) * (up_r . x_c) where gate row r and up row r are rows r and
 // rows + r of one parent of this type.
@@ -182,16 +214,17 @@ struct MoeSplitRouting {
                                                     int vector_pairs, void* workspace,
                                                     cudaStream_t stream);
 
-// Expert parallelism: a device's part of a MoE call runs the routed experts [begin, end) it holds.
-// moe_keep_experts copies ids into `out` with -1 for every pair of another device's expert, which
-// moe_sort_routes then leaves out. moe_weighted_rows sums the FP32 rows [pairs][row_values] of a
+// Expert parallelism: a device's part of a MoE call runs the routed experts it holds.
+// moe_keep_experts copies ids into `out` with -1 for every pair of an expert whose `held` entry (an
+// INT32 flag per expert, on the device) is 0: another device's, which moe_sort_routes then leaves
+// out. moe_local_experts takes a device holding experts [begin, end). moe_weighted_rows sums the FP32 rows [pairs][row_values] of a
 // matrix product weighted into the 2^-32 fixed-point sum [tokens][row_values] (token =
 // p / per_token), each contribution rounded as MoeOutput::weighted rounds it; a pair whose `ids`
 // entry is negative is skipped and its row never read. The parts' sums then add as integers
 // (add_fixed_parts: sums += each of `count` parts of n values, up to 8 parts), independent of how
 // the experts are divided.
-void moe_keep_experts(const std::int32_t* ids, int pairs, int begin, int end, std::int32_t* out,
-                      cudaStream_t stream);
+void moe_keep_experts(const std::int32_t* ids, int pairs, const std::int32_t* held,
+                      std::int32_t* out, cudaStream_t stream);
 // The same with each kept id less `begin`: ids into tables of the device's experts alone.
 void moe_local_experts(const std::int32_t* ids, int pairs, int begin, int end, std::int32_t* out,
                        cudaStream_t stream);
@@ -208,6 +241,8 @@ struct MoeTable {
     int rows                   = 0;
     int k                      = 0;
     bool aligned16             = false; // every expert's base pointer is 16-byte aligned
+    // The engine's permission for NVFP4 activations in the matrix products (moe_matrix_fp4).
+    bool a4 = false;
 };
 
 // Where a product over experts puts pair p's row r.
@@ -266,7 +301,17 @@ void moe_decode_down(GgmlType type, const MoeDecodeDownArgs& args, int chunk, cu
 // follow each bank's last expert (Binder::device_tail, a zeroed slot pool), since a row's last
 // step reads into the next row. A type without an integer kernel, or a geometry no tile fits
 // (rows a whole number of row tiles), is not supported and stays on moe_vector_product.
-[[nodiscard]] bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail);
+[[nodiscard]] bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail, bool a4);
+// Whether the matrix products of `type` with the engine's permission `a4` (MoeTable::a4) take
+// NVFP4 activations and run on the FP4 tensor cores (W4A4) instead of taking ggml's q8_1 on the
+// integer ones: NVFP4 weights on a device that runs the 120a code. Each column of the activation
+// takes the factor amax / 1536 of its largest magnitude amax, and each 16 values the E4M3 scale
+// that maps their largest magnitude to 6 or the one that maps it to 4, whichever reconstructs them
+// with the smaller sum of absolute errors: the rule of the NVFP4 checkpoints that store these
+// experts (Inkling 2, vLLM's fouroversix_mae). The kernel reads k in 512-value steps, so a row's
+// last step may read 448 values (252 bytes) past its end: `tail` promises at least 256 zero bytes
+// after each bank. Decode calls of up to eight tokens keep q8_1 on the vector kernels.
+[[nodiscard]] bool moe_matrix_fp4(GgmlType type, bool a4);
 // Whether a wide call's IQ1_M routed experts take the matrix kernel rather than the vector kernel
 // in groups of eight columns: their gate and up products (`gate_up`) once the call's `pairs`
 // routed rows average more than 16 for each of the `experts`, where moe_matrix_product's column
@@ -281,6 +326,20 @@ void moe_decode_down(GgmlType type, const MoeDecodeDownArgs& args, int chunk, cu
                                                   std::int64_t experts) {
     return gate_up ? pairs > 16 * experts : pairs >= 6 * experts;
 }
+// The vector kernel's time (in groups of up to eight columns) over the matrix kernel's for the
+// routed experts' product of `type` over reduction length k, at a decode call's `pairs` routed rows
+// over a layer of `experts` experts: fitted on an RTX 3090 for the decode calls of 9 to 64 tokens
+// at the GGUF MoE families' expert shapes, interpolated in k between them. 0 for a type without a
+// matrix kernel, infinity for one never measured.
+[[nodiscard]] double moe_vector_matrix_ratio(GgmlType type, int k, std::int64_t pairs,
+                                             std::int64_t experts);
+// Whether a decode call's routed experts, [gate; up] products of `gate_up` (2 x width rows over
+// hidden) and down products of `down` (hidden rows over width), take no longer with both on the
+// vector kernels than with both on the matrix kernel: the products' ratios weighted by their
+// weights' bytes.
+[[nodiscard]] bool moe_vector_call_pays(GgmlType gate_up, GgmlType down, int hidden, int width,
+                                        std::int64_t pairs, std::int64_t experts);
+// The activation is moe_matrix_activation(type, table.k, table.a4)'s.
 void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& routing,
                         int max_active, int pairs, bool tail, const void* activation, float* out,
                         cudaStream_t stream);
@@ -289,15 +348,30 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
 // On a device that runs sm_70 code, which has no integer tensor cores, the activation is instead
 // an FP16 plane with a power-of-two factor per column and the product runs on the FP16 tensor
 // cores over the blocks' values rounded to FP16 (ggml_bridge_sm70.cuh); there it takes any rows
-// that are whole 32-row warps and any k of whole blocks, and needs no `tail`.
+// that are whole 32-row warps and any k of whole blocks, and needs no `tail`. Where
+// moe_matrix_fp4 holds, it is NVFP4 (matrix_activation.cuh), zero past k up to a whole 512-value
+// step, then one FP32 factor per column.
 [[nodiscard]] std::size_t moe_matrix_activation_bytes(int k, int pairs);
-void quantize_moe_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k,
+
+// The form of that activation for weights of `type` over k values on the current device: the
+// type's schedule (matrix_activation_layout), k up to its whole step, and whether the device takes
+// Volta's FP16 plane or the products NVFP4 (moe_matrix_fp4 with the permission `a4`).
+// quantize_moe_glu_activation (matrix_activation.cuh) writes it from a functor of the middle
+// values.
+struct MoeMatrixActivation {
+    int layout = 0, k = 0, k_padded = 0;
+    bool sm70  = false;
+    bool fp4   = false;
+};
+
+[[nodiscard]] MoeMatrixActivation moe_matrix_activation(GgmlType type, int k, bool a4);
+void quantize_moe_matrix_activation(const MoeMatrixActivation& plan, const __nv_bfloat16* x,
                                     const MoeRouting& routing, int pairs, int column_group,
                                     void* out, cudaStream_t stream);
 // The same activation from FP32 columns: column c (routing order) holds x column
 // source[routing.sorted[c]] (zeros for a negative entry; the pair's own column without `source`),
 // each value first multiplied by scale[i] when `scale` ([k]) is given. k is a multiple of 32.
-void quantize_moe_matrix_activation_f32(GgmlType type, const float* x, int k,
+void quantize_moe_matrix_activation_f32(const MoeMatrixActivation& plan, const float* x,
                                         const MoeRouting& routing, int pairs,
                                         const std::int32_t* source, const float* scale, void* out,
                                         cudaStream_t stream);

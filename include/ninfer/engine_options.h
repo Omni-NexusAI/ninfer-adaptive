@@ -36,6 +36,19 @@ struct KvCapacityPolicy {
     }
 };
 
+// Qwen3.5 family, one device (`--kv-host-mib`): the KV pool continues past what device memory
+// holds into pinned host memory at the pool's highest pages, which the device reads and writes
+// across the bus in place. Requests take device pages first. Output is unchanged; a step that
+// attends over host pages reads them over the bus each time. Off by default.
+struct KvHostTier {
+    // Host bytes the pool may extend into; zero is off unless automatic.
+    std::size_t bytes = 0;
+    // As many host pages as let every lane reach max_context, within the host's available memory.
+    bool automatic = false;
+
+    [[nodiscard]] constexpr bool enabled() const noexcept { return automatic || bytes != 0; }
+};
+
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     // Startup-fixed K: MTP, DFlash and DFlash2 1..15 (query width K+1).
@@ -67,6 +80,15 @@ struct SpeculativeOptions {
     // head is weakest -- output that repeats the input. Used as a draft source alongside the
     // configured backend, preferred whenever it finds a match.
     std::uint32_t lookup_ngram = 0;
+    // The most tokens a context lookup proposes a round (--lookup-draft-tokens), apart from the
+    // drafter's draft_tokens: a round verifies as many drafts as its rows propose, a lookup's up
+    // to this width and a drafter's up to its own. 0 leaves it to the Engine:
+    // kAutomaticLookupDraftTokens on Qwen3.8-Flash-Next's family, Gemma 4 and Flint,
+    // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash. A verification wider
+    // than eight tokens runs other kernels, whose sums can round differently from plain
+    // decoding's. Qwen3.5-core models propose copies past the drafter's window with
+    // ngram_draft_tokens instead.
+    std::uint32_t lookup_draft_tokens = 0;
     // MTP only; Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
     // drafter adapts a lone request's round the same way.
@@ -79,9 +101,11 @@ struct SpeculativeOptions {
     std::size_t ngram_archive_bytes = 0;
     std::size_t ngram_session_bytes = 128ULL << 20;
     // MTP only: the draft head attends to its first 64 keys and the newest this many keys before
-    // its query instead of the whole history; target verification keeps full attention, so the
-    // committed tokens do not depend on it. Zero reads the whole history.
-    std::uint32_t mtp_attention_window = 0;
+    // its query instead of the whole history; target verification keeps full attention and alone
+    // chooses the committed tokens. Zero reads the whole history. nullopt leaves it to the Engine:
+    // a Qwen3.5-core model's MTP draft reads the newest 4096 keys from position 32768 on, others
+    // read the whole history.
+    std::optional<std::uint32_t> mtp_attention_window;
     // The backend was left to the Engine (no --spec): a MoE model whose artifact carries a drafter
     // drafts with it, since a verification window's routes share the layer's missing experts:
     // Qwen3.8-Flash-Next with host experts with its DFlash2 drafter, kAutomaticDFlash2Tokens a
@@ -89,18 +113,27 @@ struct SpeculativeOptions {
     // with its MTP block, kAutomaticDraftTokens a round ending at the first draft at or below
     // kAutomaticDraftMinP, a round of several requests with a CPU share verifying at most the
     // tokens of the widest call the CPU shares (64 with GGUF host experts), Edge0's form also with
-    // device experts at max_concurrency 1; Gemma 4 with host or disk experts with its assistant,
-    // kAutomaticDraftTokens a round; Inkling 2 at max_concurrency 1, also over tensor parallelism,
-    // with its DSpark drafter, kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the
-    // first draft at or below kAutomaticDSparkMinP; others run without drafts. options() report
-    // the backend.
+    // device experts at max_concurrency 1, Qwen4-35B-A3B also with device experts at
+    // max_concurrency 1 on one device, kAutomaticDeviceDraftTokens a round, with its MTP block
+    // also where the artifact carries a DFlash2 drafter, its MTP rounds at max_concurrency 1 on one
+    // device, device or host experts, with a context lookup of kAutomaticLookupNgram tokens beside
+    // them unless lookup_ngram is set; Flint at max_concurrency
+    // 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram is set; Gemma 4
+    // with host or disk experts with its assistant, kAutomaticDraftTokens a round; Inkling 2 at
+    // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
+    // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
+    // kAutomaticDSparkMinP; others run without drafts. options() report the backend.
     bool automatic = false;
-    static constexpr std::uint32_t kAutomaticDraftTokens   = 3;
-    static constexpr float kAutomaticDraftMinP             = 0.5F;
-    static constexpr std::uint32_t kAutomaticDFlash2Tokens = 4;
-    static constexpr float kAutomaticDFlash2MinP           = 0.7F;
-    static constexpr std::uint32_t kAutomaticDSparkTokens  = 3;
-    static constexpr float kAutomaticDSparkMinP            = 0.5F;
+    static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
+    static constexpr std::uint32_t kAutomaticDeviceDraftTokens = 2;
+    static constexpr float kAutomaticDraftMinP                 = 0.5F;
+    static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
+    static constexpr float kAutomaticDFlash2MinP               = 0.7F;
+    static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
+    static constexpr float kAutomaticDSparkMinP                = 0.5F;
+    static constexpr std::uint32_t kAutomaticLookupDraftTokens = 7;
+    static constexpr std::uint32_t kNarrowLookupDraftTokens    = 3;
+    static constexpr std::uint32_t kAutomaticLookupNgram       = 8;
 };
 
 enum class DiagnosticLevel : std::uint8_t {
@@ -171,7 +204,8 @@ private:
 struct HybridPrefixCacheOptions {
     // Device StateImage slots holding inactive snapshots (and tap/endpoint staging). Total Device
     // StateImage capacity is max_concurrency + device_snapshot_slots. Default: one per request
-    // lane plus two (a staging slot and one for a shared prefix or another conversation).
+    // lane up to kDefaultCheckpointImages lanes, plus two (a staging slot and one for a shared
+    // prefix or another conversation).
     std::optional<std::uint32_t> device_snapshot_slots;
     // Whether startup may lower device_snapshot_slots, down to one, when the KV capacity asked
     // for (an explicit one, or one --max-context window beside the automatic headroom) would not
@@ -221,16 +255,17 @@ struct SlotAutoSaveOptions {
 
 struct ContextCacheOptions {
     // Engine resolves every optional once at construction. With C=max_concurrency, the enabled
-    // defaults are H=C, R=8, Host KV=8 GiB, P=2C, S=max(C,7) and L=2 (4 with automatic anchors);
-    // Engine::options() returns those effective values.
+    // defaults are H=min(C,8) (kDefaultCheckpointImages), R=8, Host KV=8 GiB, P=2C, S=max(C,7)
+    // and L=2 (4 with automatic anchors); Engine::options() returns those effective values.
     bool enabled = true;
     ContextCacheMode mode = ContextCacheMode::Legacy;
     HybridPrefixCacheOptions hybrid;
     // Extra Device checkpoint StateImage slots H. Total Device StateImage capacity is C + H.
     std::optional<std::uint32_t> device_state_slots;
-    // Legacy mode, Qwen3.5-core models: one more Device StateImage for each of the C requests,
-    // outside the catalog, keeps the state at the token where a stop string's match began, so a
-    // turn that the stop string ends rounds later resumes its next turn from there. A startup
+    // Legacy mode, Qwen3.5-core models: min(C,8) more Device StateImages, outside the catalog,
+    // keep the state at the token where a stop string's match began, so a turn that the stop
+    // string ends rounds later resumes its next turn from there. Past eight requests the requests
+    // share them, and one that finds none free resumes such a turn from its prompt. A startup
     // whose KV capacity does not fit beside them drops them, and Engine::options() reports it.
     // The hybrid cache keeps that state in a snapshot slot.
     bool stop_hold_images = true;
@@ -255,6 +290,10 @@ struct ContextCacheOptions {
     std::size_t host_cache_reserve_bytes  = std::size_t{3} << 30;
     std::optional<std::size_t> host_cache_max_bytes;
     std::optional<std::uint32_t> host_cache_percent;
+    // The families that keep whole state images (every one but the Qwen3.5 core, whose cache
+    // shares its KV blocks already): a later image of one conversation takes the host pages of the
+    // prefix an earlier one saved and copies only the rest. Unset: on for those families.
+    std::optional<bool> host_cache_sharing;
     // Bounded private/shared logical catalogs and per-continuation long-anchor count. An engaged
     // host-cache budget raises the anchor count within the state inventory it funds.
     std::optional<std::uint32_t> max_private_continuations;
@@ -307,8 +346,10 @@ struct ContextCacheOptions {
     // (4096 tokens, or the prefill chunk when larger), extended at decode-round boundaries, rather
     // than prompt plus the whole max_tokens budget. When the pool cannot extend it, idle retained
     // owners are released least recently used first; if the smallest step still does not fit, the
-    // answer ends with finish_reason length before max_tokens. Off by default for that reason.
-    bool kv_lease_growth = false;
+    // answer ends with finish_reason length before max_tokens. Default: on past eight requests
+    // (a reservation of every request's whole output budget would hold most of the pool out of
+    // use), off otherwise for that reason; Engine::options() reports the value.
+    std::optional<bool> kv_lease_growth;
     // The engine anchors message boundaries itself: every request offers private long anchors at
     // up to L message boundaries, on the grid long_anchor_min_spacing_tokens sets, so a later
     // request that rewrites history there resumes from the anchor instead of root. L then defaults
@@ -440,6 +481,17 @@ struct HybridExpertOptions {
     // uncached expert that all its tokens rank past this many places of their top ten, without
     // giving its router weight to the others (lossy); 0 (default) serves every miss.
     std::uint32_t tail_skip_rank = 0;
+    // Host and disk experts: 0..1 added to the routing score of each expert the device holds (its
+    // cache, lent banks or disk pools) when a decode or verification call ranks a layer's experts,
+    // the chosen experts keeping the weights of their unbiased scores (lossy: which experts a call
+    // takes, and so its results, depend on what the device holds). The score is the one each
+    // router weights its experts by: the softmax probability (Qwen3.5/3.6 MoE, Gemma 4, Flash-Next,
+    // Edge0), the sigmoid (Flint; Inkling 2 with its selection bias) or DeepSeek-V4.1's
+    // sqrt-softplus with its selection bias. 0 (default): routing as trained.
+    float route_bias = 0.0F;
+    // With route_bias, also the prompt chunks' calls (ninfer-perplexity, whose scores then carry
+    // the bias at every token).
+    bool route_bias_prompts = false;
     // GGUF host experts: device buffers a wide prefill call copies its layer's uncached experts
     // into. 2 copies the next layer's while this layer's experts run, and takes the second
     // buffer's memory from the expert cache; 1 keeps one. 0 (default) takes two with the automatic
@@ -457,8 +509,9 @@ struct HybridExpertOptions {
     ExpertDirect direct = ExpertDirect::Auto;
     // Host experts: at most this many bytes pinned in host memory, in the artifact's order; the
     // rest are read from the artifact's files as disk experts are. Unset (default): as many as fit
-    // the host's available memory and, on Windows, what the GPU's shared memory segment can still
-    // lock (about half the RAM) less 4 GiB.
+    // the host's available memory and, on Windows and WSL2, what the GPU's shared memory segment
+    // can still lock (about half of Windows' memory) less 4 GiB. A value replaces that segment
+    // estimate; the available memory and the first part the host refuses still end the block.
     std::optional<std::uint64_t> host_bytes;
 };
 
@@ -519,6 +572,9 @@ struct EngineOptions {
     // entry of `devices` ({3, 2}: the first takes three fifths). Empty sizes the shares from each
     // card's measured copy bandwidth, capped by its free memory.
     std::vector<double> tensor_split;
+    // With expert parallelism over Gemma 4, Flint or Inkling 2, which routed experts each device
+    // holds (ExpertPlacement).
+    ExpertPlacement expert_placement = ExpertPlacement::Contiguous;
     // With tensor parallelism over a Qwen3.5-core model, how the devices divide each
     // full-attention layer (TensorAttention).
     TensorAttention tensor_attention = TensorAttention::Heads;
@@ -587,11 +643,11 @@ struct EngineOptions {
     bool structured_output = false;
     // Every sampled request draws its tokens by Gumbel-max over keyed noise
     // (ResolvedSamplingParameters::gumbel) instead of by inverse CDF, and its chained drafts (an
-    // MTP block, Gemma 4's assistant) become the drafter's own draws under the noise of the
-    // positions they fill instead of its argmax, so a draft matches the verified token whenever
-    // the drafter and the target rank the drawn token first. The draws differ from the default's
-    // for the same seed; greedy requests are unaffected. DSpark drafts stay the drafter's argmax,
-    // and DFlash2 drafts keep their rejection-sampled verification.
+    // MTP block, Gemma 4's assistant, the DSpark drafters of Inkling 2 and DeepSeek-V4.1) become
+    // the drafter's own draws under the noise of the positions they fill instead of its argmax,
+    // so a draft matches the verified token whenever the drafter and the target rank the drawn
+    // token first. The draws differ from the default's for the same seed; greedy requests are
+    // unaffected. DFlash2 drafts keep their rejection-sampled verification.
     bool gumbel_sampling = false;
     // Admit waiting requests to free lanes while other requests prefill, instead of holding
     // admission until the staged prefill finishes.
@@ -609,7 +665,12 @@ struct EngineOptions {
     bool wddm_evictable_budget         = false;
     ModelSuspendOptions suspend;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(2048);
+    KvHostTier kv_host_tier;
     std::uint32_t max_concurrency      = 1;
+    // --max-concurrency auto (Qwen3.5-core generation): max_concurrency is the most requests, and
+    // startup lowers it to the most whose recurrent states and one --max-context KV window each
+    // fit on the devices beside the weights, at least one. Engine::options() reports the count.
+    bool max_concurrency_auto          = false;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
     // Prompt tokens per prefill chunk; 0 is automatic: 1024, or 4096 for a native Qwen3.5-family MoE
@@ -646,6 +707,11 @@ struct EngineOptions {
     // shorter step reads the weights for fewer tokens. 0 runs the planned chunk; at most 60000.
     // Qwen3.5-family models only.
     std::uint32_t prefill_stall_budget_ms = 0;
+    // Where prefill_stall_budget_ms is 0: cut such a step to about one decode round's measured
+    // time instead (a multiple of 128 tokens, at least 256), so that a stream waits about two
+    // rounds for a token while a prompt prefills beside it. Unset: on past 8 requests. Qwen3.5-
+    // family models only.
+    std::optional<bool> prefill_stall_round_budget;
     // Prefill with the fast INT8-KV prompt-attention kernel and round prefill_chunk down to whole
     // prompt-attention waves. Off keeps the default kernel and the requested chunk.
     bool fast_prefill_kernel           = false;
@@ -657,6 +723,13 @@ struct EngineOptions {
     // the KV format its release trained with, Flint its F16 cache and DeepSeek-V4.1 its only one
     // (BFloat16 names both); the other families keep kv_cache. options() report the storage.
     bool kv_cache_automatic = false;
+    // Inkling 2 only: which keys and values the three passes of its looped core keep
+    // (LoopKvCache). Anything but PerPass is lossy and never the default.
+    LoopKvCache loop_kv = LoopKvCache::PerPass;
+    // Qwen3.5-core, Qwen3.8-Flash-Next and DeepSeek-V4.1 models with a loop adapter (an artifact's
+    // `loop` component): its passes and LoopCD-Hidden. Refused for any other artifact unless
+    // defaulted.
+    LoopDepthOptions loop_depth;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
@@ -682,8 +755,9 @@ struct EngineOptions {
     bool embedding_q6                      = false;
     // Qwen3.5 family: keep the token embedding in mapped host RAM (`--embedding-residency
     // host`). Output is unchanged (the same gather reads the same stored bytes); excludes
-    // embedding_q4/q6, which only shrink the device copy.
-    EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
+    // embedding_q4/q6, which only shrink the device copy. Auto resolves at startup, and
+    // options() reports the result; the other families resolve it to Device.
+    EmbeddingResidency embedding_residency = EmbeddingResidency::Auto;
     // Qwen3.6-35B-A3B only: the MTP draft layer's routed experts are stored W8 in the artifact;
     // transcode them to the text layers' formats (Q4 gate_up, Q6 down) at load. Drafts are
     // verified exactly, so this can change acceptance but never the output distribution.
@@ -721,7 +795,7 @@ struct EngineOptions {
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing. Also bounds the overlay window.
     std::uint32_t vision_max_merged_tokens = 16384;
-    bool use_cuda_graph                    = true;
+    CudaGraphMode cuda_graph_mode          = CudaGraphMode::Auto;
     // Explicit total CUDA Graph driver-state allowance in bytes; zero keeps the
     // computed per-profile allowance.
     std::size_t cuda_graph_allowance_bytes = 0;

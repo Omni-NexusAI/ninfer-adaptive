@@ -27,6 +27,27 @@ without requantization, expert residency on the device, in pinned host memory or
 files, up to eight concurrent requests, the context cache with host and disk images, structured
 output, token log probabilities, Vision, and MTP from Unsloth's shared GGUF block.
 
+Dense Qwen4 ([section 1.7b](#17b-dense-qwen4s-mlp-qwen4forcausallm-text-model_type-qwen4_text))
+runs the same text path, MTP block, Vision tower, context cache, pipeline stages and tensor
+parallelism with a SwiGLU MLP, no PLE and device weights only. No checkpoint is public, so its
+qualification is on a synthetic checkpoint of the 27B geometry: the FP64 reference over a 4-block
+slice, and the generation, Engine, perplexity and serving checks over the 64-layer model
+([checks](../qwen4-dense.md#checks-on-a-synthetic-checkpoint)). The FP64 reference matches
+transformers' Qwen4 and Qwen4 MoE (pull request 51678) on tiny checkpoints that transformers writes
+([checks](../qwen4-dense.md#checks-against-transformers)).
+
+Qwen4-35B-A3B runs the MoE text path at `H` = 2048, `LR` = 256, 16 query heads, 32 Gated DeltaNet
+value heads, `K` = 8 of 256 experts, `I` = 512 and a PLE embedding of 2048, 16 n-gram heads of 128
+([guide](../qwen4-35b-a3b.md)); `ngram_embed_rows` takes the row width from the embedding. The Ops
+that hold Flash-Next's widths as compile-time geometry (the router, the native and GGUF experts, the
+CPU expert, the hyper-connections, PLE injection, the sparse attention's groups, the GGUF
+experts' decode form) carry a second geometry selected by the hidden width; Edge0's latent experts
+stay at 2560. Its Gated DeltaNet a and b projections have 32 rows, so their GGUF products take the
+vector kernel or a BF16 dequantization instead of the 128-row matrix kernel. The Ops were qualified
+on a synthetic checkpoint of the geometry before the release; the release's GGUF conversions are
+checked against llama.cpp's perplexity on the same files
+([checks](../qwen4-35b-a3b.md#checks-on-the-release)).
+
 The qualification contract: every Op against an independent FP64 oracle; exact repetition with the
 execution configuration fixed; exact restore of a context image for the same computation history
 and execution profile. Verification width, prefill partition and batch composition change
@@ -44,8 +65,16 @@ Built and kept experimental, not published:
   FP8 n-gram table, rejected for its 80% larger rows.
 
 DFlash2 drafts from the optional `dflash2` component ([DFlash and DFlash2](dflash.md#qwen38-flash-next)).
+The MTP block drafts through the text component's indexed `proposal` (`proposal/head`, rows by
+hidden, on the head's rank, and `proposal/token_ids`) when the load takes it
+(`LoadOptions::proposal`): the block's mixed state projects into those rows, the arg-max (or the
+sampled draw over the rows expanded to the public vocabulary, -inf elsewhere) maps back to a public
+token id, and the draft's probability is taken over the rows
+([MTP](../qwen3-8-flash-next.md#mtp-speculative-decoding)).
+A loop adapter, the `loop` component or an overlay that `--loop-adapter` attaches, runs the core
+layers again ([§1.12](#112-loop-adapter-loop-looped-qwen38-flash-next)).
 Not supported: DFlash (PixelML's NVFP4 DFlash drafter is a research artifact for vLLM), n-gram copy
-proposals (`--ngram-draft-tokens`), `--lm-head-draft`, `--mtp-attention-window`, disk residency of
+proposals (`--ngram-draft-tokens`), a nonzero `--mtp-attention-window`, disk residency of
 native banks. The Windows paths have not been run.
 
 ---
@@ -57,7 +86,7 @@ native banks. The Windows paths have not been run.
 | field | value | used by |
 |---|---|---|
 | `hidden_size` | 2560 | everything |
-| `num_hidden_layers` | 48 | `layer_types` = `[lin, lin, lin, full] x 12` (`full_attention_interval` 4): layers 3,7,...,47 are QSA, the other 36 GDN |
+| `num_hidden_layers` | 48 | `layer_types` = `[lin, lin, lin, full] x 12` (`full_attention_interval` 4): layers 3,7,...,47 are QSA, the other 36 GDN. The converter reads `indexed_attention`, the name transformers saves, as `full_attention`, and places the blocks by `full_attention_interval` when the list is absent, as transformers does |
 | `vocab_size` | 248320 | embed, head, n-gram hash (multiplier bound) |
 | `tie_word_embeddings` | **false** | separate `lm_head.weight` |
 | `rms_norm_eps` | 1e-6 | all norms |
@@ -65,7 +94,7 @@ native banks. The Windows paths have not been run.
 | `linear_num_key_heads`, `linear_num_value_heads` | 16, 48 | GDN (GQA ratio 3, `repeat_interleave`) |
 | `linear_key_head_dim`, `linear_value_head_dim` | 128, 128 | GDN |
 | `linear_conv_kernel_dim` | 4 | GDN causal conv |
-| `output_gate_type` | `"sigmoid"` | **GDN gated norm activation** (Qwen3.5 uses SiLU here) |
+| `output_gate_type` | `"sigmoid"` | **GDN gated norm activation**: transformers takes `output_gate_type or hidden_act`, so an absent or null value is SiLU, as in Qwen3.5; the artifact's `gdn_gate_silu` selects it |
 | `mamba_ssm_dtype` | float32 | GDN recurrent state |
 | `num_attention_heads`, `num_key_value_heads`, `head_dim` | 24, 2, 256 | QSA main attention |
 | `partial_rotary_factor` | 0.25 | rotary dim 64 of 256 |
@@ -395,6 +424,33 @@ the cut come nearest each rank's share of the split (`latent_group_ends`; Edge0'
 to 200 experts). Each rank runs its part into the fixed-point sum (`moe_latent_gguf_part`), so
 the combined routed output equals one device's for any cut.
 
+### 1.7b Dense Qwen4's MLP (`Qwen4ForCausalLM`, text `model_type` `qwen4_text`)
+
+Dense Qwen4 replaces each layer's MoE, and the MTP layer's, by one SwiGLU MLP on the same input
+`m` (the MLP hyper-connection's read):
+```
+y = down( silu(gate @ m) * (up @ m) )        gate, up: (I, H); down: (H, I); I = intermediate_size
+```
+`mlp.gate_proj`, `mlp.up_proj` and `mlp.down_proj` are the checkpoint's names in the text layers and
+`mtp.layers.0.mlp.*` in the MTP block, whose width is `mtp.intermediate_size` or, without it, the
+text model's. Everything else is section 1 unchanged, at the geometry the config declares: hidden
+2560 with hyper-connection rank 320, or 5120 with rank 640; 24 query heads over 2 or 4 KV heads
+(groups of 12 or 6); no PLE (transformers' `Qwen4TextDecoderLayer` deletes it). No dense checkpoint
+is public: the names of the MLP are transformers' Qwen4 ones (pull request 51678), the MTP layout is
+the Qwen3.5 dense layer's, and the 27B geometry (H 5120, LR 640, KV 4, I 14,336) comes from
+third-party code ([the product guide](../qwen4-dense.md)). The FP64 reference (`tools/reference/qwen4_exp.py`, `dense_mlp`) runs
+the same expression.
+
+The Ops take the geometry as template parameters: the hyper-connection kernels
+`Geometry<2560, 320>` and `Geometry<5120, 640>` (BF16 and HC8 matrices), sparse attention groups of
+12 and 6 query heads, and the PLE injection into 2560 or 5120 streams (Flash-Next's and a layer
+slice's). The MLP runs the Linear Op's runtime-shape
+routes: one `linear_swiglu` call for gate and up (joined GGUF blocks as one weight, otherwise the
+two-parent form, which the dense recipe's Q4 matrices take), then down into the stack's FP32 mixer
+output. Tensor parallelism divides the MLP's
+rows by the devices' split weights at whole stored runs and sums the down projections' FP32
+partials in the exchange's fixed order; the GDN key heads and KV heads divide as in Flash-Next.
+
 ### 1.8 Final mixer and head
 
 ```
@@ -443,6 +499,43 @@ code, `out_hidden_size` 2560.
   variable (`xhigh` default, `medium`, `low`) that injects a system-prompt sentence, `enable_thinking`, and
   `preserve_thinking` (default true: past assistant turns keep their `<think>` blocks). The serving layer passes
   `reasoning_effort` through.
+
+### 1.12 Loop adapter (`loop`, Looped Qwen3.8-Flash-Next)
+
+The mathematics and the product are in [loop adapters](../looped-qwen.md#looped-qwen38-flash-next);
+the FP64 reference is `tools/reference/qwen4_exp_loop.py`, the canonical config
+`LoopedQwen4ExpAdapter` (`tools/convert/loop_adapter.py`). `TextConfig::loop` lists the visits in
+run order; the stored layers stay the model's.
+
+- **Visits.** The executor builds one plan per visit, a copy of its stored layer's plan with the
+  adapter's work on it: the anchor and the pass entry before the core's first layer, the cross-pass
+  mixer before a mixer layer, the gated updates of a later pass's core visit, the coda's ungated
+  ones, and after the core's last layer the pass's exit, pass 0's copy (LoopCD's `first`
+  reference) and LoopCD-Hidden. Each visit keeps its own Gated DeltaNet state, KV pages, indexer
+  records and route record; the context cache, snapshots and images hold them per visit.
+- **Experts.** A visit's expert calls name its stored layer (`expert_of`), so the device tables,
+  the expert cache with its profile, the expert stream, the staged misses and the CPU share serve
+  every pass of a layer from the same experts.
+- **Router and shared expert.** The router's update adds FP32 logits before the softmax
+  (`ops::moe_route` with a logit delta). A visit with shared-expert updates leaves the shared
+  expert out of the routed call and adds its own run of it, gate and up with their updates in FP32,
+  times the expert's sigmoid score (`ops::moe_experts_add_scaled`).
+- **Delta scale.** `delta_scale: rms_match` in the loop config
+  ([Looped Qwen4-35B-A3B](../looped-qwen.md#looped-qwen4-35b-a3b); without the key the scale is
+  `raw`) makes the entry and the mixers add `tanh(g) d rms(v) / rms(d)` for each stream, `d` the
+  low-rank delta and `v` the anchor or the mixer's stack, where the raw form adds `g d`
+  (`ops::LoopDeltaScale`). The matched form takes two launches: the product `d` in the summation
+  order of the raw kernels, then one block for each column and stream, which sums both squares,
+  scales and adds. The entry keeps `d` in its output; a mixer keeps it in an FP32 workspace plane
+  of at most 256 columns and takes a wider call 256 columns at a time. A config with `lora_rank` 0
+  has no projection, router or shared-expert updates, and its visits run the base plans.
+- **Pass planes.** A call keeps its columns' anchor, previous exit and pass-0 exit (FP32 `[W, columns]`,
+  `W` = 10,240, or 8,192 at hidden 2048) and its mixers' products; spans keep them per token. LoopCD's weight is a device
+  value per sequence, zero for a request with thinking off (`Executor::set_loop_cd`); the sequence
+  records the choice in its snapshots and images, and the Engine core reuses a context only with
+  the same choice.
+- **Placement.** Pipeline stages cut outside a looping core; tensor parallelism divides each update
+  with its projection (`bind_loop`) and runs the stack-wide steps on every replica.
 
 ---
 
@@ -519,7 +612,7 @@ store, since its values enter every layer's state.
 |---|---:|---:|---|
 | `gguf_iq4_nl` | 90 (five 32-value blocks of an FP16 scale and 16 bytes of IQ4_NL codes) | 28.8 GB | the GSQ-RCO releases' shard 2, imported byte for byte; the published table |
 | `fp8_e4m3fn_row_fp16` | 162 (160 E4M3FN codes and an FP16 scale) | 51.8 GB | written from the HF BF16 shards, or Edge0's `ple-fp8.gguf` byte for byte; Edge0's published table |
-| `bf16` | 320 | 102.4 GB | reference |
+| `bf16` | 320 (256 for Qwen4-35B-A3B's 128 values) | 102.4 GB (41.0 GB) | a BF16 table GGUF, imported byte for byte; Qwen4-35B-A3B's recommended table |
 
 A model either stores the rows itself or names a table artifact, a `.ninfer` with the `ngram` component alone that
 every quantization of the model shares (GSQ ships the same IQ4_NL table with every release, the Coder build's

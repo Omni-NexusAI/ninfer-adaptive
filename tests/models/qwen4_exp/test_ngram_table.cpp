@@ -6,14 +6,19 @@
 // short file, a row past the table, a hot-row budget below its index, and a profile naming a row
 // twice or past the table; a row read that fails raises FileReadError. A hot-row profile reads
 // back as written and is refused for other hash constants.
-// Hints, including the batches of many pages a worker thread issues, leave demand reads unchanged.
+// Hints, including the batches of many pages a worker thread issues, leave demand reads unchanged,
+// also while another thread hints and stages rows as the owner reads, as the draft prefetch's stream
+// callbacks do.
 #include "core/file_read_error.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_profile.h"
 #include "models/qwen4_exp/ngram_table.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -145,6 +150,8 @@ int run() {
                 for (int pass = 0; pass < 2; ++pass) {
                     std::vector<std::uint8_t> out(ids.size() * kRowBytes);
                     reader->prefetch(ids);
+                    // The deferred hints run beside the reads of the same rows.
+                    reader->prefetch_deferred(ids);
                     if (pass == 0) {
                         reader->read_rows(ids, out);
                     } else {
@@ -171,8 +178,30 @@ int run() {
                                            name + ": a row past the table");
                 refused<std::out_of_range>([&] { reader->prefetch(std::span(&past, 1)); },
                                            name + ": prefetch past the table");
+                refused<std::out_of_range>([&] { reader->prefetch_deferred(std::span(&past, 1)); },
+                                           name + ": deferred prefetch past the table");
             }
     if (direct_skipped) { std::cout << "SKIP direct I/O: the file system has none\n"; }
+
+    // The page-cache warm-up: once, for buffered reads of a table that is not in memory whole,
+    // while the host has the reserve; rows read beside it and after it are the file's, and a reader
+    // that goes while it runs stops it.
+    for (const auto io : {NgramIo::Buffered, NgramIo::Mapped}) {
+        for (const auto residency : {NgramResidency::Disk, NgramResidency::Ram}) {
+            NgramTableReader reader(split_layout, {.residency = residency, .io = io, .depth = 5});
+            require(!reader.warm(~std::uint64_t{0}), "a warm-up without the reserve");
+#ifdef __linux__
+            const bool warms = io == NgramIo::Buffered && residency == NgramResidency::Disk;
+#else
+            const bool warms = false;
+#endif
+            require(reader.warm(0) == warms, "which readers warm up");
+            require(!reader.warm(0), "a second warm-up");
+            std::vector<std::uint8_t> out(ids.size() * kRowBytes);
+            reader.read_rows(ids, out);
+            require(out == expected, "rows read beside a warm-up differ from the file");
+        }
+    }
 
     // A small budget forces eviction rather than relying on enough room for the table. Exercise
     // duplicate reads, the split row, concurrent misses, and reuse after the files served them.
@@ -185,6 +214,7 @@ int run() {
             const std::vector<std::uint64_t> repeated{0, 2500, kRows - 1, 7, 2500};
             std::vector<std::uint8_t> small(repeated.size() * kRowBytes);
             reader.prefetch(repeated);
+            reader.prefetch_deferred(repeated);
             require(reader.counters().rows == 0 && reader.resident_rows() == 0,
                     "prefetch neither counts a read nor admits a row");
             for (int pass = 0; pass < 2; ++pass) {
@@ -242,6 +272,38 @@ int run() {
         require(all == expected, "bounded staged hints changed demand output");
         // Destruction drains a still-running speculative read before closing files or buffers.
         reader.prefetch(hinted);
+    }
+
+    for (const auto io : {NgramIo::Buffered, NgramIo::Direct, NgramIo::Mapped}) {
+        if (io == NgramIo::Direct && direct_skipped) { continue; }
+        // The draft prefetch hints from a stream callback while the owner reads: a thread
+        // prefetches random rows as fast as it can while the owner's batches, with a demand cache
+        // that both sides consult, still return the file's bytes.
+        NgramTableReader reader(split_layout, {.io = io, .budget_bytes = 16384, .depth = 8});
+        std::atomic<bool> stop{false};
+        std::exception_ptr hint_failure;
+        std::thread hinter([&] {
+            try {
+                std::mt19937 local(4242u);
+                std::vector<std::uint64_t> rows(12);
+                while (!stop.load(std::memory_order_relaxed)) {
+                    for (auto& row : rows) { row = local() % kRows; }
+                    reader.prefetch(rows);
+                }
+            } catch (...) { hint_failure = std::current_exception(); }
+        });
+        std::vector<std::uint8_t> out(expected.size());
+        std::exception_ptr read_failure;
+        try {
+            for (int round = 0; round < 400; ++round) {
+                reader.read_rows(ids, out);
+                require(out == expected, "rows read while another thread hints differ from the file");
+            }
+        } catch (...) { read_failure = std::current_exception(); }
+        stop.store(true, std::memory_order_relaxed);
+        hinter.join();
+        if (read_failure) { std::rethrow_exception(read_failure); }
+        if (hint_failure) { std::rethrow_exception(hint_failure); }
     }
 
     {

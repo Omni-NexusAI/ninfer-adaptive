@@ -23,6 +23,7 @@
 #include "runtime/contract/grammar_masks.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/rope_scaling.h"
+#include "runtime/engine/bad_words_rewind.h"
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/session_slots.h"
 #include "runtime/engine/diagnostics.h"
@@ -31,6 +32,8 @@
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
+#include "runtime/engine/pinned_block.h"
+#include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
 #include "text/structured_output.h"
 
@@ -105,16 +108,19 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
         throw std::invalid_argument("Flint drafts with a DSpine drafter (--spec dspine "
                                     "--draft-model) or by context lookup (--lookup-ngram)");
     }
-    const std::uint32_t lookup_drafts =
-        speculative.lookup_ngram == 0 ? 0
-        : speculative.draft_tokens != 0 ? speculative.draft_tokens
-                                        : SpeculativeOptions::kAutomaticDraftTokens;
-    if (lookup_drafts > 7 || (dspine && (speculative.draft_tokens == 0 ||
-                                         speculative.draft_tokens > 7))) {
+    // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
+    // eight rows, the anchor and seven drafts.
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Flint");
+    if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("Flint verifies 1 to 7 drafts a round (--draft-tokens)");
     }
+    if (!dspine && speculative.draft_tokens != 0) {
+        throw std::invalid_argument("Flint: --draft-tokens sizes a DSpine drafter's rounds; a "
+                                    "context lookup's take --lookup-draft-tokens");
+    }
     if ((speculative.draft_min_p.value_or(0.0F) != 0 && !dspine) ||
-        speculative.mtp_attention_window != 0 || speculative.ngram_draft_tokens != 0 ||
+        speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_draft_tokens != 0 ||
         speculative.ngram_archive_bytes != 0 ||
         speculative.proposal_head == ProposalHead::Optimized ||
         (speculative.proposal_head != ProposalHead::Auto && !dspine) ||
@@ -130,12 +136,18 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
         throw std::invalid_argument("Flint has no mapped misses, tail skip, prefill buffers or "
                                     "adaptive expert cache (Qwen3.8-Flash-Next options)");
     }
+    const bool hot = options.expert_placement == ExpertPlacement::Hot;
     if (options.expert_residency == ExpertResidency::Device &&
-        (hybrid.dma_share || hybrid.cpu_threads != 0 || !hybrid.routing_profile.empty() ||
-         !hybrid.record_profile.empty())) {
+        (hybrid.dma_share || hybrid.cpu_threads != 0 ||
+         (!hybrid.routing_profile.empty() && !hot) || !hybrid.record_profile.empty())) {
         throw std::invalid_argument("expert DMA shares, CPU threads and routing profiles require "
-                                    "host or disk experts (--expert-residency host|disk)");
+                                    "host or disk experts (--expert-residency host|disk), except "
+                                    "a profile for --expert-placement hot");
     }
+    if (hot && !options.tensor_parallel) {
+        throw std::invalid_argument("--expert-placement needs --tensor-parallel");
+    }
+    check_expert_route_bias(options);
     if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
         throw std::invalid_argument("Flint runs on one device, or divides its routed experts over "
                                     "several with --tensor-parallel");
@@ -157,6 +169,14 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
         if (load.expert_split.empty()) {
             load.expert_split = models::flint::default_expert_split(
                 reader, rank_free_bytes(device), rank_copy_bandwidth(device), load.dspine);
+        }
+        if (hot) {
+            const auto config = models::flint::parse_text_config(
+                reader.directory().component("text").config);
+            const std::vector<std::size_t> widths(config.moe_layers(),
+                                                  std::size_t(config.num_experts));
+            load.expert_counts = models::placement_profile(hybrid.routing_profile,
+                                                           reader.artifact_id(), "flint", widths);
         }
     }
     auto model = models::flint::load_model(reader, load, device, &options.startup_observer);
@@ -182,14 +202,19 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::flint::ExecutorOptions executor;
+    executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context   = options.max_context;
-    executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, 8);
-    executor.cuda_graphs   = options.use_cuda_graph;
-    executor.draft_tokens  = dspine ? speculative.draft_tokens : lookup_drafts;
+    executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
+    executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
+    executor.draft_tokens  = dspine ? speculative.draft_tokens : 0;
+    executor.lookup_tokens = lookup_drafts;
     executor.dspine        = dspine;
     executor.expert_cache_bytes = options.expert_cache_bytes;
     executor.expert_dma_share   = hybrid.dma_share;
+    executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.expert_cpu_threads = hybrid.cpu_threads;
+    executor.expert_route_bias  = hybrid.route_bias;
+    executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
     executor.kv_cache           = options.kv_cache;
     // The full-attention blocks carry no rotation and the sliding ones never rotate a distance past
@@ -220,8 +245,10 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                            options.purpose == EnginePurpose::Generation;
     // Prompt chunks of 2048 tokens whatever was requested: the routed
     // experts' matrix kernel fills its widest tile only at wide chunks, and larger chunks grow the
-    // sliding-window rings (window + chunk). A device without room for that chunk's workspace takes
-    // the widest of 1024 and 512 that fits.
+    // sliding-window rings (window + chunk). Where the device cache lacks experts, host and disk
+    // experts' prompt steps are spans of several chunks run block by block (Executor::prompt_step),
+    // each chunk computing the bits it would alone. A device without room for that chunk's
+    // workspace takes the widest of 1024 and 512 that fits.
     for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
         executor.prefill_chunk = chunk;
         try {
@@ -241,10 +268,15 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     }
     instance->free_after_weights = free_after_weights;
     instance->free_after_startup = free_bytes();
+    const std::string spans =
+        instance->executor->prompt_step() > executor.prefill_chunk
+            ? " block by block in spans of " + std::to_string(instance->executor->prompt_step()) +
+                  " tokens"
+            : std::string();
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "Flint: %u sequence(s), prompt chunks of %u tokens, %s KV %.0f MiB%s, "
+                       "Flint: %u sequence(s), prompt chunks of %u tokens%s, %s KV %.0f MiB%s, "
                        "workspace %.0f MiB",
-                       executor.sequences, executor.prefill_chunk,
+                       executor.sequences, executor.prefill_chunk, spans.c_str(),
                        flint_kv.quantized() ? models::kv_storage_name(options.kv_cache)
                                              : "F16",
                        double(instance->executor->memory().kv_bytes) / 1048576.0,
@@ -253,29 +285,26 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                            : "",
                        double(instance->executor->memory().workspace_bytes) / 1048576.0);
     if (model->expert_parallel()) {
-        std::string ranges;
-        for (std::size_t rank = 0; rank < device.size(); ++rank) {
-            const auto [begin, end] = model->expert_range(rank);
-            ranges +=
-                (rank == 0 ? "" : ", ") + std::to_string(begin) + "-" + std::to_string(end - 1);
-        }
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Flint: expert parallelism, routed experts by device %s",
-                           ranges.c_str());
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "Flint: expert parallelism, routed experts by device %s%s",
+            models::describe_expert_owners(model->expert_owners(), load.expert_counts).c_str(),
+            hot ? " a block, the most routed first" : "");
     }
     if (options.expert_residency != ExpertResidency::Device) {
         const auto memory = instance->executor->memory().experts;
+        const std::string pinned_end = pinned_block_end_note(model->storage_stats());
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
             "Flint: experts in %s, cache %.0f MiB (%u slots), %u layer bank(s) %.0f MiB, "
             "metadata %.1f MiB, pinned delivery %.1f MiB, pinned expert sources %.0f MiB, "
-            "expert sources in the files %.0f MiB",
+            "expert sources in the files %.0f MiB%s",
             options.expert_residency == ExpertResidency::Disk ? "artifact files"
             : model->expert_file_bytes() > 0                 ? "pinned host memory and artifact files"
                                                              : "pinned host memory",
             double(memory.cache_bytes) / 1048576, memory.cache_slots, memory.banks,
             double(memory.bank_bytes) / 1048576, double(memory.metadata_bytes) / 1048576,
             double(memory.pinned_bytes) / 1048576, double(model->expert_pinned_bytes()) / 1048576,
-            double(model->expert_file_bytes()) / 1048576);
+            double(model->expert_file_bytes()) / 1048576, pinned_end.c_str());
         const auto cpu = instance->executor->expert_cpu_description();
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
             "Flint: missing experts %s; cache seeded %s",
@@ -407,6 +436,10 @@ struct FlintCore::Request {
     std::vector<std::uint32_t> shared_at;
     // The checkpoint among them (MessageCheckpoint), 0 for none.
     std::uint32_t checkpoint_at = 0;
+    // Where the prompt departs from what a sequence or the store held when it was admitted (0:
+    // nowhere past what it reuses), and the state kept at the prompt step's end before it, among
+    // shared_at (place_departure; 0: none).
+    std::uint32_t departs = 0, departure_at = 0;
     // The checkpoint as MessageCheckpoint::at places it in the last message, before
     // place_checkpoint() moves it to a prompt step's end (0: none), and where the template closes
     // that message.
@@ -426,6 +459,19 @@ struct FlintCore::Request {
     // the sequence goes back to that many tokens after it.
     std::optional<std::size_t> hold_fed;
     bool stop_rewind = false;
+    // A speculative round ended the request (its output policy, or a cancellation): it finishes
+    // once the round has committed what its sequence keeps, so the session it reports is its
+    // slot's.
+    std::optional<FinishReason> finish_after_commit;
+    // Banned words (bad_words) with rewinds: the tokens its sequence had read before the generated
+    // token where a banned word's hold begins, and the purpose of the draw that took that token,
+    // whose logits the slot's hold_logits keep. words_rewind: a rewind to that generated token
+    // which a speculative round completes once it commits; redrawing: the deferred draw is the
+    // rewind's.
+    std::optional<std::size_t> words_fed;
+    std::int32_t words_purpose = 0;
+    std::optional<std::uint32_t> words_rewind;
+    bool redrawing = false;
     std::vector<TokenId> generated;
     std::optional<GenerationBudget> budget;
     Clock::time_point admitted, prefill_start, prefill_end, first_token, last_token;
@@ -455,6 +501,7 @@ struct FlintCore::Impl {
         std::uint32_t position                   = 0;
         std::uint32_t slot                       = 0;
         bool counts                              = false;
+        bool exempt_penalties                    = false;
         bool logprobs                            = false;
         const std::uint32_t* mask                = nullptr; // a grammar's next-token mask
         // The typed readout's token ids, on a request's first generated token only.
@@ -472,8 +519,13 @@ struct FlintCore::Impl {
     const std::uint32_t domain;
     const bool structured_output;
     const bool reuse_prefixes;
-    const std::uint32_t drafts;       // drafts a round; 0 without speculation
+    // The most drafts a round verifies per row, the drafter's or a context lookup's; 0 without
+    // speculation.
+    const std::uint32_t drafts;
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    // A context lookup's drafts a round (--lookup-draft-tokens) and the DSpine drafter's
+    // (--draft-tokens).
+    const std::uint32_t lookup_drafts, spine_drafts;
     const bool dspine;                // --spec dspine: the drafter proposes where no lookup does
     // --draft-min-p: a DSpine round verifies through its first draft at or below this probability.
     const float draft_floor;
@@ -501,6 +553,10 @@ struct FlintCore::Impl {
     // reuse after the copies before it.
     using Store = ContextImageStore<models::flint::SequenceImage>;
     Store store;
+    // Each sequence\'s host pages that its state still holds (--host-cache-sharing).
+    std::vector<Store::Lineage> lineages;
+    // The host images' budget bytes that could not be pinned at startup (pin_reserve).
+    std::uint64_t host_refused = 0;
     // Session slots (session_slots.h).
     SessionSlots session;
     // --prefix-cache-file: the store written at a clean stop and read at startup.
@@ -515,6 +571,8 @@ struct FlintCore::Impl {
     // Host copies of an image each way, about PCIe 4.0 x16's; and the prefill time per token.
     static constexpr double kImageCopyBytesPerSecond = 12e9;
     static constexpr double kPrefillSecondsPerToken  = 2e-4;
+    // The fewest tokens of a prompt step cut to the room a shared prompt pass has left.
+    static constexpr std::uint32_t kMinSharedPiece = 64;
     std::uint32_t decode_run                = 0;
     std::uint32_t decode_rounds_per_prefill = 1;
 
@@ -522,6 +580,8 @@ struct FlintCore::Impl {
     // A row's logits kept while its grammar mask is late (one per sequence), and those of the rows
     // sampled together afterwards, side by side.
     DeviceBuffer saved_logits, deferred_logits;
+    // The logits that drew the token where a banned word's hold begins, one row per sequence.
+    DeviceBuffer hold_logits;
     std::size_t vocab_rows = 0; // logits per row
     DeviceBuffer token_mask;
     DeviceBuffer logprob_ids, logprob_values, logprob_lse, logprob_flag;
@@ -546,8 +606,10 @@ struct FlintCore::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
-          reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
+          reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
+          lookup_drafts(i.executor->options().lookup_tokens),
+          spine_drafts(i.executor->draft_tokens()),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
           diagnostics(options.diagnostic_observer),
@@ -560,7 +622,7 @@ struct FlintCore::Impl {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
             const ContextCacheOptions& cache = options.context_cache;
-            const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U);
+            const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U, device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor            = i.executor.get();
@@ -568,12 +630,18 @@ struct FlintCore::Impl {
             const std::string profile = context_image_profile(
                 "flint", i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
                 executor->image_bytes(1),
-                spine_model != nullptr ? "-dspine" + spine_model->artifact_hex() : std::string());
+                spine_model != nullptr ? "-dspine" + spine_model->artifact_hex() : std::string(),
+                cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile), profile,
+                context_image_store_options(cache, budget, budget, profile, device,
+                                            [executor](std::uint32_t position) {
+                                                return executor->image_stable_bytes(position);
+                                            }),
+                profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 [executor] { CUDA_CHECK(ninfer::wait_for_stream(executor->head_stream())); });
-            store.pin_reserve();
+            lineages.resize(slots.size());
+            host_refused   = store.pin_reserve();
             cache_file     = cache.hybrid.persistent_file;
             cache_identity = cache.hybrid.persistent_identity;
             cache_save     = cache.hybrid.persistent_save;
@@ -588,10 +656,13 @@ struct FlintCore::Impl {
             host_mask  = std::make_unique<PinnedHostBuffer>(rows * width * mask_words() *
                                                             sizeof(std::uint32_t));
         }
+        // A prompt pass holds one logits column per request that ends its prompt there, and
+        // finish_prompt() finds a request's column by this, with structured output or without.
+        vocab_rows = static_cast<std::size_t>(instance.executor->logits(1).ne[0]);
         if (structured_output) {
-            vocab_rows      = static_cast<std::size_t>(instance.executor->logits(1).ne[0]);
             saved_logits    = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
             deferred_logits = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
+            hold_logits     = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
         }
         sample_config   = DeviceBuffer(rows * sizeof(ops::SamplingConfig));
         sample_position = DeviceBuffer(rows * sizeof(std::int32_t));
@@ -729,22 +800,44 @@ struct FlintCore::Impl {
         CUDA_CHECK(ninfer::fill_and_wait(token_counts.p, 0, token_counts.bytes));
     }
 
-    // A request that neither computes a prompt chunk nor accepts a token for this long fails with
-    // an explicit error rather than holding its sequence, so a stall surfaces as errors.
+    // A decoding request that accepts no token for this long fails with an explicit error rather
+    // than holding its sequence, so a stall surfaces as errors. A prompt waiting for its chunks is
+    // not measured: up to 64 prompts take their steps one at a time between decode rounds.
     static constexpr auto kProgressTimeout = std::chrono::seconds(120);
     Clock::time_point progress_checked{};
 
     // Starts the mask of a structured-output request's next token, from its grammar's state now.
     void schedule_mask(Request& r) {
         const auto grammar = r.output.grammar_state();
+        if (grammar) { allow_rewinds(r); }
         r.mask = grammar ? runtime::GrammarMaskJob::start(*grammar, mask_words()) : nullptr;
+    }
+
+    // Banned words: whether the request may take its output back to where a banned word began
+    // once its next round has read its positions (OutputSession::allow_bad_words_rewind). Before
+    // the prompt, the first token's hold is the prompt's end, which the sequence can return to.
+    void allow_rewinds(Request& r) {
+        if (r.branches || !r.decoding) {
+            r.output.allow_bad_words_rewind(!r.branches);
+            return;
+        }
+        const auto& executor = *instance.executor;
+        const std::uint32_t at    = executor.position(r.slot);
+        const std::uint32_t ahead = std::max<std::uint32_t>(
+            drafts + 1, static_cast<std::uint32_t>(r.feed.size()));
+        const auto from =
+            r.words_fed ? static_cast<std::uint32_t>(*r.words_fed) : at;
+        r.output.allow_bad_words_rewind(from <= at &&
+                                        at + ahead - from <= executor.rewind_reach(r.slot, from));
     }
 
     // After a structured request's accepted tokens: one that decodes plainly starts its next mask
     // now, a step ahead; one that speculates fills its round's columns during the verification.
+    // A request whose token waits for a rewind's draw needs that token's mask.
     void next_mask(const std::shared_ptr<Request>& request) {
         Request& r = *request;
-        if (r.constrained && active(request) && !(drafts > 0 && r.mask_cost.speculates())) {
+        if (r.constrained && active(request) &&
+            (r.awaiting_sample || !(drafts > 0 && r.mask_cost.speculates()))) {
             schedule_mask(r);
         } else {
             r.mask.reset();
@@ -766,14 +859,16 @@ struct FlintCore::Impl {
         return false;
     }
 
-    // Fails each request that has made no progress for kProgressTimeout.
+    // Fails each decoding request that has made no progress for kProgressTimeout.
     void check_progress() {
         const auto now = Clock::now();
         if (now - progress_checked < std::chrono::seconds(1)) { return; }
         progress_checked = now;
         for (const Slot& slot : slots) {
             const auto request = slot.request;
-            if (!request || now - request->progress < kProgressTimeout) { continue; }
+            if (!request || !request->decoding || now - request->progress < kProgressTimeout) {
+                continue;
+            }
             fail(request, std::make_exception_ptr(RequestError(
                               RequestErrorKind::Unavailable,
                               "inference request made no progress for " +
@@ -888,12 +983,14 @@ struct FlintCore::Impl {
             ++running;
             ++(slot.request->decoding ? decoding : prefilling);
         }
+        const std::uint64_t kv_tokens = device_kv_tokens(*this);
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
         stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
+        stats.device_kv_occupied_tokens = kv_tokens;
     }
 
     // Drops every stored image of a prefix of the request's prompt.
@@ -990,8 +1087,42 @@ struct FlintCore::Impl {
                                                     std::span<const ContextMediaMark> media,
                                                     std::uint32_t from) const {
         if (instance.model->expert_residency() == ExpertResidency::Device) { return at; }
-        return MessageCheckpoint::on_steps(at, frontiers, media,
-                                           instance.executor->options().prefill_chunk, from);
+        return MessageCheckpoint::on_steps(at, frontiers, media, instance.executor->prompt_step(),
+                                           from);
+    }
+
+    // Where the prompt departs furthest into what any sequence or stored image read (departure).
+    [[nodiscard]] std::uint32_t furthest_departure(const Request& r) const {
+        std::uint32_t most = 0;
+        for (const Slot& held : slots) { most = std::max(most, departure(held.fed, r)); }
+        for (const auto& image : store.images()) {
+            most = std::max(most, departure(image.tokens, r));
+        }
+        return most;
+    }
+
+    // The state before r.departs (on MessageCheckpoint's grain), kept for the next request of the
+    // conversation, which likely keeps the prefix up to there and departs after it, where no
+    // rewind or checkpoint would serve it (#547): placed where the prompt resumes before that
+    // departure. A prompt step ends there, so with the experts off the GPU the prompt passes them
+    // once more.
+    void place_departure(Request& r, std::uint32_t from) const {
+        if (r.departure_at != 0) {
+            r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
+            r.departure_at = 0;
+        }
+        const std::uint32_t at = r.departs / MessageCheckpoint::kGrain * MessageCheckpoint::kGrain;
+        if (at <= from || at < kMinStoredTokens || at >= r.anchor_at || !image_pays(at)) {
+            return;
+        }
+        for (const std::uint32_t other : kept_states(r)) {
+            if (other + MessageCheckpoint::kSeparation > at &&
+                at + MessageCheckpoint::kSeparation > other) {
+                return;
+            }
+        }
+        r.departure_at = at;
+        r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
     }
 
     // The states a request keeps besides its checkpoint: the shared prefixes, and the anchor when
@@ -1018,7 +1149,8 @@ struct FlintCore::Impl {
         }
         if (r.message_checkpoint == 0) { return; }
         if (const std::uint32_t at = checkpoint_on_steps(r.message_checkpoint, kept, {}, from);
-            at > from && at >= kMinStoredTokens && at < r.anchor_at && image_pays(at)) {
+            at > from && at >= kMinStoredTokens && at < r.anchor_at && image_pays(at) &&
+            !std::binary_search(r.shared_at.begin(), r.shared_at.end(), at)) {
             r.checkpoint_at = at;
             r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
         }
@@ -1048,10 +1180,11 @@ struct FlintCore::Impl {
         auto& executor      = *instance.executor;
         const auto position = at != nullptr ? at->position : executor.position(s);
         if (position != tokens.size()) { return; } // the state holds other tokens
+        store.trim(lineages[s], executor.take_image_floor(s));
         const auto bytes = store.put(
-            tokens, std::vector<ContextMediaMark>{}, path, position,
-            [&](std::span<std::byte* const> pages, std::size_t page_bytes) {
-                return executor.save_image(s, at, pages, page_bytes);
+            tokens, std::vector<ContextMediaMark>{}, path, position, lineages[s],
+            [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
+                return executor.save_image(s, at, pages, page_bytes, first);
             });
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
@@ -1079,7 +1212,7 @@ struct FlintCore::Impl {
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
-            tokens, std::span<const ContextMediaMark>{},
+            tokens, std::span<const ContextMediaMark>{}, lineages[s],
             [&](const models::flint::SequenceImage& header, std::span<std::byte* const> pages,
                 std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
         if (!bytes) { return false; }
@@ -1177,6 +1310,7 @@ struct FlintCore::Impl {
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
         std::uint32_t reused = 0;
+        r.departs            = reuse_prefixes && r.reusable ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
             const std::uint32_t live       = prefix_reuse(slot.fed, r);
             const std::uint32_t anchored   = prefix_reuse(slot.anchor, r);
@@ -1227,7 +1361,8 @@ struct FlintCore::Impl {
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
         r.reused = r.prefilled = reused;
-        if (reused > 0) { place_checkpoint(r, reused); }
+        place_departure(r, reused);
+        if (reused > 0 || r.departure_at != 0) { place_checkpoint(r, reused); }
         if (drafts > 0) {
             r.speculative.enabled      = true;
             r.speculative.backend      = dspine ? SpeculativeBackend::DSpine : SpeculativeBackend::None;
@@ -1280,7 +1415,7 @@ struct FlintCore::Impl {
         if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
             decode_run = 0;
             try {
-                prefill_step(prefilling);
+                shared_prefill_step(prefilling);
             } catch (...) { fail(prefilling, std::current_exception()); }
             return true;
         }
@@ -1290,7 +1425,8 @@ struct FlintCore::Impl {
         return true;
     }
 
-    // The prompt tokens the request's next prefill step computes.
+    // The prompt tokens the request's next prefill step computes: with host or disk experts the
+    // device cache lacks, a span of several chunks (Executor::prompt_step).
     [[nodiscard]] std::uint32_t prefill_step_tokens(const Request& r) const {
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         if (r.branches && r.prefilled == prompt_n) {
@@ -1299,6 +1435,13 @@ struct FlintCore::Impl {
             return static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, instance.executor->options().prefill_chunk));
         }
+        std::uint32_t until = prefill_state_at(r);
+        return std::min(instance.executor->prompt_step(), until - r.prefilled);
+    }
+
+    // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end).
+    [[nodiscard]] static std::uint32_t prefill_state_at(const Request& r) {
+        const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         std::uint32_t until = r.prefilled < r.anchor_at ? r.anchor_at : prompt_n;
         for (const std::uint32_t frontier : r.shared_at) {
             if (frontier > r.prefilled) {
@@ -1306,7 +1449,7 @@ struct FlintCore::Impl {
                 break;
             }
         }
-        return std::min(instance.executor->options().prefill_chunk, until - r.prefilled);
+        return until;
     }
 
     // Decode rounds that run before a prefill step while other requests generate: the configured
@@ -1377,8 +1520,10 @@ struct FlintCore::Impl {
             config.top_k             = row.params->top_k;
             config.top_p             = row.params->top_p;
             config.min_p             = row.params->min_p;
-            config.presence_penalty  = row.params->presence_penalty;
-            config.frequency_penalty = row.params->frequency_penalty;
+            config.presence_penalty =
+                row.exempt_penalties ? 0.0F : row.params->presence_penalty;
+            config.frequency_penalty =
+                row.exempt_penalties ? 0.0F : row.params->frequency_penalty;
             config.seed              = row.params->seed;
             config.draw              = row.params->gumbel ? ops::kSampleDrawGumbel
                                                           : ops::kSampleDrawInverseCdf;
@@ -1507,10 +1652,11 @@ struct FlintCore::Impl {
             r.post_thinking = true;
         }
         return SampleRow{.params = r.post_thinking ? &*exec.post_thinking_sampling : &exec.sampling,
-                         .position = r.position,
-                         .slot     = r.slot,
-                         .counts   = r.penalties,
-                         .logprobs = exec.logprobs,
+                         .position         = r.position,
+                         .slot             = r.slot,
+                         .counts           = r.penalties,
+                         .exempt_penalties = r.output.in_tool_call(),
+                         .logprobs         = exec.logprobs,
                          .mask     = r.mask ? r.mask->masks() : nullptr,
                          .readout  = exec.logprobs && !exec.readout_tokens.empty() &&
                                              r.first_token == Clock::time_point{}
@@ -1547,6 +1693,7 @@ struct FlintCore::Impl {
         result.finish_reason                   = reason;
         result.matched_stop_string             = r.output.matched_stop_string();
         result.thinking                        = r.output.thinking_stats();
+        result.bad_words                       = r.output.bad_words_stats();
         result.thinking.post_thinking_sampling = r.post_thinking;
         result.reused_prompt_tokens            = r.reused;
         result.prefix_reuse_path               = r.reuse_path;
@@ -1577,17 +1724,29 @@ struct FlintCore::Impl {
         finish(request, reason);
     }
 
-    void prefill_step(const std::shared_ptr<Request>& request) {
+    // Finishes the request once its sequence holds what its tokens leave: at once when it does
+    // (`committed`), else after the speculative round's commit (finish_after_commit).
+    void finish_committed(const std::shared_ptr<Request>& request, FinishReason reason,
+                          bool committed) {
+        if (committed) {
+            finish(request, reason);
+        } else {
+            request->finish_after_commit = reason;
+        }
+    }
+
+    // Readies the request's next prefill step: a prompt admitted with nothing to resume may find a
+    // prefix another request stored while it waited (the shared system prompt of requests that
+    // arrived together) and starts there. Returns the step's tokens, or nothing when the request
+    // ended (cancelled) or its step ran (a branched read's branch step).
+    std::optional<std::uint32_t> begin_prefill(const std::shared_ptr<Request>& request) {
         Request& r          = *request;
         Slot& slot          = slots[r.slot];
-        auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         if (r.cancelled.load(std::memory_order_acquire)) {
             finish_now(request, FinishReason::Cancelled);
-            return;
+            return std::nullopt;
         }
-        // A prompt admitted with nothing to resume may find a prefix another request stored while
-        // it waited (the shared system prompt of requests that arrived together): start there.
         if (reuse_prefixes && r.reusable && r.prefilled == 0) {
             const auto [image, from_store] = find_stored(r);
             std::vector<TokenId> tokens;
@@ -1600,6 +1759,7 @@ struct FlintCore::Impl {
                 slot.fed     = std::move(tokens);
                 r.reuse_path = path;
                 r.reused = r.prefilled = from_store;
+                place_departure(r, from_store);
                 place_checkpoint(r, from_store);
                 std::lock_guard lock(stats_mutex);
                 stats.reused_prompt_tokens += from_store;
@@ -1607,25 +1767,161 @@ struct FlintCore::Impl {
         }
         if (r.branches && r.prefilled == prompt_n) {
             branch_step(request);
-            return;
+            return std::nullopt;
         }
         const std::uint32_t n = prefill_step_tokens(r);
         if (n == 0) { throw std::logic_error("flint: an empty prefill step"); }
-        const auto chunk = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, n);
+        return n;
+    }
+
+    void prefill_step(const std::shared_ptr<Request>& request) {
+        const std::optional<std::uint32_t> n = begin_prefill(request);
+        if (n) { feed_prompt(request, *n); }
+    }
+
+    // Runs the request's next `n` prompt tokens alone, then ends the step.
+    void feed_prompt(const std::shared_ptr<Request>& request, std::uint32_t n) {
+        Request& r          = *request;
+        auto& executor      = *instance.executor;
+        const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        const auto chunk    = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, n);
         // A branched read's last chunk takes the first branches into its pass when the first fits
         // beside it: the sequence keeps the chunk's rows and the branches run from its end.
         std::vector<TokenId> branch_tokens;
         std::vector<std::uint32_t> lengths;
-        if (r.branches && r.prefilled + n == prompt_n) {
+        if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
             next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
         }
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
-            executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U);
+            executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U,
+                             prefill_state_at(r));
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
         }
+        end_prefill(request, n, 0, 1, lengths);
+    }
+
+    // A prompt without branches, whose step may share a pass with other prompts'.
+    [[nodiscard]] static bool plain_prompt(const Request& r) { return !r.branches; }
+
+    // A prompt step of `lead` that also takes the steps of other plain prompts that are prefilling,
+    // in prefills_before order, while they fit one prompt chunk (Executor::forward_pieces): their
+    // rows go through every layer's products, routers and experts in one call, so a burst of short
+    // prompts reads the weights (and copies the missing experts) once instead of once a prompt, and
+    // each first token comes after one pass instead of one pass and its decode rounds a prompt. A
+    // step that does not end its prompt may take the room left, at least kMinSharedPiece tokens. A
+    // prompt that could start from the prefix a packed prompt is about to store waits for it.
+    void shared_prefill_step(const std::shared_ptr<Request>& lead) {
+        auto& executor = *instance.executor;
+        if (!executor.shares_prompt_passes() || !plain_prompt(*lead)) {
+            prefill_step(lead);
+            return;
+        }
+        const std::optional<std::uint32_t> lead_n = begin_prefill(lead);
+        if (!lead_n) { return; }
+        const std::uint32_t chunk = executor.options().prefill_chunk;
+        // A span of several chunks runs alone.
+        if (*lead_n > chunk) {
+            feed_prompt(lead, *lead_n);
+            return;
+        }
+        struct Packed {
+            std::shared_ptr<Request> request;
+            std::uint32_t tokens = 0;
+        };
+        std::vector<Packed> packed{{lead, *lead_n}};
+        std::uint32_t total = *lead_n;
+        std::vector<std::shared_ptr<Request>> candidates;
+        for (const Slot& slot : slots) {
+            if (slot.request && slot.request != lead && !slot.request->decoding &&
+                plain_prompt(*slot.request)) {
+                candidates.push_back(slot.request);
+            }
+        }
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const auto& a, const auto& b) { return prefills_before(*a, *b); });
+        const auto shares_store = [&](const Request& r) {
+            if (!reuse_prefixes || !r.reusable || r.prefilled != 0 || r.shared_at.empty()) {
+                return false;
+            }
+            const std::uint32_t frontier = r.shared_at.front();
+            return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
+                const Request& q = *p.request;
+                return q.prefilled < frontier && q.prompt_tokens.size() >= frontier &&
+                       std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
+                                  q.prompt_tokens.begin());
+            });
+        };
+        for (const auto& request : candidates) {
+            if (chunk - total < kMinSharedPiece) { break; }
+            if (shares_store(*request)) { continue; }
+            std::optional<std::uint32_t> n;
+            try {
+                n = begin_prefill(request);
+            } catch (...) {
+                fail(request, std::current_exception());
+                continue;
+            }
+            if (!n) { continue; }
+            const auto left = static_cast<std::uint32_t>(request->prompt_tokens.size()) -
+                              request->prefilled;
+            if (*n > chunk - total) {
+                // Only a step that does not end its prompt is cut to the room left.
+                if (*n == left) { continue; }
+                n = chunk - total;
+            }
+            packed.push_back({request, *n});
+            total += *n;
+        }
+        if (packed.size() == 1) {
+            feed_prompt(lead, *lead_n);
+            return;
+        }
+        std::vector<models::flint::PromptPiece> pieces;
+        std::vector<std::uint32_t> columns;
+        std::uint32_t rows = 0;
+        for (const Packed& p : packed) {
+            const Request& r = *p.request;
+            const bool ends  = r.prefilled + p.tokens == r.prompt_tokens.size();
+            pieces.push_back(
+                {.sequence = r.slot,
+                 .tokens   = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, p.tokens),
+                 .logits   = ends});
+            columns.push_back(ends ? rows++ : 0);
+        }
+        try {
+            executor.forward_pieces(pieces);
+        } catch (...) {
+            const std::exception_ptr error = std::current_exception();
+            for (std::size_t i = 1; i < packed.size(); ++i) { fail(packed[i].request, error); }
+            throw;
+        }
+        {
+            std::lock_guard lock(stats_mutex);
+            ++stats.shared_prefill_passes;
+            stats.shared_prefill_requests += packed.size();
+        }
+        for (std::size_t i = 0; i < packed.size(); ++i) {
+            try {
+                end_prefill(packed[i].request, packed[i].tokens, columns[i], std::max(rows, 1U));
+            } catch (...) { fail(packed[i].request, std::current_exception()); }
+        }
+    }
+
+    // After the request's next `n` prompt tokens ran (their logits, when they end the prompt, in
+    // column `column` of `rows`; a branched read's first branches `lengths` beside them): its
+    // bookkeeping, a stored prefix or anchor where the step ends at one, and at the prompt's end
+    // its first token.
+    void end_prefill(const std::shared_ptr<Request>& request, std::uint32_t n,
+                     std::uint32_t column, std::uint32_t rows,
+                     std::span<const std::uint32_t> lengths = {}) {
+        Request& r          = *request;
+        Slot& slot          = slots[r.slot];
+        auto& executor      = *instance.executor;
+        const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        const auto chunk    = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, n);
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.prefilled += n;
         r.progress = Clock::now();
@@ -1633,8 +1929,9 @@ struct FlintCore::Impl {
         if (reuse_prefixes && r.reusable &&
             std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled)) {
             store_image(r.slot, slot.fed, nullptr,
-                        r.prefilled == r.checkpoint_at ? PrefixReusePath::PrivateLongAnchor
-                                                       : PrefixReusePath::SharedStablePrefix);
+                        r.prefilled == r.checkpoint_at || r.prefilled == r.departure_at
+                            ? PrefixReusePath::PrivateLongAnchor
+                            : PrefixReusePath::SharedStablePrefix);
         }
         if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
             executor.snapshot(r.slot, slot.snapshot);
@@ -1660,7 +1957,7 @@ struct FlintCore::Impl {
             return;
         }
         if (r.branches) { return; } // the next steps run the branches
-        finish_prompt(request);
+        finish_prompt(request, column, rows);
     }
 
     // One step of a branched read: the current branch's next tokens, from the snapshot at the
@@ -1813,7 +2110,8 @@ struct FlintCore::Impl {
 
     // The prompt is in (and a branched read's branches): the request takes its first token and
     // decodes from there.
-    void finish_prompt(const std::shared_ptr<Request>& request) {
+    void finish_prompt(const std::shared_ptr<Request>& request, std::uint32_t column = 0,
+                       std::uint32_t rows = 1) {
         Request& r          = *request;
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
@@ -1843,20 +2141,25 @@ struct FlintCore::Impl {
         // The first token's mask began with the request; when it is not done yet, the prompt's
         // last logits wait for it instead of the engine thread.
         if (r.branches) {
-            accept(request, r.branch_token, &r.branch_record);
+            accept(request, r.branch_token, &r.branch_record, Draws{});
             return;
         }
+        const Tensor logits = executor.logits(rows);
         if (!mask_ready(r)) {
-            defer_sample(r, executor.logits(1), 0, ops::kSamplePurposePrefill);
+            defer_sample(r, logits, column, ops::kSamplePurposePrefill);
             return;
         }
         if (!mask_usable(request)) { return; }
         const SampleRow row = sample_row(r);
         TokenId token       = 0;
         runtime::RawTokenLogprob logprob;
+        const Tensor source(static_cast<std::uint8_t*>(logits.data) +
+                                std::size_t(column) * vocab_rows * sizeof(__nv_bfloat16),
+                            DType::BF16, {logits.ne[0], 1});
         sample(std::span(&row, 1), ops::kSamplePurposePrefill, std::span(&token, 1),
-               std::span(&logprob, 1));
-        accept(request, token, row.logprobs ? &logprob : nullptr);
+               std::span(&logprob, 1), &source);
+        accept(request, token, row.logprobs ? &logprob : nullptr,
+               Draws{.logits = &source, .purpose = ops::kSamplePurposePrefill});
         next_mask(request);
     }
 
@@ -1864,16 +2167,83 @@ struct FlintCore::Impl {
         return slots.at(request->slot).request == request;
     }
 
+    // Where the logits that drew a round's tokens are: token i's in column `column + i` of
+    // `logits`, drawn for `purpose`. A banned word's hold keeps its token's.
+    struct Draws {
+        const Tensor* logits = nullptr;
+        std::size_t column   = 0;
+        std::int32_t purpose = ops::kSamplePurposeDecode;
+    };
+
     // Applies the output policy to a sampled token: publishes what it accepts, then either
     // finishes the request or queues what its next decode step feeds.
     void accept(const std::shared_ptr<Request>& request, TokenId token,
-                const runtime::RawTokenLogprob* logprob) {
+                const runtime::RawTokenLogprob* logprob, const Draws& draws) {
         if (token < 0) { throw_numerical_failure(*request); }
         (void)accept(request, std::span<const TokenId>(&token, 1),
                      logprob != nullptr ? std::span<const runtime::RawTokenLogprob>(logprob, 1)
                                         : std::span<const runtime::RawTokenLogprob>{},
-                     true);
+                     true, draws);
         check_capacity(request);
+    }
+
+    // Banned words: the round's token `index` begins a hold. The request keeps the logits that
+    // drew it and how many tokens its sequence had read before it.
+    void keep_words_hold(Request& r, std::uint32_t index, bool committed, const Draws& draws) {
+        if (draws.logits == nullptr) {
+            throw std::logic_error("a banned word's hold began without the logits of its token");
+        }
+        const std::size_t bytes  = vocab_rows * sizeof(__nv_bfloat16);
+        const std::size_t stride = static_cast<std::size_t>(draws.logits->ne[0]) *
+                                   sizeof(__nv_bfloat16);
+        CUDA_CHECK(cudaMemcpyAsync(
+            static_cast<std::uint8_t*>(hold_logits.p) + std::size_t(r.slot) * bytes,
+            static_cast<const std::uint8_t*>(draws.logits->data) + (draws.column + index) * stride,
+            bytes, cudaMemcpyDeviceToDevice, instance.executor->head_stream()));
+        r.words_fed     = slots[r.slot].fed.size() + (committed ? 0 : 1) + index;
+        r.words_purpose = draws.purpose;
+    }
+
+    // Banned words: takes the request back to the state before generated token `words_rewind`,
+    // the hold's, and draws that position again from the hold's logits once the grammar's mask,
+    // which bans the dropped token there, is ready (next_mask). A speculative round calls it once
+    // it has committed the tokens before the hold.
+    void complete_words_rewind(Request& r) {
+        const std::uint32_t to = *r.words_rewind;
+        r.words_rewind.reset();
+        auto& executor = *instance.executor;
+        Slot& slot     = slots[r.slot];
+        if (!r.words_fed || to > r.generated.size() || slot.fed.size() < *r.words_fed) {
+            throw std::logic_error("banned-word rewind without the hold it returns to");
+        }
+        const std::size_t back_to = *r.words_fed;
+        const std::span<const TokenId> dropped(r.generated.data() + to, r.generated.size() - to);
+        if (r.penalties) {
+            runtime::uncount_tokens(static_cast<std::int32_t*>(token_counts.p) +
+                                        std::size_t(r.slot) * domain,
+                                    dropped, executor.head_stream());
+        }
+        r.budget->release(static_cast<std::uint32_t>(dropped.size()));
+        r.generated.resize(to);
+        if (r.hold_fed && *r.hold_fed > back_to) { r.hold_fed.reset(); }
+        if (slot.fed.size() > back_to) {
+            const auto tokens = static_cast<std::uint32_t>(slot.fed.size() - back_to);
+            if (!executor.rewind(r.slot, tokens)) {
+                throw std::logic_error("Flint could not return to a banned word's hold");
+            }
+            slot.fed.resize(back_to);
+            r.position -= tokens;
+        }
+        r.feed.clear();
+        const std::size_t bytes = vocab_rows * sizeof(__nv_bfloat16);
+        CUDA_CHECK(cudaMemcpyAsync(
+            static_cast<std::uint8_t*>(saved_logits.p) + std::size_t(r.slot) * bytes,
+            static_cast<const std::uint8_t*>(hold_logits.p) + std::size_t(r.slot) * bytes, bytes,
+            cudaMemcpyDeviceToDevice, executor.head_stream()));
+        r.awaiting_sample  = true;
+        r.awaiting_purpose = r.words_purpose;
+        r.redrawing        = true;
+        r.mask.reset();
     }
 
     // A turn that ended at a stop string: the sequence goes back to what it had read before the
@@ -1900,9 +2270,11 @@ struct FlintCore::Impl {
     // of them the policy accepted. The next step feeds the last accepted one (the first when none
     // was, as a single sampled token is fed whatever the policy decides).
     // `committed`: the sequence has read what the tokens follow; a speculative round, which has
-    // yet to read its anchor, commits after the policy has decided.
+    // yet to read its anchor, commits after the policy has decided, and a request the policy
+    // ends there finishes after that commit.
     std::uint32_t accept(const std::shared_ptr<Request>& request, std::span<const TokenId> tokens,
-                         std::span<const runtime::RawTokenLogprob> logprobs, bool committed) {
+                         std::span<const runtime::RawTokenLogprob> logprobs, bool committed,
+                         const Draws& draws) {
         Request& r                    = *request;
         const OutputDecision decision = r.output.preview_model(tokens, r.budget->remaining(),
                                                                r.budget->limit_reason(), logprobs);
@@ -1935,6 +2307,25 @@ struct FlintCore::Impl {
         if (accepted > 0 && decision.stop_hold_after && *decision.stop_hold_after < accepted) {
             r.hold_fed = slots[r.slot].fed.size() + (committed ? 0 : 1) + *decision.stop_hold_after;
         }
+        if (!decision.bad_words_hold_alive) { r.words_fed.reset(); }
+        if (decision.bad_words_hold_after) {
+            keep_words_hold(r, *decision.bad_words_hold_after, committed, draws);
+        }
+        if (decision.bad_words_rewind) {
+            // A banned word was completed: the output stands at its hold again.
+            r.words_rewind = *decision.bad_words_rewind;
+            if (committed) {
+                // The draw counted the round's token, which the output did not take.
+                if (r.penalties) {
+                    runtime::uncount_tokens(static_cast<std::int32_t*>(token_counts.p) +
+                                                std::size_t(r.slot) * domain,
+                                            tokens.subspan(accepted),
+                                            instance.executor->head_stream());
+                }
+                complete_words_rewind(r);
+            }
+            return accepted;
+        }
         if (decision.finished()) {
             if (decision.stop_cut) {
                 if (committed) {
@@ -1943,7 +2334,7 @@ struct FlintCore::Impl {
                     r.stop_rewind = true;
                 }
             }
-            finish(request, decision.finish_reason);
+            finish_committed(request, decision.finish_reason, committed);
             return accepted;
         }
         r.feed.assign(1, tokens[accepted > 0 ? accepted - 1 : 0]);
@@ -1963,29 +2354,33 @@ struct FlintCore::Impl {
             r.feed.insert(r.feed.end(), control.begin(), control.end());
         }
         if (r.cancelled.load(std::memory_order_acquire)) {
-            finish_now(request, FinishReason::Cancelled);
+            (void)r.output.preview_terminal(FinishReason::Cancelled);
+            push_events(r, r.output.commit_preview(), std::nullopt);
+            finish_committed(request, FinishReason::Cancelled, committed);
         }
         return accepted;
     }
 
     // Whether the request's next step can be a speculative round: an Engine with drafts, room for
-    // the round in the context and the output, and no switch of sampling parameters pending (a
-    // reasoning block that has not closed yet when the request samples its answer differently).
+    // a draft in the context and the output (each proposer keeps to the room it has), and no switch
+    // of sampling parameters pending (a reasoning block that has not closed yet when the request
+    // samples its answer differently).
     [[nodiscard]] bool speculates(const Request& r) const {
         // A structured row speculates while its masks are cheap enough for the round to fill its
         // columns during the verification; otherwise it decodes plainly, a mask ahead.
         return drafts > 0 && (!r.constrained || r.mask_cost.speculates()) && r.feed.size() == 1 &&
-               r.position + drafts + 1 <= max_context &&
+               r.position + 2 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
-    // The drafts a round takes while `decoding` requests decode at once. Each verified row routes to
-    // its own experts, so the rows a round adds cost more as requests join; Gemma 4's measurement of
-    // this on an RTX 3090 (two requests gain with one draft each and lose with three, four lose with
-    // one) sets the same bounds here.
-    [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding) const noexcept {
-        return decoding == 1 ? drafts : decoding <= 3 ? 1U : 0U;
+    // The drafts a round takes, of a proposer that drafts up to `widest`, while `decoding` requests
+    // decode at once. Each verified row routes to its own experts, so the rows a round adds cost
+    // more as requests join; Gemma 4's measurement of this on an RTX 3090 (two requests gain with
+    // one draft each and lose with three, four lose with one) sets the same bounds here.
+    [[nodiscard]] static std::uint32_t round_drafts(std::size_t decoding,
+                                                    std::uint32_t widest) noexcept {
+        return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
     }
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
@@ -2039,7 +2434,9 @@ struct FlintCore::Impl {
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
-        const std::uint32_t steps = round_drafts(decoding);
+        // The drafter's drafts a round, and a context lookup's.
+        const std::uint32_t steps        = round_drafts(decoding, spine_drafts);
+        const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
@@ -2058,10 +2455,11 @@ struct FlintCore::Impl {
                 alone.push_back(request);
                 continue;
             }
-            if (steps > 0 && speculates(*request)) {
-                std::vector<TokenId> proposal(steps);
-                const std::uint32_t found =
-                    lookup_ngram != 0 ? lookup(*request, steps, proposal.data()) : 0;
+            if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
+                const std::uint32_t room =
+                    std::min<std::uint32_t>(lookup_steps, max_context - request->position - 1);
+                std::vector<TokenId> proposal(room);
+                const std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
@@ -2069,7 +2467,7 @@ struct FlintCore::Impl {
                     looked_up.push_back(1);
                     continue;
                 }
-                if (dspine) {
+                if (steps > 0 && request->position + steps + 1 <= max_context) {
                     drafting.push_back(request);
                     continue;
                 }
@@ -2110,7 +2508,8 @@ struct FlintCore::Impl {
                    std::span(&logprob, 1));
             try {
                 if (!mask_usable(request)) { continue; }
-                accept(request, token, row.logprobs ? &logprob : nullptr);
+                const Tensor logits = instance.executor->logits(1);
+                accept(request, token, row.logprobs ? &logprob : nullptr, Draws{.logits = &logits});
                 next_mask(request);
             } catch (...) { fail(request, std::current_exception()); }
         }
@@ -2156,11 +2555,13 @@ struct FlintCore::Impl {
             sample(rows, purpose, sampled, logprobs, &source);
             for (std::size_t j = 0; j < group.size(); ++j) {
                 group[j]->awaiting_sample = false;
-                if (purpose == ops::kSamplePurposeDecode && drafts > 0) {
+                if (purpose == ops::kSamplePurposeDecode && drafts > 0 && !group[j]->redrawing) {
                     ++group[j]->speculative.fallback_steps;
                 }
+                group[j]->redrawing = false;
                 try {
-                    accept(group[j], sampled[j], rows[j].logprobs ? &logprobs[j] : nullptr);
+                    accept(group[j], sampled[j], rows[j].logprobs ? &logprobs[j] : nullptr,
+                           Draws{.logits = &source, .column = j, .purpose = purpose});
                     next_mask(group[j]);
                 } catch (...) { fail(group[j], std::current_exception()); }
             }
@@ -2216,7 +2617,9 @@ struct FlintCore::Impl {
             if (drafts > 0) { ++now[b]->speculative.fallback_steps; }
             try {
                 if (!mask_usable(now[b])) { continue; }
-                accept(now[b], sampled[b], rows[b].logprobs ? &logprobs[b] : nullptr);
+                accept(now[b], sampled[b], rows[b].logprobs ? &logprobs[b] : nullptr,
+                       Draws{.logits = source ? &*source : &logits,
+                             .column = source ? b : columns[b]});
                 next_mask(now[b]);
             } catch (...) { fail(now[b], std::current_exception()); }
         }
@@ -2286,6 +2689,7 @@ struct FlintCore::Impl {
         for (std::size_t j = 0; j < b; ++j) {
             if (!batch[j]->constrained) { continue; }
             const std::size_t own = std::min<std::size_t>(draft_extents[j], k);
+            allow_rewinds(*batch[j]);
             column_masks[j] = runtime::GrammarMaskJob::start(
                 *batch[j]->output.grammar_state(), mask_words(),
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
@@ -2308,8 +2712,10 @@ struct FlintCore::Impl {
             config.top_k             = row.params->top_k;
             config.top_p             = row.params->top_p;
             config.min_p             = row.params->min_p;
-            config.presence_penalty  = row.params->presence_penalty;
-            config.frequency_penalty = row.params->frequency_penalty;
+            config.presence_penalty =
+                row.exempt_penalties ? 0.0F : row.params->presence_penalty;
+            config.frequency_penalty =
+                row.exempt_penalties ? 0.0F : row.params->frequency_penalty;
             config.seed              = row.params->seed;
             config.draw              = row.params->gumbel ? ops::kSampleDrawGumbel
                                                           : ops::kSampleDrawInverseCdf;
@@ -2479,27 +2885,33 @@ struct FlintCore::Impl {
                 failed[j] = 1;
             } else {
                 try {
-                    taken = accept(request, run_tokens, records, false);
+                    taken = accept(request, run_tokens, records, false,
+                                   Draws{.logits = &logits, .column = std::size_t(starts[j])});
                 } catch (...) {
                     fail(request, std::current_exception());
                     failed[j] = 1;
                 }
             }
-            // The tokens counted as sampled: those taken, or the first when none was.
-            kept[j] = std::max<std::uint32_t>(taken, 1);
-            if (kept[j] < std::uint32_t(licensed_n) && active(request) && rows[j].counts) {
+            // The tokens counted as sampled: those taken, or the first when none was. A rewind to
+            // a banned word's hold feeds the tokens taken before it and counts only those.
+            const bool rewound = r.words_rewind.has_value();
+            kept[j] = rewound ? taken + 1 : std::max<std::uint32_t>(taken, 1);
+            const std::uint32_t counted = rewound ? taken : kept[j];
+            if (counted < std::uint32_t(licensed_n) && active(request) && rows[j].counts) {
                 // The acceptance counted the whole run; the request keeps only its prefix.
                 const std::size_t at = std::size_t(r.slot) * domain * sizeof(std::int32_t);
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(token_counts.p) + at,
                                            static_cast<const std::byte*>(counts_backup.p) + at,
                                            std::size_t(domain) * sizeof(std::int32_t),
                                            cudaMemcpyDeviceToDevice, stream));
-                const Tensor ids(static_cast<std::int32_t*>(spec_licensed.p) + j * w, DType::I32,
-                                 {static_cast<std::int32_t>(kept[j])});
-                Tensor row_counts(static_cast<std::int32_t*>(token_counts.p) +
-                                      std::size_t(r.slot) * domain,
-                                  DType::I32, {static_cast<std::int32_t>(domain)});
-                ops::increment_token_counts(ids, row_counts, stream);
+                if (counted > 0) {
+                    const Tensor ids(static_cast<std::int32_t*>(spec_licensed.p) + j * w,
+                                     DType::I32, {static_cast<std::int32_t>(counted)});
+                    Tensor row_counts(static_cast<std::int32_t*>(token_counts.p) +
+                                          std::size_t(r.slot) * domain,
+                                      DType::I32, {static_cast<std::int32_t>(domain)});
+                    ops::increment_token_counts(ids, row_counts, stream);
+                }
             }
         }
         executor.commit(sequences, kept);
@@ -2513,8 +2925,16 @@ struct FlintCore::Impl {
             r.position += kept[j];
             if (r.stop_rewind) { rewind_to_hold(r); }
             try {
+                // A request the round ended finishes on the session its slot keeps now.
+                if (const auto reason = std::exchange(r.finish_after_commit, std::nullopt)) {
+                    finish(batch[j], *reason);
+                }
+                if (r.words_rewind) { complete_words_rewind(r); }
                 check_capacity(batch[j]);
-            } catch (...) { fail(batch[j], std::current_exception()); }
+            } catch (...) {
+                fail(batch[j], std::current_exception());
+                continue;
+            }
             if (r.constrained) { next_mask(batch[j]); }
         }
     }
@@ -2657,8 +3077,7 @@ GenerationResult FlintCore::Submission::wait(OutputSink* sink,
 FlintCore::FlintCore(FlintInstance& instance, DeviceContext& device,
                        const EngineOptions& options)
     : impl_(std::make_unique<Impl>(instance, device, options)) {
-    if (options.max_concurrency == 0 || options.max_pending_requests == 0 ||
-        options.pending_timeout_ms == 0) {
+    if (options.max_concurrency == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine core bounds are invalid");
     }
 }
@@ -2735,6 +3154,9 @@ FlintCore::make_request(GroupMember& member, std::optional<std::uint32_t>& budge
         !impl_->structured_output) {
         throw std::invalid_argument(
             "structured output requires an Engine started with structured_output");
+    }
+    if (!options.execution.bad_words.empty() && !impl_->structured_output) {
+        throw std::invalid_argument("bad_words require an Engine started with structured_output");
     }
     if (pending_deadline == Clock::time_point{}) {
         pending_deadline = submitted + impl_->pending_timeout;
@@ -2818,7 +3240,7 @@ FlintCore::make_request(GroupMember& member, std::optional<std::uint32_t>& budge
         impl_->instance.frontend.thinking_control_token_count());
     request->output = impl_->instance.frontend.make_output_session(
         prompt, options.stop, options.output, options.execution.thinking,
-        options.execution.structured_output);
+        options.execution.structured_output, options.execution.bad_words);
     // Strict tool arguments bring a grammar without a structured final format.
     if (request->output.grammar_state() && !impl_->structured_output) {
         throw std::invalid_argument(
@@ -2917,9 +3339,10 @@ MemorySummary FlintCore::memory_summary() const {
     MemorySummary out;
     out.device      = impl_->device.rank(0).device;
     out.max_context = impl_->max_context;
-    out.kv_capacity = impl_->max_context;
+    out.kv_capacity = device_kv_capacity(*impl_);
     out.kv_cache    = impl_->kv_cache;
     out.host_kv_capacity_bytes = impl_->store.host_budget();
+    out.host_cache_refused_bytes = impl_->host_refused;
     {
         std::lock_guard lock(impl_->stats_mutex);
         out.host_kv_occupied_bytes = impl_->stats.host_kv_occupied_bytes;

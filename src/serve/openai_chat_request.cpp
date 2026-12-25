@@ -856,7 +856,7 @@ void parse_sampling(const Json& body, GenerationRequest& output) {
     // to NInfer's native sampler and are useful for Qwen's published sampling presets.
     sampling.top_k = optional_int(body, "top_k");
     sampling.min_p = get_number(body, "min_p");
-    output.post_thinking = parse_post_thinking(body, 2.0);
+    output.post_thinking = parse_post_thinking(body);
 
     if (const std::optional<int> count = optional_int(body, "n")) {
         if (*count != 1) {
@@ -912,8 +912,8 @@ void parse_reasoning_effort(const Json& body, GenerationRequest& output) {
     if (value == "default" || value == "auto") { return; }
     const std::optional<RequestedReasoningEffort> parsed = parse_requested_reasoning_effort(value);
     if (!parsed) {
-        bad_request("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, or "
-                    "max, or the aliases default/auto",
+        bad_request("reasoning_effort must be one of none, off, minimal, low, medium, high, "
+                    "xhigh, or max, or the aliases default/auto",
                     "reasoning_effort");
     }
     output.reasoning_effort = *parsed;
@@ -998,6 +998,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_messages(body, limits.assistant_prefill, output.generation);
     settle_image_details(output.generation.messages, limits, "messages", "image_url.detail");
     parse_stop(body, output.generation);
+    output.generation.bad_words = parse_bad_words_field(body);
     parse_sampling(body, output.generation);
     if (body.contains("logprobs") && body.at("logprobs").is_boolean()) {
         output.generation.logprobs = body.at("logprobs").get<bool>();

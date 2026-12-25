@@ -6,6 +6,7 @@
 // its scale at index c / chunks-per-group of the row's scales, whatever block it is in; where the
 // codes and scales lie is the family's addressing.
 
+#include "ops/common/fp8_device.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kv_cache/e8_root_codec.cuh"
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
@@ -15,7 +16,6 @@
 #include "ops/kv_cache/nvfp4_group16_codec.cuh"
 
 #include <cuda_fp16.h>
-#include <cuda_fp8.h>
 
 #include <cstdint>
 
@@ -358,6 +358,52 @@ __device__ __forceinline__ uint4 chunk_word(const std::uint8_t* codes, const std
                                             int c) {
     float f[8];
     Chunk<C>::decode(Chunk<C>::load(codes, c), Chunk<C>::scale(scales, c), f);
+    return pack8(f);
+}
+
+// Chunk `c`'s stored bits in one register word, the codes in x (and y) and the scale's bits in z,
+// and chunk_word<C>'s word from them: a tile loader issues a tile's loads into such words and
+// decodes them when it stores the tile, so the loads need not complete before its other work.
+template <KvCoding C>
+__device__ __forceinline__ uint4 chunk_bits(const std::uint8_t* codes, const std::uint8_t* scales,
+                                            int c) {
+    using K = Chunk<C>;
+    static_assert(sizeof(typename K::Raw) <= 8 && sizeof(typename K::Scale) <= 2,
+                  "codes and scale in three registers");
+    const typename K::Raw r   = K::load(codes, c);
+    const typename K::Scale s = K::scale(scales, c);
+    uint4 w                   = make_uint4(0, 0, 0, 0);
+    if constexpr (sizeof(typename K::Raw) == 8) {
+        w.x = r.x;
+        w.y = r.y;
+    } else {
+        w.x = r;
+    }
+    if constexpr (sizeof(typename K::Scale) == 2) {
+        w.z = __half_as_ushort(s);
+    } else {
+        w.z = s;
+    }
+    return w;
+}
+
+template <KvCoding C>
+__device__ __forceinline__ uint4 chunk_decode(uint4 w) {
+    using K = Chunk<C>;
+    typename K::Raw r;
+    typename K::Scale s;
+    if constexpr (sizeof(typename K::Raw) == 8) {
+        r = make_uint2(w.x, w.y);
+    } else {
+        r = w.x;
+    }
+    if constexpr (sizeof(typename K::Scale) == 2) {
+        s = __ushort_as_half(static_cast<unsigned short>(w.z));
+    } else {
+        s = static_cast<typename K::Scale>(w.z);
+    }
+    float f[8];
+    K::decode(r, s, f);
     return pack8(f);
 }
 

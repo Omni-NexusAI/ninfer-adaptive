@@ -1,13 +1,18 @@
 #include "models/inkling2/kernels.h"
 
 #include "core/device_launch.h"
+#include "core/pdl_arch.cuh"
 #include "models/inkling2/config.h"
 #include "models/inkling2/kv_codec.cuh"
 #include "models/inkling2/situ.h"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_tier.h"
+#include "ops/common/f32_tile_gemm.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/route_rank.cuh"
+#include "ops/linear/gguf/matrix_activation.cuh"
+#include "ops/linear/gguf/q8_1_value.cuh"
 
-#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -28,29 +33,6 @@ void check_launch(const char* what) {
         throw std::runtime_error(std::string("inkling2 ") + what + ": " +
                                  cudaGetErrorString(status));
     }
-}
-
-void check_blas(cublasStatus_t status, const char* what) {
-    if (status != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error(std::string("inkling2 cuBLAS ") + what + " failed (" +
-                                 std::to_string(int(status)) + ")");
-    }
-}
-
-cublasHandle_t blas_handle() {
-    static constexpr int kMaxDevices = 16;
-    static cublasHandle_t handles[kMaxDevices]{};
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= kMaxDevices) {
-        throw std::runtime_error("inkling2: device index out of range");
-    }
-    if (handles[device] == nullptr) {
-        check_blas(cublasCreate(&handles[device]), "create");
-        // FP32 products: no TF32.
-        check_blas(cublasSetMathMode(handles[device], CUBLAS_PEDANTIC_MATH), "math mode");
-    }
-    return handles[device];
 }
 
 unsigned blocks_for(std::int64_t n, int threads) {
@@ -215,6 +197,7 @@ __device__ __forceinline__ float* history_slot(const History& h, int sequence, i
 __global__ void __launch_bounds__(kRowBlock)
     rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, int hidden, float eps,
                     __nv_bfloat16* __restrict__ out, Q8Rows q8, float* f32) {
+    ninfer::pdl::arch_enter_glue();
     const int q = hidden >> 2, i = threadIdx.x;
     const std::int64_t row = std::int64_t(blockIdx.x) * hidden;
     const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -326,7 +309,11 @@ __device__ __forceinline__ void mix_raw(const MixArgs& a, int t, int i, bool val
                                         const float4 (&mixed)[kMaxQueries]) {
     if (a.raw == nullptr || !valid) { return; }
     const std::int64_t row = std::int64_t(t) * a.hidden;
-    for (int q = 0; q < a.query_count; ++q) {
+    // Unrolled to kMaxQueries: a loop to query_count indexed `mixed` at run time, which put the
+    // array in local memory.
+#pragma unroll
+    for (int q = 0; q < kMaxQueries; ++q) {
+        if (q >= a.query_count) { break; }
         reinterpret_cast<float4*>(a.raw + q * a.query_stride + row)[i] = mixed[q];
     }
 }
@@ -372,6 +359,7 @@ __device__ void mix_row(const MixArgs& a, int t, bool has_current, float4 curren
 }
 
 __global__ void __launch_bounds__(kRowBlock) mix_kernel(MixArgs a) {
+    ninfer::pdl::arch_enter_glue();
     mix_row(a, blockIdx.x, false, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
 }
 
@@ -431,6 +419,7 @@ __device__ __forceinline__ float* split_mixed(const MixArgs& a, int q, int t) {
 }
 
 __global__ void __launch_bounds__(32) mix_split_terms_kernel(MixArgs a) {
+    ninfer::pdl::arch_enter_glue();
     const int w = int(blockIdx.x), t = int(blockIdx.y), i = 32 * w + int(threadIdx.x);
     const bool valid = i < (a.hidden >> 2);
     float4 s[kMaxStates], qv[kMaxQueries];
@@ -445,6 +434,7 @@ __global__ void __launch_bounds__(32) mix_split_terms_kernel(MixArgs a) {
 // raw mixes and, for normed outputs, the mixed rows and the warps' sums of their squares; the
 // second the normed outputs.
 __global__ void __launch_bounds__(32) mix_split_rows_kernel(MixArgs a, bool normed) {
+    ninfer::pdl::arch_enter_glue();
     const int w = int(blockIdx.x), t = int(blockIdx.y), i = 32 * w + int(threadIdx.x);
     const bool valid = i < (a.hidden >> 2);
     const int warps  = row_warps(a.hidden);
@@ -468,7 +458,9 @@ __global__ void __launch_bounds__(32) mix_split_rows_kernel(MixArgs a, bool norm
     mix_raw(a, t, i, valid, mixed);
     if (!mix_normed(a)) { return; }
     if (valid) {
-        for (int q = 0; q < a.query_count; ++q) {
+#pragma unroll
+        for (int q = 0; q < kMaxQueries; ++q) {
+            if (q >= a.query_count) { break; }
             reinterpret_cast<float4*>(split_mixed(a, q, t))[i] = mixed[q];
         }
     }
@@ -478,7 +470,6 @@ __global__ void __launch_bounds__(32) mix_split_rows_kernel(MixArgs a, bool norm
 // ---- FP32 products ------------------------------------------------------------------------------
 
 constexpr int kGemvThreads = 256;
-constexpr int kGemvRows    = 8;
 constexpr int kGemvAhead   = 4; // float4 steps whose loads a thread issues before their products
 
 // Output row `row` of N tokens (at most kGemvRows), its k values split over the block.
@@ -537,8 +528,19 @@ __device__ __forceinline__ void gemv_row(const float* __restrict__ w, const floa
 // Block m: output row m.
 template <int N>
 __global__ void gemv_kernel(const float* __restrict__ w, const float* __restrict__ x, int m, int k,
-                            std::int64_t x_stride, float* __restrict__ out,
-                            std::int64_t out_stride) {
+                            std::int64_t x_stride, float* __restrict__ out, std::int64_t out_stride,
+                            bool prefetch) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // A programmatic dependent reads its weight row into L2 before it waits.
+    if (prefetch) {
+        const char* row = reinterpret_cast<const char*>(w + std::int64_t(blockIdx.x) * k);
+        for (std::int64_t o = std::int64_t(threadIdx.x) * 128; o < std::int64_t(k) * 4;
+             o += std::int64_t(blockDim.x) * 128) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(row + o));
+        }
+    }
+#endif
+    ninfer::pdl::arch_enter();
     gemv_row<N>(w, x, int(blockIdx.x), k, x_stride, out, out_stride);
 }
 
@@ -546,6 +548,7 @@ __global__ void gemv_kernel(const float* __restrict__ w, const float* __restrict
 template <int N>
 __global__ void gemv_batch_kernel(GemvBatch b, int k, std::int64_t x_stride,
                                   std::int64_t out_stride) {
+    ninfer::pdl::arch_enter();
     const int e = int(blockIdx.y);
     gemv_row<N>(b.w[e], b.x[e], int(blockIdx.x), k, x_stride, b.out[e], out_stride);
 }
@@ -558,6 +561,7 @@ constexpr int kShortRows = kGemvThreads / 32; // output rows per block of the sh
 template <int N>
 __global__ void __launch_bounds__(kGemvThreads)
     gemv_short_kernel(GemvBatch b, int m, int k, std::int64_t x_stride, std::int64_t out_stride) {
+    ninfer::pdl::arch_enter();
     const int e = int(blockIdx.y), lane = threadIdx.x & 31;
     const int row = int(blockIdx.x) * kShortRows + int(threadIdx.x >> 5);
     if (row >= m) { return; }
@@ -580,8 +584,16 @@ __global__ void __launch_bounds__(kGemvThreads)
 
 // ---- Loop controllers ---------------------------------------------------------------------------
 
-// Block (t, input): [rms(x); rms(message)] into concat.
-__global__ void __launch_bounds__(kRowBlock) control_inputs_kernel(ControlInputs a) {
+// Rows a controller-input block normalizes, a warp each, in calls past kControlWarpRows rows.
+constexpr int kControlRowWarps = 4;
+constexpr int kControlWarpRows = 64;
+// Loads of x and of the message a lane issues before their squares.
+constexpr int kControlAhead = 6;
+
+// Block (t, input): [rms(x); rms(message)] into concat, their scales into scales; the rows of a
+// decode or verification call (up to kControlWarpRows), each over the whole block.
+__global__ void __launch_bounds__(kRowBlock) control_inputs_row_kernel(ControlInputs a) {
+    ninfer::pdl::arch_enter_glue();
     const int t = blockIdx.x, c = blockIdx.y, i = threadIdx.x, quads = a.hidden >> 2;
     const std::int64_t row = std::int64_t(t) * a.hidden;
     const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -590,13 +602,68 @@ __global__ void __launch_bounds__(kRowBlock) control_inputs_kernel(ControlInputs
     float v[2]        = {dot4(x, x), dot4(m, m)};
     block_sums(v);
     if (i >= quads) { return; }
-    float* out = a.concat + (std::int64_t(c) * a.tokens + t) * 2 * a.hidden;
-    reinterpret_cast<float4*>(out)[i] = scale4(x, rsqrtf(v[0] / float(a.hidden) + kMixEps));
-    reinterpret_cast<float4*>(out + a.hidden)[i] = scale4(m, rsqrtf(v[1] / float(a.hidden) + kMixEps));
+    const float sx = rsqrtf(v[0] / float(a.hidden) + kMixEps);
+    const float sm = rsqrtf(v[1] / float(a.hidden) + kMixEps);
+    const std::int64_t at = std::int64_t(c) * a.tokens + t;
+    if (a.scales != nullptr && i == 0) {
+        a.scales[2 * at]     = sx;
+        a.scales[2 * at + 1] = sm;
+    }
+    if (a.concat == nullptr) { return; }
+    float* out = a.concat + at * 2 * a.hidden;
+    reinterpret_cast<float4*>(out)[i]            = scale4(x, sx);
+    reinterpret_cast<float4*>(out + a.hidden)[i] = scale4(m, sm);
+}
+
+// Warp w of block (b, input): row kControlRowWarps b + w, lane l its quads l, l + 32, ...; the
+// rows of a call past kControlWarpRows. A warp a row keeps many rows' loads in flight where a
+// block a row waited on its barriers (prompts 1-2% faster on an RTX 5090 and an RTX 3090), and a
+// decode call's single row is slower that way (2.5-3.1% on the RTX 5090).
+__global__ void __launch_bounds__(32 * kControlRowWarps) control_inputs_kernel(ControlInputs a) {
+    ninfer::pdl::arch_enter_glue();
+    const int lane = int(threadIdx.x) & 31, c = int(blockIdx.y);
+    const int t    = int(blockIdx.x) * kControlRowWarps + (int(threadIdx.x) >> 5);
+    if (t >= a.tokens) { return; }
+    const int quads        = a.hidden >> 2;
+    const std::int64_t row = std::int64_t(t) * a.hidden;
+    const float* x         = a.x[c] + row;
+    const float* m         = a.message[c] + row;
+    float sx = 0.0f, sm = 0.0f;
+    for (int q0 = lane; q0 < quads; q0 += 32 * kControlAhead) {
+        float4 xv[kControlAhead], mv[kControlAhead];
+#pragma unroll
+        for (int u = 0; u < kControlAhead; ++u) {
+            if (q0 + 32 * u < quads) {
+                xv[u] = ld4(x, q0 + 32 * u);
+                mv[u] = ld4(m, q0 + 32 * u);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < kControlAhead; ++u) {
+            if (q0 + 32 * u < quads) {
+                sx += dot4(xv[u], xv[u]);
+                sm += dot4(mv[u], mv[u]);
+            }
+        }
+    }
+    sx = rsqrtf(warp_sum(sx) / float(a.hidden) + kMixEps);
+    sm = rsqrtf(warp_sum(sm) / float(a.hidden) + kMixEps);
+    const std::int64_t at = std::int64_t(c) * a.tokens + t;
+    if (a.scales != nullptr && lane == 0) {
+        a.scales[2 * at]     = sx;
+        a.scales[2 * at + 1] = sm;
+    }
+    if (a.concat == nullptr) { return; }
+    float* out = a.concat + at * 2 * a.hidden;
+    for (int q = lane; q < quads; q += 32) {
+        reinterpret_cast<float4*>(out)[q]            = scale4(ld4(x, q), sx);
+        reinterpret_cast<float4*>(out + a.hidden)[q] = scale4(ld4(m, q), sm);
+    }
 }
 
 // Block (t, input).
 __global__ void __launch_bounds__(kRowBlock) control_apply_kernel(ControlApply a) {
+    ninfer::pdl::arch_enter_glue();
     const int t = blockIdx.x, c = blockIdx.y, i = threadIdx.x, quads = a.hidden >> 2;
     const bool valid = i < quads;
     const std::int64_t row = std::int64_t(t) * a.hidden;
@@ -617,11 +684,36 @@ __global__ void __launch_bounds__(kRowBlock) control_apply_kernel(ControlApply a
                   mul4(scale4(y, n), wv), valid);
 }
 
+// Block (t, j): j = 0 the current state's row t, j > 0 core block j - 1's.
+__global__ void __launch_bounds__(kRowBlock) loop_contrast_kernel(LoopContrast a) {
+    ninfer::pdl::arch_enter_glue();
+    const int t = blockIdx.x, j = blockIdx.y, i = threadIdx.x, quads = a.hidden >> 2;
+    const bool valid = i < quads;
+    const std::int64_t row = std::int64_t(t) * a.hidden;
+    float* x       = j == 0 ? a.cur : a.blocks[j - 1];
+    const float* r = j == 0 ? a.ref_cur : a.ref_blocks[j - 1];
+    const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 xv   = valid ? ld4(x + row, i) : zero;
+    const float4 rv   = valid ? ld4(r + row, i) : zero;
+    float sx = 1.0f, sr = 1.0f;
+    if (j > 0) {
+        float v[2] = {dot4(xv, xv), dot4(rv, rv)};
+        block_sums(v);
+        sx = rsqrtf(v[0] / float(a.hidden) + kMixEps);
+        sr = rsqrtf(v[1] / float(a.hidden) + kMixEps);
+    }
+    if (!valid) { return; }
+    const float4 s = scale4(xv, sx), q = scale4(rv, sr);
+    reinterpret_cast<float4*>(x + row)[i] =
+        make_float4(s.x + a.omega * (s.x - q.x), s.y + a.omega * (s.y - q.y),
+                    s.z + a.omega * (s.z - q.z), s.w + a.omega * (s.w - q.w));
+}
+
 // ---- Attention inputs ---------------------------------------------------------------------------
 
-// Block (t, head) of 128 threads: Q's value d, and the relative feature's in the first 16.
-__global__ void query_post_kernel(QueryArgs a) {
-    const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+// Q head h of row t, 128 threads: Q's value d, and the relative feature's in the first 16.
+__device__ __forceinline__ void query_post_block(const QueryArgs& a, int t, int h) {
+    const int d = threadIdx.x;
     const float* row = a.qgr + std::int64_t(t) * a.stride;
     float tau = 1.0f;
     if (a.log_scale) {
@@ -633,8 +725,8 @@ __global__ void query_post_kernel(QueryArgs a) {
     const float f    = fminf(1.0f, fmaxf(0.0f, a.qk_clip / norm));
     a.q_out[(std::int64_t(t) * a.heads + h) * kD + d] = x * f * tau;
     if (d >= 32) { return; }
-    const float r  = d < kRel ? row[a.relative_column + h * kRel + d] * a.relative_clip[h * kRel + d]
-                              : 0.0f;
+    const float* rel = a.relative + std::int64_t(t) * a.relative_stride;
+    const float r    = d < kRel ? rel[h * kRel + d] * a.relative_clip[h * kRel + d] : 0.0f;
     const float rn = sqrtf(warp_sum(r * r)) + 1e-6f;
     const float rf = fminf(1.0f, fmaxf(0.0f, a.rel_clip / rn));
     if (d < kRel) { a.r_out[(std::int64_t(t) * a.heads + h) * kRel + d] = r * rf * tau; }
@@ -667,9 +759,9 @@ __device__ __forceinline__ float convolve(const Rows& rows, int t, const float* 
     return in[0] + out;
 }
 
-// Block (t, kv head) of 128 threads, channel d of the head.
-__global__ void kv_post_kernel(KvArgs a) {
-    const int t = blockIdx.x, kh = blockIdx.y, d = threadIdx.x;
+// K and V head kh of row t, 128 threads: channel d of the head.
+__device__ __forceinline__ void kv_post_block(const KvArgs& a, int t, int kh) {
+    const int d = threadIdx.x;
     const int c = kh * kD + d, v_column = a.kv_heads * kD + c;
     const bool dynamic = a.k_taps != nullptr;
     const float* k_taps = dynamic ? a.k_taps + std::int64_t(t) * a.taps_stride + kh * kTaps : nullptr;
@@ -712,6 +804,17 @@ __global__ void kv_post_kernel(KvArgs a) {
         const int p = a.rows.positions[t];
         history_slot(a.k_history, sequence, p)[c] = a.kv[std::int64_t(t) * a.kv_stride + c];
         history_slot(a.v_history, sequence, p)[c] = a.kv[std::int64_t(t) * a.kv_stride + v_column];
+    }
+}
+
+// Block (t, y) of 128 threads: Q head y of row t, or K and V head y - heads after the Q heads.
+__global__ void attention_inputs_kernel(QueryArgs q, KvArgs kv, int heads) {
+    ninfer::pdl::arch_enter_glue();
+    const int t = blockIdx.x, y = blockIdx.y;
+    if (y < heads) {
+        query_post_block(q, t, y);
+    } else {
+        kv_post_block(kv, t, y - heads);
     }
 }
 
@@ -777,17 +880,26 @@ __device__ __forceinline__ bool row_group_bounds(const Rows& r, int group_rows, 
 // The sums of 16 per-lane values v[k] over the warp, by halving exchanges: afterwards lanes 2j and
 // 2j + 1 both hold the total of key (lane & 16 ? 8 : 0) + (lane & 8 ? 4 : 0) + (lane & 4 ? 2 : 0) +
 // (lane & 2 ? 1 : 0).
-__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+// One exchange of key_reduce16: lanes with bit 2 Width send v[i] and keep v[i + Width], the others
+// the reverse, for i < Width.
+template <int Width>
+__device__ __forceinline__ void key_exchange(float (&v)[16], int lane) {
+    const bool upper = (lane & (2 * Width)) != 0;
 #pragma unroll
-    for (int width = 8, offset = 16; width >= 1; width >>= 1, offset >>= 1) {
-        const bool upper = (lane & offset) != 0;
-#pragma unroll
-        for (int i = 0; i < width; ++i) {
-            const float send = upper ? v[i] : v[i + width];
-            const float keep = upper ? v[i + width] : v[i];
-            v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, offset);
-        }
+    for (int i = 0; i < Width; ++i) {
+        const float send = upper ? v[i] : v[i + Width];
+        const float keep = upper ? v[i + Width] : v[i];
+        v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 2 * Width);
     }
+}
+
+// Each width a template argument: as a loop variable, the inner loop's trip count was unknown when
+// the compiler unrolled it, so it stayed a loop over v in local memory.
+__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+    key_exchange<8>(v, lane);
+    key_exchange<4>(v, lane);
+    key_exchange<2>(v, lane);
+    key_exchange<1>(v, lane);
     return v[0] + __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
 }
 
@@ -863,6 +975,7 @@ __device__ __forceinline__ bool split_keys(const AttentionArgs& a, int t0, int t
 template <int kRows, bool kFar = false>
 __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
     attention_kernel(AttentionArgs a) {
+    ninfer::pdl::arch_enter();
     constexpr int kWarps = kRows == 1 ? 4 * kMaxRowGroup : 8;
 #if defined(__CUDA_ARCH__)
     if constexpr (kRows == 1 && !kVoltaImage) { return; } // Volta's route only
@@ -1083,6 +1196,7 @@ constexpr int kCombineThreads = kD;
 constexpr int kMaxSplits      = 4 * kCombineThreads;
 
 __global__ void attention_combine_kernel(AttentionArgs a) {
+    ninfer::pdl::arch_enter_glue();
     const int head = blockIdx.x, t = blockIdx.y;
     const int d    = threadIdx.x;
     const std::int64_t rows  = std::int64_t(a.rows.tokens) * a.query_heads * a.splits;
@@ -1154,11 +1268,16 @@ __global__ void attention_combine_kernel(AttentionArgs a) {
     }
 }
 
-// The far field's softmax states (far_end): block (group of kFarRows rows, KV head) of two warps
-// per query head of the KV head, warp w head w / 2 over rows 16 (w % 2) .. + 16 of the group. Q
-// (scaled) and the probabilities enter the MMAs as F16, K and V as the attention reads them (F16,
-// or a plane's chunks decoded to F16); scores, softmax and sums stay FP32. Writes (acc, m, l) of
-// each row and head to a.far in attention_workspace_floats(T, query_heads, 1)'s layout.
+// The far field's softmax states (far_end): block (Groups groups of kFarRows rows, KV head) of
+// 2 Groups warps per query head of the KV head, warp w head w / (2 Groups) over rows
+// 16 (w % (2 Groups)) .. + 16 of the block's 32 Groups. Each group keeps its own far_end: the block
+// streams the tiles of the largest end, and a warp computes only the tiles of its group's, so every
+// row reads the keys and rounds the products it would in a block of its group alone; the groups
+// share each tile's loads and decoding. Q (scaled) and the probabilities enter the MMAs as F16, K
+// and V as the attention reads them (F16, or a plane's chunks decoded to F16); scores, softmax and
+// sums stay FP32. A plane's next tile stays in registers as its stored bits while the block
+// computes the current one, and is decoded as it enters shared memory. Writes (acc, m, l) of each
+// row and head to a.far in attention_workspace_floats(T, query_heads, 1)'s layout.
 constexpr int kFarPad = kD + 8; // halves per shared row: 272 bytes keep the ldmatrix rows apart
 
 __device__ __forceinline__ unsigned half2_bits(float x, float y) {
@@ -1166,26 +1285,41 @@ __device__ __forceinline__ unsigned half2_bits(float x, float y) {
     return *reinterpret_cast<const unsigned*>(&h);
 }
 
-template <int Group>
-__global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs a) {
-    constexpr int kThreads = 64 * Group;
+// Two groups: one block a multiprocessor, three warps to each scheduler; its 34 KiB of shared
+// memory fits Turing's 64 KiB too. One group (Volta's small calls, far_attention): two blocks a
+// multiprocessor.
+template <int Group, int Groups>
+__global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
+    far_attention_kernel(AttentionArgs a) {
+    static_assert(Groups == 1 || Groups == 2);
+    ninfer::pdl::arch_enter();
+    constexpr int kThreads = 64 * Group * Groups;
     constexpr int kWords   = 2 * kFarKeys * (kD / 8); // uint4 words of a K and V tile
     constexpr int kPer     = (kWords + kThreads - 1) / kThreads;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int gid = lane >> 2, tid4 = lane & 3;
     const int kv_head = blockIdx.y;
-    const int g       = blockIdx.x * kFarRows;
-    const int whole   = far_end(a, g);
-    const int end     = a.far_stop != 0 ? min(whole, a.far_stop) : whole;
-    // A later part of the history than the group's far field reaches still ends the states that
-    // the parts before it left (a.far_last).
-    const bool reads = end > a.far_first;
-    if (whole == 0 || (!reads && !(a.far_lanes != nullptr && a.far_last))) { return; }
-    const int head = kv_head * Group + warp / 2;
-    const int r0   = g + 16 * (warp & 1);
-    const int sequence = row_sequence(a.rows, g);
-    const std::int64_t base = std::int64_t(sequence) * a.seq_stride +
-                              std::int64_t(kv_head) * a.head_stride;
+    const int g       = blockIdx.x * (Groups * kFarRows);
+    const int end0    = far_end(a, g);
+    const int end1    = Groups == 2 && g + kFarRows < a.rows.tokens ? far_end(a, g + kFarRows) : 0;
+    // A later part of the history than a group's far field reaches still ends the states that the
+    // parts before it left (a.far_last), so clamp the group's end with a.far_stop.
+    const int end0c   = a.far_stop != 0 ? min(end0, a.far_stop) : end0;
+    const int end1c   = a.far_stop != 0 ? min(end1, a.far_stop) : end1;
+    const int end     = max(end0c, end1c);
+    if (end == 0) { return; }
+    const int quarter   = warp % (2 * Groups);
+    const int own_end   = quarter < 2 ? end0c : end1c; // this warp's group's keys
+    const int own_tiles = own_end / kFarKeys;          // ... and its tiles
+    // A later part of the history than this warp's group reaches still ends the states that the
+    // parts before it left (a.far_last).
+    const bool reads = own_end > a.far_first;
+    if (!reads && !(a.far_lanes != nullptr && a.far_last)) { return; }
+    const int head      = kv_head * Group + warp / (2 * Groups);
+    const int r0        = g + 16 * quarter;
+    const int sequence  = row_sequence(a.rows, g);
+    const std::int64_t base =
+        std::int64_t(sequence) * a.seq_stride + std::int64_t(kv_head) * a.head_stride;
 
     __shared__ __align__(16) __half k_s[2][kFarKeys][kFarPad];
     __shared__ __align__(16) __half v_s[2][kFarKeys][kFarPad];
@@ -1210,7 +1344,7 @@ __global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs
                 const std::int64_t scales_row = std::int64_t(sequence) * plane.scale_seq +
                                                 std::int64_t(kv_head) * plane.scale_head +
                                                 std::int64_t(slot) * plane.scale_row;
-                words[i] = chunk_word(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+                words[i] = chunk_bits(plane, plane.codes + codes_row, plane.scales + scales_row, c);
             } else {
                 const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
                 words[i] = *reinterpret_cast<const uint4*>(cache + base +
@@ -1226,8 +1360,10 @@ __global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs
             const int matrix = w / (kFarKeys * (kD / 8));
             const int rest   = w % (kFarKeys * (kD / 8));
             const int r = rest / (kD / 8), c = rest % (kD / 8);
+            const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             __half* to = matrix == 0 ? &k_s[buffer][r][c * 8] : &v_s[buffer][r][c * 8];
-            *reinterpret_cast<uint4*>(to) = words[i];
+            *reinterpret_cast<uint4*>(to) =
+                plane.coding != KvCoding::F16 ? chunk_decode(plane, words[i]) : words[i];
         }
     };
 
@@ -1278,10 +1414,355 @@ __global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs
     for (int tile = tile0; tile < tiles; ++tile) {
         const int buffer = tile & 1;
         if (tile + 1 < tiles) { fetch(tile + 1); }
-        // S = Q K^T over the tile's 32 keys: n-tile j holds keys 8 j .. 8 j + 7.
-        float sc[kFarKeys / 8][4];
+        if (tile < own_tiles) { // this warp's group reads this tile
+            // S = Q K^T over the tile's 32 keys: n-tile j holds keys 8 j .. 8 j + 7.
+            float sc[kFarKeys / 8][4];
 #pragma unroll
-        for (int j = 0; j < kFarKeys / 8; ++j) { sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f; }
+            for (int j = 0; j < kFarKeys / 8; ++j) {
+                sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+            }
+#pragma unroll
+            for (int ks = 0; ks < kD / 16; ++ks) {
+#pragma unroll
+                for (int jp = 0; jp < kFarKeys / 16; ++jp) {
+                    const int key = 8 * (2 * jp + (lane >> 4)) + (lane & 7);
+                    const int dim = 16 * ks + ((lane >> 3) & 1) * 8;
+                    unsigned b0, b1, b2, b3;
+                    ops::ldmatrix_x4(b0, b1, b2, b3, ops::smem_addr(&k_s[buffer][key][dim]));
+                    ops::mma_f16(sc[2 * jp][0], sc[2 * jp][1], sc[2 * jp][2], sc[2 * jp][3],
+                                 qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b0, b1);
+                    ops::mma_f16(sc[2 * jp + 1][0], sc[2 * jp + 1][1], sc[2 * jp + 1][2],
+                                 sc[2 * jp + 1][3], qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b2,
+                                 b3);
+                }
+            }
+            // Online softmax of rows gid (elements 0, 1) and gid + 8 (2, 3), over the quad.
+            float top[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+            for (int j = 0; j < kFarKeys / 8; ++j) {
+                top[0] = fmaxf(top[0], fmaxf(sc[j][0], sc[j][1]));
+                top[1] = fmaxf(top[1], fmaxf(sc[j][2], sc[j][3]));
+            }
+            float corr[2], sum[2] = {0.0f, 0.0f};
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                top[i]            = fmaxf(top[i], __shfl_xor_sync(0xFFFFFFFFu, top[i], 1));
+                top[i]            = fmaxf(top[i], __shfl_xor_sync(0xFFFFFFFFu, top[i], 2));
+                const float m_new = fmaxf(m[i], top[i]);
+                corr[i]           = expf(m[i] - m_new);
+                m[i]              = m_new;
+            }
+#pragma unroll
+            for (int j = 0; j < kFarKeys / 8; ++j) {
+                sc[j][0] = expf(sc[j][0] - m[0]);
+                sc[j][1] = expf(sc[j][1] - m[0]);
+                sc[j][2] = expf(sc[j][2] - m[1]);
+                sc[j][3] = expf(sc[j][3] - m[1]);
+                sum[0] += sc[j][0] + sc[j][1];
+                sum[1] += sc[j][2] + sc[j][3];
+            }
+            l[0] = l[0] * corr[0] + sum[0];
+            l[1] = l[1] * corr[1] + sum[1];
+#pragma unroll
+            for (int n = 0; n < kD / 8; ++n) {
+                o[n][0] *= corr[0];
+                o[n][1] *= corr[0];
+                o[n][2] *= corr[1];
+                o[n][3] *= corr[1];
+            }
+            // O += P V: k16 step s over keys 16 s .. 16 s + 15 (n-tiles 2 s and 2 s + 1 of S).
+#pragma unroll
+            for (int s16 = 0; s16 < kFarKeys / 16; ++s16) {
+                const unsigned p0 = half2_bits(sc[2 * s16][0], sc[2 * s16][1]);
+                const unsigned p1 = half2_bits(sc[2 * s16][2], sc[2 * s16][3]);
+                const unsigned p2 = half2_bits(sc[2 * s16 + 1][0], sc[2 * s16 + 1][1]);
+                const unsigned p3 = half2_bits(sc[2 * s16 + 1][2], sc[2 * s16 + 1][3]);
+#pragma unroll
+                for (int n2 = 0; n2 < kD / 16; ++n2) {
+                    const int key = 16 * s16 + ((lane >> 3) & 1) * 8 + (lane & 7);
+                    const int dim = 8 * (2 * n2 + (lane >> 4));
+                    unsigned v0, v1, v2, v3;
+                    ops::ldmatrix_x4_t(v0, v1, v2, v3, ops::smem_addr(&v_s[buffer][key][dim]));
+                    ops::mma_f16(o[2 * n2][0], o[2 * n2][1], o[2 * n2][2], o[2 * n2][3], p0, p1, p2,
+                                 p3, v0, v1);
+                    ops::mma_f16(o[2 * n2 + 1][0], o[2 * n2 + 1][1], o[2 * n2 + 1][2],
+                                 o[2 * n2 + 1][3], p0, p1, p2, p3, v2, v3);
+                }
+            }
+        }
+        if (tile + 1 < tiles) { put(buffer ^ 1); }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        l[i] += __shfl_xor_sync(0xFFFFFFFFu, l[i], 1);
+        l[i] += __shfl_xor_sync(0xFFFFFFFFu, l[i], 2);
+    }
+    if (own_tiles == 0) { return; } // this warp's group has no far field
+    const std::int64_t n = std::int64_t(a.rows.tokens) * a.query_heads;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int row = r0 + gid + 8 * i;
+        if (row >= a.rows.tokens) { continue; }
+        const std::int64_t at = std::int64_t(row) * a.query_heads + head;
+#pragma unroll
+        for (int nt = 0; nt < kD / 8; ++nt) {
+            *reinterpret_cast<float2*>(a.far + at * kD + 8 * nt + 2 * tid4) =
+                make_float2(o[nt][2 * i], o[nt][2 * i + 1]);
+        }
+        if (tid4 == 0) {
+            a.far[n * kD + 2 * at]     = m[i];
+            a.far[n * kD + 2 * at + 1] = l[i];
+        }
+    }
+}
+
+// ---- A prompt chunk's near field on tensor cores -----------------------------------------------
+// Block (group of kFarRows rows, KV head) of two warps per query head of the KV head, warp w
+// head w / 2 over rows 16 (w % 2) .. + 16 of the group. The keys some row of the group sees (from
+// its window's start, or from the far field's end with kFar, through the group's last row) pass
+// through shared memory in tiles of 32, decoded as the other kernels decode them.
+// A score sums Q (scaled) against K on tensor cores in two parts, Q rounded to F16 and its
+// remainder times 2^12 rounded again (about 22 bits of Q), plus the relative bias r . table[d]:
+// where the group's rows and the tile's keys lie at consecutive positions, the 63 distances the
+// tile spans come from MMAs over R and the table slice, each split the same way, through a band in
+// shared memory (a warp's 16 rows against 47 distances); otherwise each biased score sums its 16
+// products in FP32. Masks, the online softmax and the sums stay FP32; the probabilities enter P V
+// as F16. With kFar the rows start from the far field's states. Volta keeps attention_kernel<8>.
+constexpr float kRemainder = 4096.0f, kRemainderInverse = 1.0f / 4096.0f;
+// A warp's distances in a tile: i - j + 31 for its rows i < 16 and the keys j < 32.
+constexpr int kNearBand = 47;
+// The group's distances in a tile (63 used).
+constexpr int kNearSlice = kFarRows + kFarKeys;
+// Halves per slice row: 48 bytes keep a fragment's rows apart.
+constexpr int kNearRel = kRel + 8;
+// Floats per band column: the band's MMA stores and the score reads fall in 32 distinct banks.
+constexpr int kNearBandRows = 20;
+
+template <int Group>
+struct NearShared {
+    __half k[kFarKeys][kFarPad];
+    __half v[kFarKeys][kFarPad];
+    __half slice_hi[kNearSlice][kNearRel];
+    __half slice_lo[kNearSlice][kNearRel];
+    float band[2 * Group][kNearBand][kNearBandRows];
+    int key_logical[kFarKeys]; // INT_MAX: no key
+    int key_row[kFarKeys];     // the key's chunk row, -1 for a cached key
+    int key_start[kFarKeys];   // the branch start of a chunk key past `shared`, else -1
+    int band_ok;               // the tile's keys consecutive (and the group's rows)
+};
+
+// The first and the last key the rows [g, g + kFarRows) read, from `from` on, and whether their
+// logical positions are consecutive; by every lane of the warp.
+__device__ __forceinline__ void near_range(const AttentionArgs& a, int g, int from, int& lo,
+                                           int& hi,
+                                           bool& consecutive) {
+    const int lane = threadIdx.x & 31;
+    const int t    = g + lane;
+    const bool in  = t < a.rows.tokens;
+    const int p0   = a.rows.positions[g];
+    const int p    = in ? a.rows.positions[t] : p0 + lane;
+    int l = in ? (a.window != 0 ? max(0, p - a.window + 1) : 0) : INT_MAX;
+    int h = in ? physical(a.rows, t) : 0;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        l = min(l, __shfl_xor_sync(0xFFFFFFFFu, l, o));
+        h = max(h, __shfl_xor_sync(0xFFFFFFFFu, h, o));
+    }
+    lo          = max(l, from);
+    hi          = h;
+    consecutive = __all_sync(0xFFFFFFFFu, p == p0 + lane);
+}
+
+template <int Group, bool kFar>
+__global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArgs a) {
+    ninfer::pdl::arch_enter();
+    if constexpr (kVoltaImage) { return; } // Volta runs attention_kernel<8>
+    constexpr int kThreads = 64 * Group;
+    constexpr int kWords   = 2 * kFarKeys * (kD / 8);
+    constexpr int kPer     = (kWords + kThreads - 1) / kThreads;
+    __shared__ __align__(16) NearShared<Group> sm;
+    static_assert(sizeof(NearShared<Group>) <= 48 * 1024, "static shared memory");
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int gid = lane >> 2, tid4 = lane & 3;
+    const int kv_head = blockIdx.y;
+    const int g       = blockIdx.x * kFarRows;
+    const int head    = kv_head * Group + warp / 2;
+    const int r0      = g + 16 * (warp & 1);
+    const int sequence = row_sequence(a.rows, g);
+    const std::int64_t base = std::int64_t(sequence) * a.seq_stride +
+                              std::int64_t(kv_head) * a.head_stride;
+    int far = 0;
+    if constexpr (kFar) { far = far_end(a, g); }
+    int lo = 0, hi = 0;
+    bool rows_consecutive = false;
+    near_range(a, g, far, lo, hi, rows_consecutive);
+    const int p_g = a.rows.positions[g];
+
+    // The tile's K and V words (a plane's stored bits), staged in registers while the block
+    // computes the tile before.
+    uint4 words[kPer];
+    const auto fetch = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < kPer; ++i) {
+            const int w = int(threadIdx.x) + i * kThreads;
+            words[i]    = make_uint4(0, 0, 0, 0);
+            if (kWords % kThreads != 0 && w >= kWords) { continue; }
+            const int matrix = w / (kFarKeys * (kD / 8));
+            const int rest   = w % (kFarKeys * (kD / 8));
+            const int r = rest / (kD / 8), c = rest % (kD / 8);
+            const int p = k0 + r;
+            if (p > hi) { continue; } // past the group's keys: zeros, never unwritten slots
+            const int slot = a.ring != 0 ? p % a.ring : p;
+            const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
+            if (plane.coding != KvCoding::F16) {
+                const std::int64_t codes_row = std::int64_t(sequence) * plane.code_seq +
+                                               std::int64_t(kv_head) * plane.code_head +
+                                               std::int64_t(slot) * plane.code_row;
+                const std::int64_t scales_row = std::int64_t(sequence) * plane.scale_seq +
+                                                std::int64_t(kv_head) * plane.scale_head +
+                                                std::int64_t(slot) * plane.scale_row;
+                words[i] = chunk_bits(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+            } else {
+                const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
+                words[i] = *reinterpret_cast<const uint4*>(cache + base +
+                                                            std::int64_t(slot) * kD + c * 8);
+            }
+        }
+    };
+    // The staged words into shared memory (a plane's decoded), with the tile's keys and, where they
+    // are consecutive, its slice of the table: distances p_g - logical(k0) - 31 + c for c < 63.
+    const auto put = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < kPer; ++i) {
+            const int w = int(threadIdx.x) + i * kThreads;
+            if (kWords % kThreads != 0 && w >= kWords) { continue; }
+            const int matrix = w / (kFarKeys * (kD / 8));
+            const int rest   = w % (kFarKeys * (kD / 8));
+            const int r = rest / (kD / 8), c = rest % (kD / 8);
+            const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
+            __half* to = matrix == 0 ? &sm.k[r][c * 8] : &sm.v[r][c * 8];
+            *reinterpret_cast<uint4*>(to) =
+                plane.coding != KvCoding::F16 ? chunk_decode(plane, words[i]) : words[i];
+        }
+        const Rows& rows = a.rows;
+        const int l0 = k0 >= rows.first ? rows.positions[k0 - rows.first] : k0;
+        if (warp == 0) {
+            const int k = k0 + lane;
+            int logical = INT_MAX, row = -1, start = -1;
+            if (k <= hi) {
+                if (k >= rows.first) {
+                    row     = k - rows.first;
+                    logical = rows.positions[row];
+                    if (rows.starts != nullptr && row >= rows.shared) { start = rows.starts[row]; }
+                } else {
+                    logical = k;
+                }
+            }
+            sm.key_logical[lane] = logical;
+            sm.key_row[lane]     = row;
+            sm.key_start[lane]   = start;
+            const bool ok = rows_consecutive && (k > hi || logical == l0 + lane);
+            const bool all = __all_sync(0xFFFFFFFFu, ok);
+            if (lane == 0) { sm.band_ok = all ? 1 : 0; }
+        }
+        if (a.extent > 0) {
+            const int d0 = p_g - l0 - (kFarKeys - 1);
+            for (int e = int(threadIdx.x); e < (kNearSlice - 1) * kRel; e += kThreads) {
+                const int c = e / kRel, i = e % kRel;
+                const int d = d0 + c;
+                const float x = d >= 0 && d < a.extent ? a.table[std::int64_t(d) * kRel + i] : 0.0f;
+                const __half h = __float2half_rn(x);
+                sm.slice_hi[c][i] = h;
+                sm.slice_lo[c][i] = __float2half_rn((x - __half2float(h)) * kRemainder);
+            }
+        }
+    };
+
+    // Q's A fragments, rounded and remainder: rows r0 + gid (+ 8), dimensions 16 ks + 2 tid4 (+ 8).
+    unsigned qh[kD / 16][4], ql[kD / 16][4];
+#pragma unroll
+    for (int ks = 0; ks < kD / 16; ++ks) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = r0 + gid + (i & 1) * 8;
+            const int dim = 16 * ks + 2 * tid4 + (i >> 1) * 8;
+            float2 q      = make_float2(0.0f, 0.0f);
+            if (row < a.rows.tokens) {
+                q = *reinterpret_cast<const float2*>(
+                    a.q + (std::int64_t(row) * a.query_heads + head) * kD + dim);
+            }
+            const float x = q.x * a.scale, y = q.y * a.scale;
+            const __half hx = __float2half_rn(x), hy = __float2half_rn(y);
+            qh[ks][i] = half2_bits(__half2float(hx), __half2float(hy));
+            ql[ks][i] = half2_bits((x - __half2float(hx)) * kRemainder,
+                                   (y - __half2float(hy)) * kRemainder);
+        }
+    }
+    // R's A fragments (rows as Q's, the 16 relative features), rounded and remainder.
+    unsigned rh[4] = {0, 0, 0, 0}, rl[4] = {0, 0, 0, 0};
+    if (a.extent > 0) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = r0 + gid + (i & 1) * 8;
+            const int dim = 2 * tid4 + (i >> 1) * 8;
+            float2 r      = make_float2(0.0f, 0.0f);
+            if (row < a.rows.tokens) {
+                r = *reinterpret_cast<const float2*>(
+                    a.r + (std::int64_t(row) * a.query_heads + head) * kRel + dim);
+            }
+            const __half hx = __float2half_rn(r.x), hy = __float2half_rn(r.y);
+            rh[i] = half2_bits(__half2float(hx), __half2float(hy));
+            rl[i] = half2_bits((r.x - __half2float(hx)) * kRemainder,
+                               (r.y - __half2float(hy)) * kRemainder);
+        }
+    }
+    // This thread's rows: t (the chunk row), its logical position and branch start.
+    int row_t[2], pos_t[2], start_t[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        row_t[i]   = r0 + gid + 8 * i;
+        const bool in = row_t[i] < a.rows.tokens;
+        pos_t[i]   = in ? a.rows.positions[row_t[i]] : INT_MIN;
+        start_t[i] = in && a.rows.starts != nullptr ? a.rows.starts[row_t[i]] : -1;
+    }
+
+    float o[kD / 8][4];
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int n = 0; n < kD / 8; ++n) { o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f; }
+    if (kFar && far > 0) {
+        const std::int64_t n_all = std::int64_t(a.rows.tokens) * a.query_heads;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (row_t[i] >= a.rows.tokens) { continue; }
+            const std::int64_t at = std::int64_t(row_t[i]) * a.query_heads + head;
+#pragma unroll
+            for (int n = 0; n < kD / 8; ++n) {
+                const float2 f =
+                    *reinterpret_cast<const float2*>(a.far + at * kD + 8 * n + 2 * tid4);
+                o[n][2 * i]     = f.x;
+                o[n][2 * i + 1] = f.y;
+            }
+            m[i] = a.far[n_all * kD + 2 * at];
+            l[i] = tid4 == 0 ? a.far[n_all * kD + 2 * at + 1] : 0.0f; // the quad sums l at the end
+        }
+    }
+
+    const int first_key = lo / kFarKeys * kFarKeys; // far is a whole number of tiles
+    fetch(first_key);
+    put(first_key);
+    __syncthreads();
+    for (int k0 = first_key; k0 <= hi; k0 += kFarKeys) {
+        const bool more = k0 + kFarKeys <= hi;
+        if (more) { fetch(k0 + kFarKeys); }
+        // S = Q K^T, the rounded and the remainder parts: n-tile j holds keys 8 j .. 8 j + 7.
+        float sc[kFarKeys / 8][4], sl[kFarKeys / 8][4];
+#pragma unroll
+        for (int j = 0; j < kFarKeys / 8; ++j) {
+            sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+            sl[j][0] = sl[j][1] = sl[j][2] = sl[j][3] = 0.0f;
+        }
 #pragma unroll
         for (int ks = 0; ks < kD / 16; ++ks) {
 #pragma unroll
@@ -1289,37 +1770,104 @@ __global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs
                 const int key = 8 * (2 * jp + (lane >> 4)) + (lane & 7);
                 const int dim = 16 * ks + ((lane >> 3) & 1) * 8;
                 unsigned b0, b1, b2, b3;
-                ops::ldmatrix_x4(b0, b1, b2, b3, ops::smem_addr(&k_s[buffer][key][dim]));
-                ops::mma_f16(sc[2 * jp][0], sc[2 * jp][1], sc[2 * jp][2], sc[2 * jp][3], qf[ks][0],
-                             qf[ks][1], qf[ks][2], qf[ks][3], b0, b1);
+                ops::ldmatrix_x4(b0, b1, b2, b3, ops::smem_addr(&sm.k[key][dim]));
+                ops::mma_f16(sl[2 * jp][0], sl[2 * jp][1], sl[2 * jp][2], sl[2 * jp][3], ql[ks][0],
+                             ql[ks][1], ql[ks][2], ql[ks][3], b0, b1);
+                ops::mma_f16(sl[2 * jp + 1][0], sl[2 * jp + 1][1], sl[2 * jp + 1][2],
+                             sl[2 * jp + 1][3], ql[ks][0], ql[ks][1], ql[ks][2], ql[ks][3], b2, b3);
+                ops::mma_f16(sc[2 * jp][0], sc[2 * jp][1], sc[2 * jp][2], sc[2 * jp][3], qh[ks][0],
+                             qh[ks][1], qh[ks][2], qh[ks][3], b0, b1);
                 ops::mma_f16(sc[2 * jp + 1][0], sc[2 * jp + 1][1], sc[2 * jp + 1][2],
-                             sc[2 * jp + 1][3], qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b2, b3);
+                             sc[2 * jp + 1][3], qh[ks][0], qh[ks][1], qh[ks][2], qh[ks][3], b2, b3);
             }
         }
-        // Online softmax of rows gid (elements 0, 1) and gid + 8 (elements 2, 3), over the quad.
+#pragma unroll
+        for (int j = 0; j < kFarKeys / 8; ++j) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) { sc[j][e] = fmaf(sl[j][e], kRemainderInverse, sc[j][e]); }
+        }
+        // The relative bias band: B[i][c] = R[i] . table[d_w - 31 + c], d_w = p(r0) - logical(k0).
+        const bool band = sm.band_ok != 0;
+        if (band && a.extent > 0) {
+#pragma unroll
+            for (int nt = 0; nt < (kNearBand + 7) / 8; ++nt) {
+                const int c = 16 * (warp & 1) + 8 * nt + gid;
+                const __half* hi_row = &sm.slice_hi[c][2 * tid4];
+                const __half* lo_row = &sm.slice_lo[c][2 * tid4];
+                const unsigned th0   = *reinterpret_cast<const unsigned*>(hi_row);
+                const unsigned th1   = *reinterpret_cast<const unsigned*>(hi_row + 8);
+                const unsigned tl0   = *reinterpret_cast<const unsigned*>(lo_row);
+                const unsigned tl1   = *reinterpret_cast<const unsigned*>(lo_row + 8);
+                float b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                ops::mma_f16(b[0], b[1], b[2], b[3], rh[0], rh[1], rh[2], rh[3], tl0, tl1);
+                ops::mma_f16(b[0], b[1], b[2], b[3], rl[0], rl[1], rl[2], rl[3], th0, th1);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) { b[e] *= kRemainderInverse; }
+                ops::mma_f16(b[0], b[1], b[2], b[3], rh[0], rh[1], rh[2], rh[3], th0, th1);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int col = 8 * nt + 2 * tid4 + (e & 1);
+                    if (col < kNearBand) { sm.band[warp][col][gid + 8 * (e >> 1)] = b[e]; }
+                }
+            }
+            __syncwarp();
+        }
+        // Masks and biases, then the online softmax of rows gid (elements 0, 1) and gid + 8 (2, 3).
         float top[2] = {-INFINITY, -INFINITY};
 #pragma unroll
         for (int j = 0; j < kFarKeys / 8; ++j) {
-            top[0] = fmaxf(top[0], fmaxf(sc[j][0], sc[j][1]));
-            top[1] = fmaxf(top[1], fmaxf(sc[j][2], sc[j][3]));
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i   = e >> 1;
+                const int key = 8 * j + 2 * tid4 + (e & 1);
+                const int kr  = sm.key_row[key];
+                const int lg  = sm.key_logical[key];
+                bool visible  = pos_t[i] != INT_MIN && lg != INT_MAX;
+                if (visible && kr >= 0) {
+                    visible = kr <= row_t[i] &&
+                              (a.rows.starts == nullptr || kr < a.rows.shared ||
+                               sm.key_start[key] == start_t[i]);
+                }
+                const int distance = pos_t[i] - lg;
+                visible = visible && distance >= 0 && (a.window == 0 || distance < a.window);
+                float s = -INFINITY;
+                if (visible) {
+                    s = sc[j][e];
+                    if (distance < a.extent) {
+                        if (band) {
+                            s += sm.band[warp][gid + 8 * i - key + kFarKeys - 1][gid + 8 * i];
+                        } else {
+                            const float* rr =
+                                a.r + (std::int64_t(row_t[i]) * a.query_heads + head) * kRel;
+                            const float* tr = a.table + std::int64_t(distance) * kRel;
+                            float bias = 0.0f;
+#pragma unroll
+                            for (int c = 0; c < kRel; ++c) { bias = fmaf(rr[c], tr[c], bias); }
+                            s += bias;
+                        }
+                    }
+                }
+                sc[j][e] = s;
+                top[i]   = fmaxf(top[i], s);
+            }
         }
-        float corr[2], sum[2] = {0.0f, 0.0f};
+        float corr[2], sum[2] = {0.0f, 0.0f}, mt[2];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             top[i] = fmaxf(top[i], __shfl_xor_sync(0xFFFFFFFFu, top[i], 1));
             top[i] = fmaxf(top[i], __shfl_xor_sync(0xFFFFFFFFu, top[i], 2));
             const float m_new = fmaxf(m[i], top[i]);
-            corr[i]           = expf(m[i] - m_new);
-            m[i]              = m_new;
+            corr[i] = m_new == -INFINITY ? 1.0f : expf(m[i] - m_new);
+            m[i]    = m_new;
+            mt[i]   = m_new == -INFINITY ? 0.0f : m_new;
         }
 #pragma unroll
         for (int j = 0; j < kFarKeys / 8; ++j) {
-            sc[j][0] = expf(sc[j][0] - m[0]);
-            sc[j][1] = expf(sc[j][1] - m[0]);
-            sc[j][2] = expf(sc[j][2] - m[1]);
-            sc[j][3] = expf(sc[j][3] - m[1]);
-            sum[0] += sc[j][0] + sc[j][1];
-            sum[1] += sc[j][2] + sc[j][3];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                sc[j][e] = expf(sc[j][e] - mt[e >> 1]); // exp(-inf) = 0 for a masked key
+                sum[e >> 1] += sc[j][e];
+            }
         }
         l[0] = l[0] * corr[0] + sum[0];
         l[1] = l[1] * corr[1] + sum[1];
@@ -1342,15 +1890,18 @@ __global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs
                 const int key = 16 * s16 + ((lane >> 3) & 1) * 8 + (lane & 7);
                 const int dim = 8 * (2 * n2 + (lane >> 4));
                 unsigned v0, v1, v2, v3;
-                ops::ldmatrix_x4_t(v0, v1, v2, v3, ops::smem_addr(&v_s[buffer][key][dim]));
+                ops::ldmatrix_x4_t(v0, v1, v2, v3, ops::smem_addr(&sm.v[key][dim]));
                 ops::mma_f16(o[2 * n2][0], o[2 * n2][1], o[2 * n2][2], o[2 * n2][3], p0, p1, p2, p3,
                              v0, v1);
                 ops::mma_f16(o[2 * n2 + 1][0], o[2 * n2 + 1][1], o[2 * n2 + 1][2],
                              o[2 * n2 + 1][3], p0, p1, p2, p3, v2, v3);
             }
         }
-        if (tile + 1 < tiles) { put(buffer ^ 1); }
         __syncthreads();
+        if (more) {
+            put(k0 + kFarKeys);
+            __syncthreads();
+        }
     }
     const bool keep_lanes = a.far_lanes != nullptr && !a.far_last;
     if (!keep_lanes) {
@@ -1360,21 +1911,87 @@ __global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs
             l[i] += __shfl_xor_sync(0xFFFFFFFFu, l[i], 2);
         }
     }
-    const std::int64_t n = far_n;
+    if (keep_lanes) {
+        // A multi-part far field: keep the summed lane for the parts after this one. The quad's
+        // sums are summed here so the stored lane holds the whole quad's; the far states were
+        // written by the last far field part and only need m and l kept with them.
+        const std::int64_t n = std::int64_t(a.rows.tokens) * a.query_heads;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            l[i] += __shfl_xor_sync(0xFFFFFFFFu, l[i], 1);
+            const int row = r0 + gid + 8 * i;
+            if (row >= a.rows.tokens) { continue; }
+            const std::int64_t at = std::int64_t(row) * a.query_heads + head;
+            if (tid4 == 0) {
+                a.far_lanes[4 * at + tid4] = l[i];
+                a.far[n * kD + 2 * at]     = m[i];
+                a.far[n * kD + 2 * at + 1] = l[i];
+            }
+        }
+    }
+    // The rows' outputs, as attention_kernel writes them: the sink, the gate, BF16 or q8_1.
+    const int width = a.query_heads * kD;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int row = r0 + gid + 8 * i;
-        if (row >= a.rows.tokens) { continue; }
-        const std::int64_t at = std::int64_t(row) * a.query_heads + head;
-        if (keep_lanes) { a.far_lanes[4 * at + tid4] = l[i]; }
+        const int t     = row_t[i];
+        const bool live = t < a.rows.tokens;
+        const float sink = live && a.sinks != nullptr
+                               ? a.sinks[std::int64_t(t) * a.sink_stride + head]
+                               : -INFINITY;
+        const float top = fmaxf(m[i], sink);
+        const float w   = expf(m[i] - top);
+        const float inv = 1.0f / (l[i] * w + expf(sink - top));
+        float y[kD / 8][2];
 #pragma unroll
-        for (int nt = 0; nt < kD / 8; ++nt) {
-            *reinterpret_cast<float2*>(a.far + at * kD + 8 * nt + 2 * tid4) =
-                make_float2(o[nt][2 * i], o[nt][2 * i + 1]);
+        for (int n = 0; n < kD / 8; ++n) {
+            float2 gx = make_float2(1.0f, 1.0f);
+            if (live && a.gate != nullptr) {
+                const float2 x = *reinterpret_cast<const float2*>(
+                    a.gate + std::int64_t(t) * a.gate_stride + head * kD + 8 * n + 2 * tid4);
+                gx = make_float2(sigmoidf(x.x), sigmoidf(x.y));
+            }
+            y[n][0] = o[n][2 * i] * w * inv * gx.x;
+            y[n][1] = o[n][2 * i + 1] * w * inv * gx.y;
         }
-        if (tid4 == 0) {
-            a.far[n * kD + 2 * at]     = m[i];
-            a.far[n * kD + 2 * at + 1] = l[i];
+        if (a.out_q.qs != nullptr) {
+            // q8_1 block b (32 values) is n-tiles 4 b .. 4 b + 3, eight values a lane of the quad.
+#pragma unroll
+            for (int b = 0; b < kD / 32; ++b) {
+                float amax = 0.0f, sum = 0.0f;
+#pragma unroll
+                for (int n = 4 * b; n < 4 * b + 4; ++n) {
+                    amax = fmaxf(amax, fmaxf(fabsf(y[n][0]), fabsf(y[n][1])));
+                    sum += y[n][0] + y[n][1];
+                }
+#pragma unroll
+                for (int off = 1; off < 4; off <<= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+                }
+                if (!live) { continue; }
+                const float d = amax / 127.0f;
+#pragma unroll
+                for (int n = 4 * b; n < 4 * b + 4; ++n) {
+                    char2 c = make_char2(0, 0);
+                    if (amax != 0.0f) {
+                        c = make_char2(static_cast<signed char>(roundf(y[n][0] / d)),
+                                       static_cast<signed char>(roundf(y[n][1] / d)));
+                    }
+                    *reinterpret_cast<char2*>(a.out_q.qs + std::int64_t(t) * width + head * kD +
+                                              8 * n + 2 * tid4) = c;
+                }
+                if (tid4 == 0) {
+                    a.out_q.ds[std::int64_t(t) * (width / 32) + (head * kD) / 32 + b] =
+                        make_half2(__float2half(d), __float2half(sum));
+                }
+            }
+        } else if (live) {
+#pragma unroll
+            for (int n = 0; n < kD / 8; ++n) {
+                *reinterpret_cast<__nv_bfloat162*>(a.out + std::int64_t(t) * width + head * kD +
+                                                   8 * n + 2 * tid4) =
+                    __floats2bfloat162_rn(y[n][0], y[n][1]);
+            }
         }
     }
 }
@@ -1396,7 +2013,6 @@ __global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs
 // block folds its warps' softmax states in warp order. A row's keys, subtiles, MMAs and fold do
 // not depend on the other rows of its group, so its output has the bits of a row alone.
 constexpr int kOctetWarps = 4;
-constexpr float kRemainder = 4096.0f, kRemainderInverse = 1.0f / 4096.0f;
 
 // Chunks [c0, c0 + N) (eight values each) of a key's row of coding C: their raw words in the
 // widest loads the span allows, the scale they share, and each chunk's eight halves: a plane's
@@ -1489,6 +2105,7 @@ struct Codings {
 template <KvCoding KC, KvCoding VC, int kRows>
 __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGroup / kRows))
     decode_attention_kernel(AttentionArgs a) {
+    ninfer::pdl::arch_enter();
     if constexpr (kVoltaImage) { return; } // Volta runs attention_kernel<1>
     using KR = RowChunk<KC>;
     using VR = RowChunk<VC>;
@@ -1846,6 +2463,7 @@ __device__ __forceinline__ float4 product4(const ResidualArgs& a, int s, int i) 
     const std::int64_t row = std::int64_t(s) * a.hidden;
     if (a.fixed != nullptr) { return fixed4(a.fixed + row, i); }
     if (a.moe_rows != nullptr) {
+        if (a.moe_combined) { return ld4(a.moe_rows + row * a.top_k, i); }
         float4 y = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int k = 0; k < a.top_k; ++k) {
             const std::int64_t pair = std::int64_t(s) * a.top_k + k;
@@ -1892,14 +2510,32 @@ __device__ __forceinline__ float4 residual_quad(const ResidualArgs& a, int t, in
 }
 
 __global__ void __launch_bounds__(kRowBlock) residual_kernel(ResidualArgs a) {
+    ninfer::pdl::arch_enter_glue();
     const int t = blockIdx.x;
     const float4 cur = residual_quad(a, t, int(threadIdx.x));
     if (a.mix.query_count > 0) { mix_row(a.mix, t, true, cur); }
 }
 
+// Block per row, thread i its quad i: the row's weighted pair sum into its first pair's place. The
+// thread reads every pair of its quad before it writes, so the sum may replace the first pair.
+__global__ void __launch_bounds__(kRowBlock)
+    combine_moe_rows_kernel(float* __restrict__ rows, const float* __restrict__ weights, int top_k,
+                            int hidden) {
+    ninfer::pdl::arch_enter_glue();
+    const int s = blockIdx.x, i = threadIdx.x;
+    if (i >= (hidden >> 2)) { return; }
+    float4 y = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int k = 0; k < top_k; ++k) {
+        const std::int64_t pair = std::int64_t(s) * top_k + k;
+        y = fma4(ld4(rows + pair * hidden, i), weights[pair], y);
+    }
+    reinterpret_cast<float4*>(rows + std::int64_t(s) * top_k * hidden)[i] = y;
+}
+
 // Block (w, t) of a split call: the update of warp w's quads of row t and their sums of its mix,
 // whose other states and queries load before the update.
 __global__ void __launch_bounds__(32) residual_split_kernel(ResidualArgs a) {
+    ninfer::pdl::arch_enter_glue();
     const int w = int(blockIdx.x), t = int(blockIdx.y), i = 32 * w + int(threadIdx.x);
     const MixArgs& m = a.mix;
     const bool valid = i < (a.hidden >> 2);
@@ -1923,6 +2559,7 @@ __global__ void __launch_bounds__(32) residual_split_kernel(ResidualArgs a) {
 __global__ void keep_history_kernel(const float* __restrict__ x, std::int64_t stride, int channels,
                                     const std::int32_t* __restrict__ positions, int begin,
                                     History h, int sequence) {
+    ninfer::pdl::arch_enter_glue();
     const int t = begin + blockIdx.x;
     float* slot = history_slot(h, sequence, positions[t]);
     for (int c = threadIdx.x; c < channels; c += blockDim.x) {
@@ -1932,6 +2569,7 @@ __global__ void keep_history_kernel(const float* __restrict__ x, std::int64_t st
 
 // Block per row of [begin, end): its product into its history slot.
 __global__ void __launch_bounds__(kRowBlock) keep_products_kernel(ResidualArgs a, int begin) {
+    ninfer::pdl::arch_enter_glue();
     const int t = begin + blockIdx.x, i = threadIdx.x;
     if (i >= a.hidden / 4) { return; }
     reinterpret_cast<float4*>(
@@ -1942,24 +2580,39 @@ __global__ void __launch_bounds__(kRowBlock) keep_products_kernel(ResidualArgs a
 
 constexpr int kRouteThreads = 256; // at least the experts
 
-// Block per row: thread e the expert. The top_k by p + bias, lower id first: expert e is chosen
-// k-th when k experts precede it in that order.
+// Block per row: thread e the expert. The top_k by p + bias (+ held.bias when held), lower id
+// first: expert e is chosen k-th when k experts precede it in that order.
+// The call's fixed-point expert sums from zero, over every thread of the route launch.
+__device__ __forceinline__ void zero_sums(const RouteArgs& a) {
+    const std::int64_t step = std::int64_t(gridDim.x) * blockDim.x;
+    for (std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < a.zero_count;
+         i += step) {
+        a.zero[i] = 0;
+    }
+}
+
 __global__ void route_kernel(RouteArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    zero_sums(a);
     const int t = blockIdx.x, e = threadIdx.x;
-    __shared__ float selections[kRouteThreads];
+    __shared__ float cand[kRouteThreads / 32 * 8];
+    __shared__ int cand_id[kRouteThreads / 32 * 8];
     __shared__ int chosen[8];
     __shared__ float chosen_p[8];
     const float logit = e < a.experts ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
     const float p     = sigmoidf(logit);
-    const float selection = e < a.experts ? p + a.bias[e] : -INFINITY;
-    selections[e]         = selection;
+    const float selection =
+        e < a.experts ? p + a.bias[e] + expert_route_bonus(a.held, e) : -INFINITY;
+    // Ranked among each warp's best top_k (ops/common/route_rank.cuh).
+    const int in_warp = ops::warp_route_rank(selection);
+    if (in_warp < a.top_k) {
+        cand[(e >> 5) * a.top_k + in_warp]    = selection;
+        cand_id[(e >> 5) * a.top_k + in_warp] = e;
+    }
     __syncthreads();
-    if (e < a.experts) {
-        int rank = 0;
-        for (int j = 0; j < a.experts; ++j) {
-            const float other = selections[j];
-            rank += other > selection || (other == selection && j < e) ? 1 : 0;
-        }
+    if (e < a.experts && in_warp < a.top_k) {
+        const int rank = ops::candidate_route_rank(cand, cand_id, int(blockDim.x >> 5) * a.top_k,
+                                                   selection, e);
         if (rank < a.top_k) {
             chosen[rank]   = e;
             chosen_p[rank] = p;
@@ -1986,9 +2639,12 @@ __global__ void route_kernel(RouteArgs a) {
 constexpr int kRouteTileWidths = 4;
 __global__ void __launch_bounds__(kSortedRouteRows * kSortedRouteExperts)
     route_sorted_kernel(RouteArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    zero_sums(a);
     constexpr int E = kSortedRouteExperts;
     const int t = int(threadIdx.x) / E, e = int(threadIdx.x) % E;
-    __shared__ float selections[kSortedRouteRows][E];
+    __shared__ float cand[kSortedRouteRows][E / 32 * 8];
+    __shared__ int cand_id[kSortedRouteRows][E / 32 * 8];
     __shared__ int pick[kSortedRouteRows][E]; // the choice's k, -1 when not chosen
     __shared__ int chosen[kSortedRouteRows][8];
     __shared__ float chosen_p[kSortedRouteRows][8];
@@ -1996,16 +2652,18 @@ __global__ void __launch_bounds__(kSortedRouteRows * kSortedRouteExperts)
     const bool expert = e < a.experts;
     const float logit = expert ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
     const float p     = sigmoidf(logit);
-    const float selection = expert ? p + a.bias[e] : -INFINITY;
-    selections[t][e]      = selection;
+    const float selection = expert ? p + a.bias[e] + expert_route_bonus(a.held, e) : -INFINITY;
+    // Row t's top_k ranked among each of its warps' best top_k (ops/common/route_rank.cuh).
+    const int in_warp = ops::warp_route_rank(selection);
+    if (in_warp < a.top_k) {
+        cand[t][(e >> 5) * a.top_k + in_warp]    = selection;
+        cand_id[t][(e >> 5) * a.top_k + in_warp] = e;
+    }
     __syncthreads();
     int rank = -1;
-    if (expert) {
-        int r = 0;
-        for (int j = 0; j < a.experts; ++j) {
-            const float other = selections[t][j];
-            r += other > selection || (other == selection && j < e) ? 1 : 0;
-        }
+    if (expert && in_warp < a.top_k) {
+        const int r =
+            ops::candidate_route_rank(cand[t], cand_id[t], E / 32 * a.top_k, selection, e);
         if (r < a.top_k) {
             rank           = r;
             chosen[t][r]   = e;
@@ -2078,6 +2736,7 @@ constexpr int kSituThreads = 128;
 __global__ void situ_rows_kernel(const float* __restrict__ gu, std::int64_t stride, int width,
                                  const float* __restrict__ pair_scale, float gate_cap, float up_cap,
                                  __nv_bfloat16* __restrict__ out) {
+    ninfer::pdl::arch_enter_glue();
     const std::int64_t p = blockIdx.x;
     const int r          = int(blockIdx.y) * kSituThreads + int(threadIdx.x);
     if (r >= width) { return; }
@@ -2088,96 +2747,50 @@ __global__ void situ_rows_kernel(const float* __restrict__ gu, std::int64_t stri
     out[p * width + r] = __float2bfloat16(situ(g, u, gate_cap, up_cap));
 }
 
-// ---- BF16 experts --------------------------------------------------------------------------------
-
-constexpr int kBfWarps = 4, kBfRowsPerWarp = 2, kBfPairs = 32, kBfChunk = 256;
-constexpr int kBfRows = kBfWarps * kBfRowsPerWarp;
-
-__device__ __forceinline__ void bf16x8(const uint4& v, float (&f)[8]) {
-    const auto* h = reinterpret_cast<const __nv_bfloat162*>(&v);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 x = __bfloat1622float2(h[i]);
-        f[2 * i]       = x.x;
-        f[2 * i + 1]   = x.y;
-    }
+// situ_rows_kernel's middle, then its q8_1 numbers: a warp holds one block of 32 values.
+__global__ void situ_q8_kernel(const float* __restrict__ gu, std::int64_t stride, int width,
+                               const float* __restrict__ pair_scale, float gate_cap, float up_cap,
+                               std::int8_t* __restrict__ qs, half2* __restrict__ ds) {
+    ninfer::pdl::arch_enter_glue();
+    const int p = blockIdx.x;
+    const int r = int(blockIdx.y) * kSituThreads + int(threadIdx.x);
+    if (r >= width) { return; } // whole warps: width % 32 == 0
+    const float s    = pair_scale[p];
+    const float* row = gu + std::int64_t(p) * stride;
+    const float g    = ops::silu_detail::mul(row[r], s);
+    const float u    = ops::silu_detail::mul(row[width + r], s);
+    const float m    = __bfloat162float(__float2bfloat16(situ(g, u, gate_cap, up_cap)));
+    ops::gguf::quantize_q8_1_value(m, r, p, qs, ds, width);
 }
 
-// Block (row tile, active slot a): expert e = active[a]'s rows [8 tile, 8 tile + 8), each warp
-// two of them, against the expert's pairs 32 at a time. The pairs' inputs pass through shared
-// memory 256 columns at a time; lane l multiplies columns [8 l, 8 l + 8) of each, in order, into
-// one FP32 sum per (row, pair), and the warp adds its lanes' sums.
-__global__ void __launch_bounds__(kBfWarps * 32)
-    bf16_expert_rows_kernel(const void* const* __restrict__ table, int rows, int k,
-                            const std::int32_t* __restrict__ bounds,
-                            const std::int32_t* __restrict__ sorted,
-                            const std::int32_t* __restrict__ active,
-                            const std::int32_t* __restrict__ active_count,
-                            const __nv_bfloat16* __restrict__ x, int x_div,
-                            float* __restrict__ out) {
-    if (int(blockIdx.y) >= *active_count) { return; }
-    const int e     = active[blockIdx.y];
-    const int begin = bounds[e], end = bounds[e + 1];
-    const auto* w   = static_cast<const __nv_bfloat16*>(table[e]);
-    const int warp = int(threadIdx.x) >> 5, lane = int(threadIdx.x) & 31;
-    const int row0 = int(blockIdx.x) * kBfRows + warp * kBfRowsPerWarp;
-    __shared__ __align__(16) __nv_bfloat16 xs[kBfPairs][kBfChunk];
-    for (int g = begin; g < end; g += kBfPairs) {
-        const int n = min(kBfPairs, end - g);
-        float acc[kBfRowsPerWarp][kBfPairs];
-#pragma unroll
-        for (int r = 0; r < kBfRowsPerWarp; ++r) {
-#pragma unroll
-            for (int p = 0; p < kBfPairs; ++p) { acc[r][p] = 0.0f; }
-        }
-        for (int c = 0; c < k; c += kBfChunk) {
-            const int vectors = min(kBfChunk, k - c) / 8;
-            __syncthreads();
-            for (int i = int(threadIdx.x); i < n * vectors; i += int(blockDim.x)) {
-                const int p = i / vectors, v = i % vectors;
-                const std::int64_t src = std::int64_t(sorted[g + p] / x_div) * k + c + 8 * v;
-                reinterpret_cast<uint4*>(xs[p])[v] = *reinterpret_cast<const uint4*>(x + src);
-            }
-            __syncthreads();
-            if (lane >= vectors) { continue; }
-            float wf[kBfRowsPerWarp][8];
-#pragma unroll
-            for (int r = 0; r < kBfRowsPerWarp; ++r) {
-                const int row = min(row0 + r, rows - 1); // a row past the end is never written
-                bf16x8(*reinterpret_cast<const uint4*>(w + std::int64_t(row) * k + c + 8 * lane),
-                       wf[r]);
-            }
-#pragma unroll
-            for (int p = 0; p < kBfPairs; ++p) {
-                if (p >= n) { break; }
-                float xf[8];
-                bf16x8(reinterpret_cast<const uint4*>(xs[p])[lane], xf);
-#pragma unroll
-                for (int r = 0; r < kBfRowsPerWarp; ++r) {
-                    float sum = acc[r][p];
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) { sum = fmaf(wf[r][j], xf[j], sum); }
-                    acc[r][p] = sum;
-                }
-            }
-        }
-#pragma unroll
-        for (int r = 0; r < kBfRowsPerWarp; ++r) {
-            const int row = row0 + r;
-#pragma unroll
-            for (int p = 0; p < kBfPairs; ++p) {
-                if (p >= n) { break; }
-                const float v = warp_sum(acc[r][p]);
-                if (lane == 0 && row < rows) { out[std::int64_t(sorted[g + p]) * rows + row] = v; }
-            }
-        }
+// situ_rows_kernel's middles of pair p, values i0 .. i0 + 3, for quantize_moe_glu_activation.
+struct SituMiddle {
+    const float* __restrict__ gu;
+    std::int64_t stride;
+    int width;
+    const float* __restrict__ pair_scale;
+    float gate_cap, up_cap;
+
+    __device__ __forceinline__ float one(float g, float u, float s) const {
+        return __bfloat162float(__float2bfloat16(situ(ops::silu_detail::mul(g, s),
+                                                      ops::silu_detail::mul(u, s), gate_cap,
+                                                      up_cap)));
     }
-}
+    __device__ __forceinline__ float4 operator()(int p, int i0) const {
+        const float s    = pair_scale[p];
+        const float* row = gu + std::int64_t(p) * stride;
+        const float4 g   = *reinterpret_cast<const float4*>(row + i0);
+        const float4 u   = *reinterpret_cast<const float4*>(row + width + i0);
+        return make_float4(one(g.x, u.x, s), one(g.y, u.y, s), one(g.z, u.z, s),
+                           one(g.w, u.w, s));
+    }
+};
 
 // Block (row, part): FP32 values [256 part, 256 part + 256) of table row ids[row].
 __global__ void bf16_rows_f32_kernel(const __nv_bfloat16* __restrict__ table, int k,
                                      const std::int32_t* __restrict__ ids, float* __restrict__ out,
                                      std::int64_t out_stride) {
+    ninfer::pdl::arch_enter_glue();
     const int i = int(blockIdx.y) * blockDim.x + int(threadIdx.x);
     if (i >= k) { return; }
     const std::int64_t r = blockIdx.x;
@@ -2185,6 +2798,7 @@ __global__ void bf16_rows_f32_kernel(const __nv_bfloat16* __restrict__ table, in
 }
 
 __global__ void softcap_kernel(const float* in, __nv_bfloat16* out, std::int64_t n, float cap) {
+    ninfer::pdl::arch_enter_glue();
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) { out[i] = __float2bfloat16(cap * tanhf(in[i] / cap)); }
 }
@@ -2192,6 +2806,7 @@ __global__ void softcap_kernel(const float* in, __nv_bfloat16* out, std::int64_t
 // Block (part, row): every 256th logit of the row from the part's first.
 __global__ void softcap_rows_kernel(const float* in, std::int64_t in_stride, __nv_bfloat16* out,
                                     std::int64_t out_stride, int width, float cap) {
+    ninfer::pdl::arch_enter_glue();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) { return; }
     const std::int64_t r = blockIdx.y;
@@ -2199,18 +2814,21 @@ __global__ void softcap_rows_kernel(const float* in, std::int64_t in_stride, __n
 }
 
 __global__ void f32_to_bf16_kernel(const float* in, __nv_bfloat16* out, std::int64_t n) {
+    ninfer::pdl::arch_enter_glue();
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) { out[i] = __float2bfloat16(in[i]); }
 }
 
 __global__ void place_rows_kernel(const __nv_bfloat16* __restrict__ rows, std::int64_t n,
                                   float* __restrict__ h) {
+    ninfer::pdl::arch_enter_glue();
     const std::int64_t k = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k < n) { h[k] = __bfloat162float(rows[k]); }
 }
 
 // Block (position, head): the position's K and V rows, 16-byte words.
 __global__ void ring_copy_kernel(RingCopyArgs a) {
+    ninfer::pdl::arch_enter_glue();
     const int p = a.begin + blockIdx.x, h = blockIdx.y;
     const std::int64_t src = h * a.src_head_stride + std::int64_t(p % a.src_ring) * kD;
     const std::int64_t dst = h * a.dst_head_stride + std::int64_t(p % a.dst_ring) * kD;
@@ -2222,6 +2840,7 @@ __global__ void ring_copy_kernel(RingCopyArgs a) {
 
 __global__ void add_fixed_kernel(unsigned long long* sums, const unsigned long long* products,
                                  const std::int32_t* flag, std::int64_t n) {
+    ninfer::pdl::arch_enter_glue();
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n || *flag == 0) { return; }
     sums[i] += products[i];
@@ -2231,6 +2850,7 @@ __global__ void add_fixed_kernel(unsigned long long* sums, const unsigned long l
 
 // Block (row): every mix of the row, thread i its values 4i..4i+3.
 __global__ void __launch_bounds__(kRowBlock) spark_mix_kernel(SparkMixArgs a) {
+    ninfer::pdl::arch_enter_glue();
     const int t = a.begin + int(blockIdx.x);
     const int q = a.hidden >> 2, i = threadIdx.x;
     const bool valid = i < q;
@@ -2241,15 +2861,11 @@ __global__ void __launch_bounds__(kRowBlock) spark_mix_kernel(SparkMixArgs a) {
         tap[j] = valid && j < a.tap_count ? ld4(a.taps[j] + std::int64_t(t) * a.hidden, i) : zero;
     }
     for (int m = 0; m <= a.context_count; ++m) {
-        const float* f = a.fuse + std::int64_t(m) * a.tap_count;
-        float top = -INFINITY;
-        for (int j = 0; j < a.tap_count; ++j) { top = fmaxf(top, f[j]); }
-        float total = 0.0f;
-        for (int j = 0; j < a.tap_count; ++j) { total += expf(f[j] - top); }
+        const float* w = a.mix + std::int64_t(m) * a.tap_count;
         float4 x = zero;
 #pragma unroll
         for (int j = 0; j < kMaxSparkTaps; ++j) {
-            if (j < a.tap_count) { x = add4(x, scale4(tap[j], expf(f[j] - top) / total)); }
+            if (j < a.tap_count) { x = add4(x, scale4(tap[j], w[j])); }
         }
         const float inv = rsqrtf(block_sum(dot4(x, x)) / float(a.hidden) + a.eps);
         const float4 y  = valid ? mul4(scale4(x, inv), ld4(a.norm[m], i)) : zero;
@@ -2267,6 +2883,7 @@ __global__ void __launch_bounds__(kRowBlock) spark_mix_kernel(SparkMixArgs a) {
 
 // Block (row, head) of 128 threads, thread d the head's value d.
 __global__ void spark_rotate_kernel(SparkRotateArgs a) {
+    ninfer::pdl::arch_enter_glue();
     const int t = a.begin + int(blockIdx.x), h = blockIdx.y, d = threadIdx.x;
     float* row = a.x + std::int64_t(t) * a.stride + a.column;
     const float v   = row[h * kD + d];
@@ -2298,6 +2915,7 @@ __global__ void spark_rotate_kernel(SparkRotateArgs a) {
 
 __global__ void add_rows_kernel(float* h, const float* y, std::int64_t y_stride, int hidden,
                                 std::int64_t n) {
+    ninfer::pdl::arch_enter_glue();
     const std::int64_t at = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (at >= n) { return; }
     const std::int64_t t = at / hidden, c = at % hidden;
@@ -2305,6 +2923,7 @@ __global__ void add_rows_kernel(float* h, const float* y, std::int64_t y_stride,
 }
 
 __global__ void silu_mul_kernel(const float* gu, int width, std::int64_t n, __nv_bfloat16* out) {
+    ninfer::pdl::arch_enter_glue();
     const std::int64_t at = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (at >= n) { return; }
     const std::int64_t t = at / width, c = at % width;
@@ -2312,31 +2931,13 @@ __global__ void silu_mul_kernel(const float* gu, int width, std::int64_t n, __nv
     out[at]       = __float2bfloat16(g / (1.0f + expf(-g)) * u);
 }
 
-constexpr int kSparkRank     = 256;
-constexpr int kSparkPartials = 256;
-
-__global__ void spark_table_kernel(const float* p, std::int64_t n, __nv_bfloat16* m, float* c) {
-    const std::int64_t at = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (at >= n * (kSparkRank + 1)) { return; }
-    const std::int64_t v = at / (kSparkRank + 1), r = at % (kSparkRank + 1);
-    if (r < kSparkRank) {
-        m[v * kSparkRank + r] = __float2bfloat16(p[at]);
-    } else {
-        c[v] = p[at];
-    }
-}
-
-__global__ void spark_head_inputs_kernel(const float* hidden_out, const float* bias, int hidden,
-                                         int rank, float* out) {
-    const std::int64_t at = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (at >= std::int64_t(rank + 1) * hidden) { return; }
-    const std::int64_t r = at / hidden, k = at % hidden;
-    out[at] = r < rank ? hidden_out[k * rank + r] : bias[k];
-}
+constexpr int kSparkRank        = 256;
+constexpr int kSparkPickThreads = 256;
 
 // Block of eight warps, warp w output 8 blockIdx.x + w of the joint projection; the block's input
 // vector in shared memory.
 __global__ void __launch_bounds__(256) spark_joint_kernel(SparkStepArgs a) {
+    ninfer::pdl::arch_enter_glue();
     extern __shared__ float x[];
     const int k = 2 * kSparkRank + 2 * a.hidden_size;
     const int prev = *a.prev;
@@ -2370,16 +2971,18 @@ __global__ void __launch_bounds__(256) spark_joint_kernel(SparkStepArgs a) {
     if (lane == 0) { a.joint[o] = sum + a.bias[o]; }
 }
 
-// Block of eight warps, warp w vocabulary row 8 blockIdx.x + w: its soft-capped logit.
+// Block of eight warps, warp w candidate 8 blockIdx.x + w of the step's row: its soft-capped logit.
 __global__ void __launch_bounds__(256) spark_logits_kernel(SparkStepArgs a) {
+    ninfer::pdl::arch_enter_glue();
     __shared__ float latent[kSparkRank];
     for (int r = threadIdx.x; r < kSparkRank; r += blockDim.x) {
         latent[r] = tanhf(a.joint[2 * kSparkRank + r]);
     }
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const std::int64_t v = std::int64_t(blockIdx.x) * 8 + warp;
-    if (v >= a.vocab) { return; }
+    const int o            = int(blockIdx.x) * 8 + warp;
+    const std::int64_t at  = std::int64_t(a.row - 1) * kSparkCandidates + o;
+    const std::int64_t v   = a.candidate_ids[at];
     const uint4 word = reinterpret_cast<const uint4*>(a.m + v * kSparkRank)[lane];
     const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&word);
     float dot = 0.0f;
@@ -2390,9 +2993,17 @@ __global__ void __launch_bounds__(256) spark_logits_kernel(SparkStepArgs a) {
     }
     dot = warp_sum(dot);
     if (lane == 0) {
-        const float logit = a.base[std::int64_t(a.row) * a.vocab_stride + v] + a.c[v] + dot;
-        a.logits[v]       = a.cap * tanhf(logit * (1.0f / a.cap));
+        const float logit = a.candidate_values[at] + a.c[v] + dot;
+        a.logits[o]       = a.cap * tanhf(logit * (1.0f / a.cap));
+        if (a.scores != nullptr) { a.scores[v] = a.logits[o]; }
     }
+}
+
+// A sampled step's row: -inf everywhere, before spark_logits_kernel writes the candidates.
+__global__ void __launch_bounds__(256) spark_clear_kernel(float* scores, int vocab) {
+    ninfer::pdl::arch_enter_glue();
+    const int v = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (v < vocab) { scores[v] = -INFINITY; }
 }
 
 // The running (maximum, its first index, sum of e^(x - maximum)) of a set of logits.
@@ -2441,44 +3052,224 @@ __device__ Pick block_pick(Pick p) {
     return all;
 }
 
-__global__ void __launch_bounds__(256) spark_pick_partials_kernel(SparkStepArgs a) {
-    const int per = (a.vocab + kSparkPartials - 1) / kSparkPartials;
-    const int lo = blockIdx.x * per, hi = min(a.vocab, lo + per);
+// One block: the first maximum of the step's candidate logits (the lowest id among equal ones),
+// or the sampled id, its probability over the candidates, then the state update.
+__global__ void __launch_bounds__(kSparkPickThreads) spark_pick_kernel(SparkStepArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    __shared__ float drawn;
+    const std::int32_t* ids = a.candidate_ids + std::int64_t(a.row - 1) * kSparkCandidates;
+    const int token = a.sampled != nullptr ? *a.sampled : -1;
+    if (threadIdx.x == 0) { drawn = -INFINITY; }
+    __syncthreads();
     Pick p;
-    for (int v = lo + threadIdx.x; v < hi; v += blockDim.x) {
-        const float x = a.logits[v];
-        if (x > p.top) {
-            p.sum   = p.sum * expf(p.top - x) + 1.0f;
-            p.top   = x;
-            p.index = v;
-        } else {
-            p.sum += expf(x - p.top);
-        }
+    for (int o = threadIdx.x; o < kSparkCandidates; o += blockDim.x) {
+        Pick one;
+        one.top   = a.logits[o];
+        one.index = ids[o];
+        one.sum   = 1.0f;
+        p         = merge_pick(p, one);
+        if (one.index == token) { drawn = one.top; } // candidate ids are distinct
     }
-    p = block_pick(p);
+    p = block_pick(p); // its __syncthreads publishes `drawn`
     if (threadIdx.x == 0) {
-        a.partials[3 * blockIdx.x]     = p.top;
-        a.partials[3 * blockIdx.x + 1] = __int_as_float(p.index);
-        a.partials[3 * blockIdx.x + 2] = p.sum;
-    }
-}
-
-__global__ void __launch_bounds__(kSparkPartials) spark_pick_final_kernel(SparkStepArgs a) {
-    Pick p;
-    const int b = threadIdx.x;
-    p.top   = a.partials[3 * b];
-    p.index = __float_as_int(a.partials[3 * b + 1]);
-    p.sum   = a.partials[3 * b + 2];
-    p       = block_pick(p);
-    if (threadIdx.x == 0) {
-        *a.prev                   = p.index;
-        a.drafts[a.row - 1]       = p.index;
-        a.confidence[a.row - 1]   = 1.0f / p.sum;
+        // A draw outside the candidates (none passed the sampler's filters) keeps the argmax.
+        const bool take         = a.sampled != nullptr && drawn != -INFINITY;
+        const int id            = take ? token : p.index;
+        *a.prev                 = id;
+        a.drafts[a.row - 1]     = id;
+        a.confidence[a.row - 1] = take ? expf(drawn - p.top) / p.sum : 1.0f / p.sum;
     }
     for (int r = threadIdx.x; r < kSparkRank; r += blockDim.x) {
         const float gate      = sigmoidf(a.joint[r]);
         const float candidate = tanhf(a.joint[kSparkRank + r]);
         a.state[r]            = candidate + gate * (a.state[r] - candidate);
+    }
+}
+
+// spark_candidates: a two-level 8-bit radix select over the top 16 bits of each value's order key
+// (its BF16 truncation), each row split into kCandidateSlices slices of one block each.
+constexpr int kCandidateSlices  = 32;
+constexpr int kCandidateThreads = 256;
+
+struct CandidateRow {
+    unsigned high[256];          // elements by the key's high byte
+    unsigned low[256];           // elements of the selected high byte by the key's low byte
+    int above[kCandidateSlices]; // per slice: elements whose key exceeds the need-th largest key
+    int ties[kCandidateSlices];  // per slice: elements whose key equals it
+};
+
+__device__ __forceinline__ unsigned candidate_key(float v) {
+    const unsigned u = __float_as_uint(v);
+    return (u ^ ((u & 0x80000000u) != 0 ? 0xFFFFFFFFu : 0x80000000u)) >> 16;
+}
+
+__device__ __forceinline__ void slice_bounds(int vocab, int& lo, int& hi) {
+    const int per = (vocab + kCandidateSlices - 1) / kCandidateSlices;
+    lo = min(vocab, int(blockIdx.x) * per);
+    hi = min(vocab, lo + per);
+}
+
+// Of `bins` (256 counts), the bin holding the need-th largest element counting from the top bin, and
+// the elements in the bins above it. Every thread of the block (kCandidateThreads) gets both.
+__device__ void select_bin(const unsigned* bins, int need, int& bin, int& above) {
+    __shared__ unsigned warp_total[kCandidateThreads / 32];
+    __shared__ int chosen[2];
+    const int t = int(threadIdx.x), lane = t & 31, warp = t >> 5;
+    const unsigned count = bins[255 - t];
+    unsigned x = count;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned y = __shfl_up_sync(0xFFFFFFFFu, x, o);
+        if (lane >= o) { x += y; }
+    }
+    if (lane == 31) { warp_total[warp] = x; }
+    __syncthreads();
+    unsigned before = 0;
+    for (int w = 0; w < warp; ++w) { before += warp_total[w]; }
+    const unsigned inclusive = before + x, exclusive = inclusive - count;
+    if (exclusive < unsigned(need) && unsigned(need) <= inclusive) {
+        chosen[0] = 255 - t;
+        chosen[1] = int(exclusive);
+    }
+    __syncthreads();
+    bin   = chosen[0];
+    above = chosen[1];
+    __syncthreads();
+}
+
+// The 16-bit key of a row's need-th largest element and how many elements equal to it the
+// candidates take, from both levels' counts.
+__device__ void candidate_threshold(const CandidateRow& w, int need, unsigned& key, int& ties) {
+    int high = 0, above_high = 0, low = 0, above_low = 0;
+    select_bin(w.high, need, high, above_high);
+    select_bin(w.low, need - above_high, low, above_low);
+    key  = (unsigned(high) << 8) | unsigned(low);
+    ties = need - above_high - above_low;
+}
+
+__global__ void __launch_bounds__(kCandidateThreads)
+    candidates_high_kernel(const float* base, std::int64_t stride, int vocab, CandidateRow* rows) {
+    ninfer::pdl::arch_enter_glue();
+    __shared__ unsigned bins[256];
+    bins[threadIdx.x] = 0;
+    __syncthreads();
+    const float* x = base + std::int64_t(blockIdx.y) * stride;
+    int lo = 0, hi = 0;
+    slice_bounds(vocab, lo, hi);
+    for (int v = lo + int(threadIdx.x); v < hi; v += kCandidateThreads) {
+        atomicAdd(&bins[candidate_key(x[v]) >> 8], 1u);
+    }
+    __syncthreads();
+    if (bins[threadIdx.x] != 0) { atomicAdd(&rows[blockIdx.y].high[threadIdx.x], bins[threadIdx.x]); }
+}
+
+__global__ void __launch_bounds__(kCandidateThreads)
+    candidates_low_kernel(const float* base, std::int64_t stride, int vocab, int need, CandidateRow* rows) {
+    ninfer::pdl::arch_enter_glue();
+    __shared__ unsigned bins[256];
+    bins[threadIdx.x] = 0;
+    CandidateRow& w = rows[blockIdx.y];
+    int high = 0, above = 0;
+    select_bin(w.high, need, high, above);
+    const float* x = base + std::int64_t(blockIdx.y) * stride;
+    int lo = 0, hi = 0;
+    slice_bounds(vocab, lo, hi);
+    for (int v = lo + int(threadIdx.x); v < hi; v += kCandidateThreads) {
+        const unsigned key = candidate_key(x[v]);
+        if (int(key >> 8) == high) { atomicAdd(&bins[key & 255u], 1u); }
+    }
+    __syncthreads();
+    if (bins[threadIdx.x] != 0) { atomicAdd(&w.low[threadIdx.x], bins[threadIdx.x]); }
+}
+
+__global__ void __launch_bounds__(kCandidateThreads)
+    candidates_count_kernel(const float* base, std::int64_t stride, int vocab, int need, CandidateRow* rows) {
+    ninfer::pdl::arch_enter_glue();
+    __shared__ int totals[2];
+    CandidateRow& w = rows[blockIdx.y];
+    unsigned threshold = 0;
+    int ties = 0;
+    candidate_threshold(w, need, threshold, ties);
+    if (threadIdx.x < 2) { totals[threadIdx.x] = 0; }
+    __syncthreads();
+    const float* x = base + std::int64_t(blockIdx.y) * stride;
+    int lo = 0, hi = 0;
+    slice_bounds(vocab, lo, hi);
+    int up = 0, equal = 0;
+    for (int v = lo + int(threadIdx.x); v < hi; v += kCandidateThreads) {
+        const unsigned key = candidate_key(x[v]);
+        up += key > threshold ? 1 : 0;
+        equal += key == threshold ? 1 : 0;
+    }
+    atomicAdd(&totals[0], up);
+    atomicAdd(&totals[1], equal);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        w.above[blockIdx.x] = totals[0];
+        w.ties[blockIdx.x]  = totals[1];
+    }
+}
+
+// Each slice writes its elements above the threshold, then its share of the ties (the lowest ids
+// first), in id order, after the slices before it.
+__global__ void __launch_bounds__(kCandidateThreads)
+    candidates_write_kernel(const float* base, std::int64_t stride, int vocab, int need,
+                            CandidateRow* rows, std::int32_t* ids, float* values) {
+    ninfer::pdl::arch_enter_glue();
+    __shared__ int warp_counts[2][kCandidateThreads / 32];
+    CandidateRow& w = rows[blockIdx.y];
+    unsigned threshold = 0;
+    int allowed = 0;
+    candidate_threshold(w, need, threshold, allowed);
+    int above_before = 0, ties_before = 0, above_all = 0;
+    for (int s = 0; s < kCandidateSlices; ++s) {
+        above_all += w.above[s];
+        if (s < int(blockIdx.x)) {
+            above_before += w.above[s];
+            ties_before += w.ties[s];
+        }
+    }
+    const float* x      = base + std::int64_t(blockIdx.y) * stride;
+    std::int32_t* out_i = ids + std::int64_t(blockIdx.y) * need;
+    float* out_v        = values + std::int64_t(blockIdx.y) * need;
+    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+    int lo = 0, hi = 0;
+    slice_bounds(vocab, lo, hi);
+    for (int start = lo; start < hi; start += kCandidateThreads) {
+        const int v        = start + int(threadIdx.x);
+        const float value  = v < hi ? x[v] : 0.0f;
+        const unsigned key = v < hi ? candidate_key(value) : 0u;
+        const bool up  = v < hi && key > threshold;
+        const bool tie = v < hi && key == threshold;
+        const unsigned up_mask  = __ballot_sync(0xFFFFFFFFu, up);
+        const unsigned tie_mask = __ballot_sync(0xFFFFFFFFu, tie);
+        if (lane == 0) {
+            warp_counts[0][warp] = __popc(up_mask);
+            warp_counts[1][warp] = __popc(tie_mask);
+        }
+        __syncthreads();
+        int up_at = above_before, tie_at = ties_before, up_tile = 0, tie_tile = 0;
+        for (int i = 0; i < kCandidateThreads / 32; ++i) {
+            if (i < warp) {
+                up_at += warp_counts[0][i];
+                tie_at += warp_counts[1][i];
+            }
+            up_tile += warp_counts[0][i];
+            tie_tile += warp_counts[1][i];
+        }
+        const unsigned below = (1u << lane) - 1u;
+        up_at += __popc(up_mask & below);
+        tie_at += __popc(tie_mask & below);
+        if (up) {
+            out_i[up_at] = v;
+            out_v[up_at] = value;
+        } else if (tie && tie_at < allowed) {
+            out_i[above_all + tie_at] = v;
+            out_v[above_all + tie_at] = value;
+        }
+        above_before += up_tile;
+        ties_before += tie_tile;
+        __syncthreads();
     }
 }
 
@@ -2493,7 +3284,8 @@ void check_mix(const MixArgs& a) {
 void rms_norm(const float* x, const float* w, int hidden, int tokens, float eps,
               __nv_bfloat16* out, cudaStream_t stream, Q8Rows q, float* f32) {
     if (tokens <= 0) { return; }
-    rms_norm_kernel<<<tokens, row_threads(hidden), 0, stream>>>(x, w, hidden, eps, out, q, f32);
+    ninfer::pdl::launch_arch(tokens, row_threads(hidden), 0, stream, rms_norm_kernel, x, w, hidden,
+                             eps, out, q, f32);
     check_launch("rms_norm");
 }
 
@@ -2511,11 +3303,11 @@ void mix_split_rows(const MixArgs& a, cudaStream_t stream) {
     const dim3 grid(unsigned(row_warps(a.hidden)), unsigned(a.tokens));
     const bool normed = a.out != nullptr || a.out_q.qs != nullptr || a.f32 != nullptr;
     if (a.raw != nullptr || normed) {
-        mix_split_rows_kernel<<<grid, 32, 0, stream>>>(a, false);
+        ninfer::pdl::launch_arch(grid, 32, 0, stream, mix_split_rows_kernel, a, false);
         check_launch("mix_split_rows");
     }
     if (normed) {
-        mix_split_rows_kernel<<<grid, 32, 0, stream>>>(a, true);
+        ninfer::pdl::launch_arch(grid, 32, 0, stream, mix_split_rows_kernel, a, true);
         check_launch("mix_split_rows");
     }
 }
@@ -2527,25 +3319,26 @@ void mix(const MixArgs& args, cudaStream_t stream) {
     row_threads(args.hidden);
     if (args.tokens <= 0 || args.query_count == 0) { return; }
     if (split_mix(args)) {
-        mix_split_terms_kernel<<<dim3(unsigned(row_warps(args.hidden)), unsigned(args.tokens)), 32,
-                                 0, stream>>>(args);
+        ninfer::pdl::launch_arch(dim3(unsigned(row_warps(args.hidden)), unsigned(args.tokens)), 32,
+                                 0, stream, mix_split_terms_kernel, args);
         check_launch("mix_split_terms");
         mix_split_rows(args, stream);
         return;
     }
-    mix_kernel<<<args.tokens, row_threads(args.hidden), 0, stream>>>(args);
+    ninfer::pdl::launch_arch(args.tokens, row_threads(args.hidden), 0, stream, mix_kernel, args);
     check_launch("mix");
 }
 
-void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, cudaStream_t stream,
-              std::int64_t x_stride, std::int64_t out_stride) {
+void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, float* split,
+              cudaStream_t stream, std::int64_t x_stride, std::int64_t out_stride) {
     if (m <= 0 || n <= 0) { return; }
     if (x_stride == 0) { x_stride = k; }
     if (out_stride == 0) { out_stride = m; }
     if (n <= kGemvRows) {
         const auto gemv = [&](auto tokens) {
-            gemv_kernel<decltype(tokens)::value>
-                <<<m, kGemvThreads, 0, stream>>>(w, x, m, k, x_stride, out, out_stride);
+            ninfer::pdl::launch_arch(m, kGemvThreads, 0, stream,
+                                     gemv_kernel<decltype(tokens)::value>, w, x, m, k, x_stride,
+                                     out, out_stride, ninfer::pdl::arch_dependent(stream));
         };
         switch (n) {
         case 1: gemv(std::integral_constant<int, 1>{}); break;
@@ -2560,37 +3353,49 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, c
         check_launch("gemv");
         return;
     }
-    const cublasHandle_t handle = blas_handle();
-    check_blas(cublasSetStream(handle, stream), "set stream");
-    const float one = 1.0f, zero = 0.0f;
-    check_blas(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, w, k, x, int(x_stride),
-                           &zero, out, int(out_stride)),
-               "SGEMM");
+    ops::F32TileBatch b;
+    b.w[0]   = w;
+    b.x[0]   = x;
+    b.out[0] = out;
+    b.count  = 1;
+    ops::f32_tile_gemm(m, n, k, b, x_stride, out_stride, split, stream);
+    check_launch("f32 tile product");
 }
 
-void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, cudaStream_t stream,
-                    std::int64_t x_stride, std::int64_t out_stride) {
+static_assert(kMaxGemvBatch == ops::kF32TileProducts, "one launch for a batch of products");
+
+std::size_t gemm_split_floats(int count, int k) { return ops::f32_tile_split_floats(count, k); }
+
+void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, float* split,
+                    cudaStream_t stream, std::int64_t x_stride, std::int64_t out_stride) {
     if (batch.count < 0 || batch.count > kMaxGemvBatch) {
         throw std::invalid_argument("inkling2 gemm_f32_batch: at most 8 products");
     }
     if (m <= 0 || n <= 0 || batch.count == 0) { return; }
-    if (n > kGemvRows) {
-        for (int e = 0; e < batch.count; ++e) {
-            gemm_f32(m, n, k, batch.w[e], batch.x[e], batch.out[e], stream, x_stride, out_stride);
-        }
-        return;
-    }
     if (x_stride == 0) { x_stride = k; }
     if (out_stride == 0) { out_stride = m; }
+    if (n > kGemvRows) {
+        ops::F32TileBatch b;
+        for (int e = 0; e < batch.count; ++e) {
+            b.w[e]   = batch.w[e];
+            b.x[e]   = batch.x[e];
+            b.out[e] = batch.out[e];
+        }
+        b.count = batch.count;
+        ops::f32_tile_gemm(m, n, k, b, x_stride, out_stride, split, stream);
+        check_launch("f32 tile products");
+        return;
+    }
     const bool short_k = k <= 128 && k % 4 == 0 && x_stride % 4 == 0;
     const auto launch = [&](auto tokens) {
         constexpr int N = decltype(tokens)::value;
         if (short_k) {
-            gemv_short_kernel<N><<<dim3(blocks_for(m, kShortRows), unsigned(batch.count)),
-                                   kGemvThreads, 0, stream>>>(batch, m, k, x_stride, out_stride);
+            ninfer::pdl::launch_arch(dim3(blocks_for(m, kShortRows), unsigned(batch.count)),
+                                     kGemvThreads, 0, stream, gemv_short_kernel<N>, batch, m, k,
+                                     x_stride, out_stride);
         } else {
-            gemv_batch_kernel<N><<<dim3(unsigned(m), unsigned(batch.count)), kGemvThreads, 0,
-                                   stream>>>(batch, k, x_stride, out_stride);
+            ninfer::pdl::launch_arch(dim3(unsigned(m), unsigned(batch.count)), kGemvThreads, 0,
+                                     stream, gemv_batch_kernel<N>, batch, k, x_stride, out_stride);
         }
     };
     switch (n) {
@@ -2608,26 +3413,67 @@ void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, cudaStream_t st
 
 void control_inputs(const ControlInputs& args, cudaStream_t stream) {
     if (args.count <= 0 || args.tokens <= 0) { return; }
-    control_inputs_kernel<<<dim3(args.tokens, args.count), row_threads(args.hidden), 0, stream>>>(args);
+    if (args.tokens <= kControlWarpRows) {
+        ninfer::pdl::launch_arch(dim3(args.tokens, args.count), row_threads(args.hidden), 0, stream,
+                                 control_inputs_row_kernel, args);
+    } else {
+        row_threads(args.hidden);
+        ninfer::pdl::launch_arch(dim3(blocks_for(args.tokens, kControlRowWarps), unsigned(args.count)),
+                                 32 * kControlRowWarps, 0, stream, control_inputs_kernel, args);
+    }
     check_launch("control_inputs");
+}
+
+void control_down(int rank, const GemvBatch& down, const ControlInputs& in, float* split,
+                  cudaStream_t stream) {
+    if (in.count <= 0 || in.tokens <= 0) { return; }
+    if (in.tokens <= kGemvRows || in.scales == nullptr || down.count != in.count) {
+        throw std::invalid_argument("inkling2 control_down: " + std::to_string(in.count) +
+                                    " input(s) of " + std::to_string(in.tokens) + " rows");
+    }
+    ops::F32TileBatch b;
+    ops::F32TileHalves h;
+    for (int i = 0; i < in.count; ++i) {
+        b.w[i]      = down.w[i];
+        b.x[i]      = in.x[i];
+        b.out[i]    = down.out[i];
+        h.second[i] = in.message[i];
+        h.scale[i]  = in.scales + std::int64_t(i) * in.tokens * 2;
+    }
+    b.count = in.count;
+    h.half  = in.hidden;
+    ops::f32_tile_gemm(rank, in.tokens, 2 * in.hidden, b, in.hidden, rank, split, stream, &h);
+    check_launch("control_down");
 }
 
 void control_apply(const ControlApply& args, cudaStream_t stream) {
     if (args.count <= 0 || args.tokens <= 0) { return; }
-    control_apply_kernel<<<dim3(args.tokens, args.count), row_threads(args.hidden), 0, stream>>>(args);
+    ninfer::pdl::launch_arch(dim3(args.tokens, args.count), row_threads(args.hidden), 0, stream,
+                             control_apply_kernel, args);
     check_launch("control_apply");
 }
 
-void query_post(const QueryArgs& args, cudaStream_t stream) {
+void loop_contrast(const LoopContrast& args, cudaStream_t stream) {
     if (args.tokens <= 0) { return; }
-    query_post_kernel<<<dim3(args.tokens, args.heads), kD, 0, stream>>>(args);
-    check_launch("query_post");
+    if (args.count < 0 || args.count > kMaxStates) {
+        throw std::invalid_argument("inkling2 loop_contrast: 0 to 8 core blocks");
+    }
+    ninfer::pdl::launch_arch(dim3(args.tokens, args.count + 1), row_threads(args.hidden), 0, stream,
+                             loop_contrast_kernel, args);
+    check_launch("loop_contrast");
 }
 
-void kv_post(const KvArgs& args, cudaStream_t stream) {
-    if (args.rows.tokens <= 0) { return; }
-    kv_post_kernel<<<dim3(args.rows.tokens, args.kv_heads), kD, 0, stream>>>(args);
-    check_launch("kv_post");
+void attention_inputs(const QueryArgs& q, const KvArgs& kv, cudaStream_t stream) {
+    const int heads    = q.tokens > 0 ? q.heads : 0;
+    const int kv_heads = kv.rows.tokens > 0 ? kv.kv_heads : 0;
+    if (heads > 0 && kv_heads > 0 && q.tokens != kv.rows.tokens) {
+        throw std::invalid_argument("inkling2 attention_inputs: Q and K/V of different rows");
+    }
+    const int tokens = heads > 0 ? q.tokens : kv.rows.tokens;
+    if (heads + kv_heads == 0) { return; }
+    ninfer::pdl::launch_arch(dim3(tokens, heads + kv_heads), kD, 0, stream, attention_inputs_kernel,
+                             q, kv, heads);
+    check_launch("attention_inputs");
 }
 
 std::size_t attention_workspace_floats(int rows, int query_heads, int splits) {
@@ -2650,10 +3496,12 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
         if (args.rows.chunk || t > 8 || (args.splits > 1 && args.partial == nullptr)) {
             throw std::invalid_argument("inkling2 attention: a uniform block of 1..8 decode rows");
         }
-        attention_kernel<8><<<dim3(1, args.kv_heads, args.splits), 256, 0, stream>>>(args);
+        ninfer::pdl::launch_arch(dim3(1, args.kv_heads, args.splits), 256, 0, stream,
+                                 attention_kernel<8>, args);
         check_launch("attention");
         if (args.splits > 1) {
-            attention_combine_kernel<<<dim3(args.query_heads, t, 1), kCombineThreads, 0, stream>>>(args);
+            ninfer::pdl::launch_arch(dim3(args.query_heads, t, 1), kCombineThreads, 0, stream,
+                                     attention_combine_kernel, args);
             check_launch("attention_combine");
         }
         return;
@@ -2665,21 +3513,62 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
                 args.far_stop % kFarKeys != 0) {
                 throw std::invalid_argument("inkling2 attention: a far field is a full visit's");
             }
-            const dim3 grid(blocks_for(t, kFarRows), unsigned(args.kv_heads));
-            switch (group) {
-            case 1: far_attention_kernel<1><<<grid, 64, 0, stream>>>(args); break;
-            case 2: far_attention_kernel<2><<<grid, 128, 0, stream>>>(args); break;
-            case 3: far_attention_kernel<3><<<grid, 192, 0, stream>>>(args); break;
-            default: far_attention_kernel<4><<<grid, 256, 0, stream>>>(args); break;
+            // Two groups of 32 rows a block; on Volta, whose products are emulated, one group a
+            // block where two-group blocks would leave multiprocessors idle (a 256-row scoring
+            // call).
+            int groups = 2;
+#if defined(NINFER_TIER_VOLTA)
+            if (ops::current_device_volta() &&
+                std::int64_t(blocks_for(t, 2 * kFarRows)) * args.kv_heads <
+                    ops::detail::current_device_multiprocessors(80)) {
+                groups = 1;
             }
+#endif
+            const dim3 grid(blocks_for(t, groups * kFarRows), unsigned(args.kv_heads));
+            const unsigned threads = unsigned(64 * group * groups);
+            const auto launch = [&]<int Groups>() {
+                void (*kernel)(AttentionArgs) = group == 1   ? far_attention_kernel<1, Groups>
+                                                : group == 2 ? far_attention_kernel<2, Groups>
+                                                : group == 3 ? far_attention_kernel<3, Groups>
+                                                             : far_attention_kernel<4, Groups>;
+                ninfer::pdl::launch_arch(grid, threads, 0, stream, kernel, args);
+            };
+#if defined(NINFER_TIER_VOLTA)
+            if (groups == 1) {
+                launch.template operator()<1>();
+            } else {
+                launch.template operator()<2>();
+            }
+#else
+            launch.template operator()<2>();
+#endif
             check_launch("far_attention");
         }
         if (!args.near_field) { return; }
+        // The near field on tensor cores for the release's three query heads per KV head; Volta,
+        // and other groups, on the SIMT kernel.
+        bool tensor = group == 3;
+#if defined(NINFER_TIER_VOLTA)
+        tensor = tensor && !ops::current_device_volta();
+#endif
+        if (tensor) {
+            const dim3 grid(blocks_for(t, kFarRows), unsigned(args.kv_heads));
+            if (args.far != nullptr) {
+                ninfer::pdl::launch_arch(grid, 192, 0, stream, near_attention_kernel<3, true>,
+                                         args);
+            } else {
+                ninfer::pdl::launch_arch(grid, 192, 0, stream, near_attention_kernel<3, false>,
+                                         args);
+            }
+            check_launch("near_attention");
+            return;
+        }
         if (args.far != nullptr) {
-            attention_kernel<8, true><<<dim3(blocks_for(t, 8), args.kv_heads, 1), 256, 0, stream>>>(
-                args);
+            ninfer::pdl::launch_arch(dim3(blocks_for(t, 8), args.kv_heads, 1), 256, 0, stream,
+                                     attention_kernel<8, true>, args);
         } else {
-            attention_kernel<8><<<dim3(blocks_for(t, 8), args.kv_heads, 1), 256, 0, stream>>>(args);
+            ninfer::pdl::launch_arch(dim3(blocks_for(t, 8), args.kv_heads, 1), 256, 0, stream,
+                                     attention_kernel<8>, args);
         }
         check_launch("attention");
         return;
@@ -2692,12 +3581,12 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     const int groups = args.row_group == 1 || args.row_groups == 0 ? t : std::min(t, args.row_groups);
 #if defined(NINFER_TIER_VOLTA)
     if (ops::current_device_volta()) {
-        attention_kernel<1><<<dim3(groups, args.kv_heads, args.splits), 128 * args.row_group, 0,
-                              stream>>>(args);
+        ninfer::pdl::launch_arch(dim3(groups, args.kv_heads, args.splits), 128 * args.row_group, 0,
+                                 stream, attention_kernel<1>, args);
         check_launch("attention");
         if (args.splits > 1) {
-            attention_combine_kernel<<<dim3(args.query_heads, t, 1), kCombineThreads, 0, stream>>>(
-                args);
+            ninfer::pdl::launch_arch(dim3(args.query_heads, t, 1), kCombineThreads, 0, stream,
+                                     attention_combine_kernel, args);
             check_launch("attention_combine");
         }
         return;
@@ -2715,9 +3604,11 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     const auto launch = [&](auto codings) {
         constexpr KvCoding K = decltype(codings)::first, V = decltype(codings)::second;
         if (rows_per_octet == 1) {
-            decode_attention_kernel<K, V, 1><<<grid, threads, fold_bytes, stream>>>(args);
+            ninfer::pdl::launch_arch(grid, threads, fold_bytes, stream,
+                                     decode_attention_kernel<K, V, 1>, args);
         } else {
-            decode_attention_kernel<K, V, 2><<<grid, threads, fold_bytes, stream>>>(args);
+            ninfer::pdl::launch_arch(grid, threads, fold_bytes, stream,
+                                     decode_attention_kernel<K, V, 2>, args);
         }
     };
     if (!args.partials || split_count <= 0) {
@@ -2737,9 +3628,27 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     }
     check_launch("attention");
     if (args.splits > 1 && args.combine) {
-        attention_combine_kernel<<<dim3(args.query_heads, t, 1), kCombineThreads, 0, stream>>>(args);
+        ninfer::pdl::launch_arch(dim3(args.query_heads, t, 1), kCombineThreads, 0, stream,
+                                 attention_combine_kernel, args);
         check_launch("attention_combine");
     }
+}
+
+int window_decode_splits(int multiprocessors, int kv_heads, int window) {
+    // 16 splits of 1,024 keys (four tiles each) against 12 (six): one row at most 1.6% faster,
+    // four or eight rows, each row's blocks of their own, 12-32% slower (RTX 3090, 4090, 5090).
+    constexpr int kMostWindowSplits = 12;
+    const int most = std::clamp(window / (kSplitTiles * kTile), 1, kMostWindowSplits);
+    const std::size_t fold_bytes = std::size_t(kOctetWarps - 1) * kMaxGroup * (kD + 2) * sizeof(float);
+    int resident = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &resident, decode_attention_kernel<KvCoding::F16, KvCoding::F16, 1>,
+            32 * kOctetWarps, fold_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        resident = 0;
+    }
+    if (resident <= 0) { return most; }
+    return std::clamp(resident * multiprocessors / std::max(1, kv_heads), 1, most);
 }
 
 void residual(const ResidualArgs& args, cudaStream_t stream) {
@@ -2754,27 +3663,36 @@ void residual(const ResidualArgs& args, cudaStream_t stream) {
     // A short call given the split scratch spreads its rows over one-warp blocks.
     if (args.mix.split != nullptr && args.rows.tokens <= kSplitRows &&
         (args.mix.query_count == 0 || args.mix.tokens == args.rows.tokens)) {
-        residual_split_kernel<<<dim3(unsigned(row_warps(args.hidden)), unsigned(args.rows.tokens)),
-                                32, 0, stream>>>(args);
+        ninfer::pdl::launch_arch(dim3(unsigned(row_warps(args.hidden)), unsigned(args.rows.tokens)),
+                                 32, 0, stream, residual_split_kernel, args);
         check_launch("residual_split");
         if (args.mix.query_count > 0) { mix_split_rows(args.mix, stream); }
         return;
     }
-    residual_kernel<<<args.rows.tokens, threads, 0, stream>>>(args);
+    ninfer::pdl::launch_arch(args.rows.tokens, threads, 0, stream, residual_kernel, args);
     check_launch("residual");
+}
+
+void combine_moe_rows(float* rows, const float* weights, int top_k, int hidden, int tokens,
+                      cudaStream_t stream) {
+    if (tokens <= 0) { return; }
+    ninfer::pdl::launch_arch(tokens, row_threads(hidden), 0, stream, combine_moe_rows_kernel, rows,
+                             weights, top_k, hidden);
+    check_launch("combine_moe_rows");
 }
 
 void keep_products(const ResidualArgs& args, int begin, int end, cudaStream_t stream) {
     if (end <= begin) { return; }
-    keep_products_kernel<<<end - begin, row_threads(args.hidden), 0, stream>>>(args, begin);
+    ninfer::pdl::launch_arch(end - begin, row_threads(args.hidden), 0, stream, keep_products_kernel,
+                             args, begin);
     check_launch("keep_products");
 }
 
 void keep_history(const float* x, std::int64_t stride, int channels, const std::int32_t* positions,
                   int begin, int end, const History& history, int sequence, cudaStream_t stream) {
     if (end <= begin) { return; }
-    keep_history_kernel<<<end - begin, 256, 0, stream>>>(x, stride, channels, positions, begin,
-                                                         history, sequence);
+    ninfer::pdl::launch_arch(end - begin, 256, 0, stream, keep_history_kernel, x, stride, channels,
+                             positions, begin, history, sequence);
     check_launch("keep_history");
 }
 
@@ -2787,11 +3705,12 @@ void route(const RouteArgs& args, cudaStream_t stream) {
         if (args.tokens > kSortedRouteRows || args.experts > kSortedRouteExperts) {
             throw std::invalid_argument("inkling2 route: sorted pairs of at most 8 rows of 128 experts");
         }
-        route_sorted_kernel<<<1, args.tokens * kSortedRouteExperts, 0, stream>>>(args);
+        ninfer::pdl::launch_arch(1, args.tokens * kSortedRouteExperts, 0, stream,
+                                 route_sorted_kernel, args);
         check_launch("route_sorted");
         return;
     }
-    route_kernel<<<args.tokens, kRouteThreads, 0, stream>>>(args);
+    ninfer::pdl::launch_arch(args.tokens, kRouteThreads, 0, stream, route_kernel, args);
     check_launch("route");
 }
 
@@ -2799,64 +3718,75 @@ void situ_rows(const float* gu, std::int64_t stride, int pairs, int width, const
                float gate_cap, float up_cap, __nv_bfloat16* out, cudaStream_t stream) {
     if (width % 32 != 0) { throw std::invalid_argument("inkling2 situ_rows: whole 32-value groups"); }
     if (pairs <= 0) { return; }
-    situ_rows_kernel<<<dim3(pairs, blocks_for(width, kSituThreads)), kSituThreads, 0, stream>>>(
-        gu, stride, width, pair_scale, gate_cap, up_cap, out);
+    ninfer::pdl::launch_arch(dim3(pairs, blocks_for(width, kSituThreads)), kSituThreads, 0, stream,
+                             situ_rows_kernel, gu, stride, width, pair_scale, gate_cap, up_cap,
+                             out);
     check_launch("situ_rows");
 }
 
-void bf16_expert_rows(const void* const* table, int rows, int k, const std::int32_t* bounds,
-                      const std::int32_t* sorted, const std::int32_t* active,
-                      const std::int32_t* active_count, int max_active, const __nv_bfloat16* x,
-                      int x_div, float* out, cudaStream_t stream) {
-    if (rows <= 0 || k <= 0 || k % 8 != 0 || x_div <= 0) {
-        throw std::invalid_argument("inkling2 bf16_expert_rows: rows, k a multiple of 8, x_div");
+void situ_q8(const float* gu, std::int64_t stride, int pairs, int width, const float* pair_scale,
+             float gate_cap, float up_cap, std::int8_t* qs, half2* ds, cudaStream_t stream) {
+    if (width % 32 != 0) { throw std::invalid_argument("inkling2 situ_q8: whole 32-value groups"); }
+    if (pairs <= 0) { return; }
+    ninfer::pdl::launch_arch(dim3(pairs, blocks_for(width, kSituThreads)), kSituThreads, 0, stream,
+                             situ_q8_kernel, gu, stride, width, pair_scale, gate_cap, up_cap, qs,
+                             ds);
+    check_launch("situ_q8");
+}
+
+void situ_matrix(const float* gu, std::int64_t stride, int pairs, int width,
+                 const float* pair_scale, float gate_cap, float up_cap,
+                 const ops::gguf::MoeMatrixActivation& plan, const ops::gguf::MoeRouting& routing,
+                 void* out, cudaStream_t stream) {
+    if (width % 32 != 0 || stride % 4 != 0 || plan.k != width) {
+        throw std::invalid_argument("inkling2 situ_matrix: whole 32-value groups of the plan's K");
     }
-    if (max_active <= 0) { return; }
-    bf16_expert_rows_kernel<<<dim3(blocks_for(rows, kBfRows), unsigned(max_active)), kBfWarps * 32,
-                              0, stream>>>(table, rows, k, bounds, sorted, active, active_count, x,
-                                           x_div, out);
-    check_launch("bf16_expert_rows");
+    if (pairs <= 0) { return; }
+    ops::gguf::quantize_moe_glu_activation(
+        plan, routing, pairs, SituMiddle{gu, stride, width, pair_scale, gate_cap, up_cap}, out,
+        stream);
 }
 
 void bf16_rows_f32(const __nv_bfloat16* table, int k, const std::int32_t* ids, int rows,
                    float* out, std::int64_t out_stride, cudaStream_t stream) {
     if (rows <= 0) { return; }
-    bf16_rows_f32_kernel<<<dim3(unsigned(rows), blocks_for(k, 256)), 256, 0, stream>>>(
-        table, k, ids, out, out_stride);
+    ninfer::pdl::launch_arch(dim3(unsigned(rows), blocks_for(k, 256)), 256, 0, stream,
+                             bf16_rows_f32_kernel, table, k, ids, out, out_stride);
     check_launch("bf16_rows_f32");
 }
 
 void softcap_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, float cap,
                   cudaStream_t stream) {
     if (n <= 0) { return; }
-    softcap_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(in, out, n, cap);
+    ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, softcap_kernel, in, out, n, cap);
     check_launch("softcap");
 }
 
 void softcap_bf16(const float* in, std::int64_t in_stride, __nv_bfloat16* out,
                   std::int64_t out_stride, int width, int rows, float cap, cudaStream_t stream) {
     if (width <= 0 || rows <= 0) { return; }
-    softcap_rows_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
-        in, in_stride, out, out_stride, width, cap);
+    ninfer::pdl::launch_arch(dim3(blocks_for(width, 256), rows), 256, 0, stream,
+                             softcap_rows_kernel, in, in_stride, out, out_stride, width, cap);
     check_launch("softcap rows");
 }
 
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream) {
     if (n <= 0) { return; }
-    f32_to_bf16_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(in, out, n);
+    ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, f32_to_bf16_kernel, in, out, n);
     check_launch("f32_to_bf16");
 }
 
 void place_rows(const __nv_bfloat16* rows, int count, int hidden, float* h, cudaStream_t stream) {
     const std::int64_t n = std::int64_t(count) * hidden;
     if (n <= 0) { return; }
-    place_rows_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(rows, n, h);
+    ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, place_rows_kernel, rows, n, h);
     check_launch("place_rows");
 }
 
 void ring_copy(const RingCopyArgs& a, cudaStream_t stream) {
     if (a.end <= a.begin) { return; }
-    ring_copy_kernel<<<dim3(a.end - a.begin, a.kv_heads, 1), 64, 0, stream>>>(a);
+    ninfer::pdl::launch_arch(dim3(a.end - a.begin, a.kv_heads, 1), 64, 0, stream, ring_copy_kernel,
+                             a);
     check_launch("ring_copy");
 }
 
@@ -2866,13 +3796,15 @@ void spark_mix(const SparkMixArgs& args, cudaStream_t stream) {
         args.context_count + 1 > kMaxSparkMixes || args.slots <= 0) {
         throw std::invalid_argument("inkling2 spark_mix: 1..8 taps and mixes");
     }
-    spark_mix_kernel<<<args.end - args.begin, row_threads(args.hidden), 0, stream>>>(args);
+    ninfer::pdl::launch_arch(args.end - args.begin, row_threads(args.hidden), 0, stream,
+                             spark_mix_kernel, args);
     check_launch("spark_mix");
 }
 
 void spark_rotate(const SparkRotateArgs& args, cudaStream_t stream) {
     if (args.end <= args.begin || args.heads <= 0) { return; }
-    spark_rotate_kernel<<<dim3(args.end - args.begin, args.heads), kD, 0, stream>>>(args);
+    ninfer::pdl::launch_arch(dim3(args.end - args.begin, args.heads), kD, 0, stream,
+                             spark_rotate_kernel, args);
     check_launch("spark_rotate");
 }
 
@@ -2880,50 +3812,74 @@ void add_rows(float* h, const float* y, std::int64_t y_stride, int hidden, int r
               cudaStream_t stream) {
     const std::int64_t n = std::int64_t(rows) * hidden;
     if (n <= 0) { return; }
-    add_rows_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(h, y, y_stride, hidden, n);
+    ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, add_rows_kernel, h, y, y_stride,
+                             hidden, n);
     check_launch("add_rows");
 }
 
 void silu_mul(const float* gu, int width, int rows, __nv_bfloat16* out, cudaStream_t stream) {
     const std::int64_t n = std::int64_t(rows) * width;
     if (n <= 0) { return; }
-    silu_mul_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(gu, width, n, out);
+    ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, silu_mul_kernel, gu, width, n,
+                             out);
     check_launch("silu_mul");
 }
 
-void spark_table(const float* p, int n, __nv_bfloat16* m, float* c, cudaStream_t stream) {
-    const std::int64_t total = std::int64_t(n) * (kSparkRank + 1);
-    if (total <= 0) { return; }
-    spark_table_kernel<<<blocks_for(total, 256), 256, 0, stream>>>(p, n, m, c);
-    check_launch("spark_table");
+std::size_t spark_step_floats() { return std::size_t(3 * kSparkRank) + kSparkCandidates; }
+
+std::size_t spark_candidates_bytes(int rows) {
+    return std::size_t(std::max(rows, 0)) * sizeof(CandidateRow);
 }
 
-void spark_head_inputs(const float* hidden_out, const float* bias, int hidden, int rank, float* out,
-                       cudaStream_t stream) {
-    if (rank != kSparkRank) { throw std::invalid_argument("inkling2 spark: a Markov rank of 256"); }
-    const std::int64_t total = std::int64_t(rank + 1) * hidden;
-    spark_head_inputs_kernel<<<blocks_for(total, 256), 256, 0, stream>>>(hidden_out, bias, hidden,
-                                                                         rank, out);
-    check_launch("spark_head_inputs");
+void spark_candidates(const float* base, std::int64_t stride, int vocab, int rows,
+                      std::int32_t* ids, float* values, void* workspace, cudaStream_t stream) {
+    constexpr int count = kSparkCandidates;
+    if (rows < 1 || vocab < count || stride < vocab || workspace == nullptr) {
+        throw std::invalid_argument("inkling2 spark_candidates: invalid rows, vocabulary or workspace");
+    }
+    auto* w = static_cast<CandidateRow*>(workspace);
+    CUDA_CHECK(cudaMemsetAsync(w, 0, spark_candidates_bytes(rows), stream));
+    const dim3 grid(kCandidateSlices, unsigned(rows));
+    ninfer::pdl::launch_arch(grid, kCandidateThreads, 0, stream, candidates_high_kernel, base, stride,
+                             vocab, w);
+    check_launch("spark_candidates high");
+    ninfer::pdl::launch_arch(grid, kCandidateThreads, 0, stream, candidates_low_kernel, base, stride,
+                             vocab, count, w);
+    check_launch("spark_candidates low");
+    ninfer::pdl::launch_arch(grid, kCandidateThreads, 0, stream, candidates_count_kernel, base,
+                             stride, vocab, count, w);
+    check_launch("spark_candidates count");
+    ninfer::pdl::launch_arch(grid, kCandidateThreads, 0, stream, candidates_write_kernel, base,
+                             stride, vocab, count, w, ids, values);
+    check_launch("spark_candidates write");
 }
 
-std::size_t spark_step_floats(int vocab) {
-    return std::size_t(3 * kSparkRank) + std::size_t(vocab) + 3 * kSparkPartials;
-}
-
-void spark_step(const SparkStepArgs& a, cudaStream_t stream) {
-    if (a.row < 1 || a.vocab <= 0 || a.hidden_size % 4 != 0 || a.cap <= 0.0f) {
+void spark_score(const SparkStepArgs& a, cudaStream_t stream) {
+    if (a.row < 1 || a.hidden_size % 4 != 0 || a.cap <= 0.0f || a.candidate_ids == nullptr ||
+        a.candidate_values == nullptr || (a.scores != nullptr && a.vocab < kSparkCandidates)) {
         throw std::invalid_argument("inkling2 spark_step: invalid step");
     }
     const int k = 2 * kSparkRank + 2 * a.hidden_size;
-    spark_joint_kernel<<<3 * kSparkRank / 8, 256, std::size_t(k) * 4, stream>>>(a);
+    ninfer::pdl::launch_arch(3 * kSparkRank / 8, 256, std::size_t(k) * 4, stream,
+                             spark_joint_kernel, a);
     check_launch("spark_joint");
-    spark_logits_kernel<<<blocks_for(a.vocab, 8), 256, 0, stream>>>(a);
+    if (a.scores != nullptr) {
+        ninfer::pdl::launch_arch(blocks_for(a.vocab, 256), 256, 0, stream, spark_clear_kernel,
+                                 a.scores, a.vocab);
+        check_launch("spark_clear");
+    }
+    ninfer::pdl::launch_arch(kSparkCandidates / 8, 256, 0, stream, spark_logits_kernel, a);
     check_launch("spark_logits");
-    spark_pick_partials_kernel<<<kSparkPartials, 256, 0, stream>>>(a);
+}
+
+void spark_take(const SparkStepArgs& a, cudaStream_t stream) {
+    ninfer::pdl::launch_arch(1, kSparkPickThreads, 0, stream, spark_pick_kernel, a);
     check_launch("spark_pick");
-    spark_pick_final_kernel<<<1, kSparkPartials, 0, stream>>>(a);
-    check_launch("spark_pick_final");
+}
+
+void spark_step(const SparkStepArgs& a, cudaStream_t stream) {
+    spark_score(a, stream);
+    spark_take(a, stream);
 }
 
 namespace {
@@ -2990,8 +3946,8 @@ void cold_fetch(const ColdFetchArgs& args, cudaStream_t stream) {
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,
                std::int64_t n, cudaStream_t stream) {
     if (n <= 0) { return; }
-    add_fixed_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(
-        sums, static_cast<const unsigned long long*>(products), flag, n);
+    ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, add_fixed_kernel, sums,
+                             static_cast<const unsigned long long*>(products), flag, n);
     check_launch("add_fixed");
 }
 

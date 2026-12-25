@@ -952,14 +952,14 @@ void parse_generation_fields(const Json& body, GenerationRequest& request) {
             request.stop_strings.push_back(value.get<std::string>());
         }
     }
+    request.bad_words = parse_bad_words_field(body);
 
     request.sampling.temperature = optional_number(body, "temperature");
     request.sampling.top_p       = optional_number(body, "top_p");
     request.sampling.top_k       = optional_int(body, "top_k");
-    request.post_thinking        = parse_post_thinking(body, 1.0);
-    if (request.sampling.temperature &&
-        (*request.sampling.temperature < 0.0 || *request.sampling.temperature > 1.0)) {
-        bad_request("temperature must be in [0,1]", "temperature");
+    request.post_thinking        = parse_post_thinking(body);
+    if (request.sampling.temperature && *request.sampling.temperature < 0.0) {
+        bad_request("temperature must not be negative", "temperature");
     }
     if (request.sampling.top_p &&
         (*request.sampling.top_p < 0.0 || *request.sampling.top_p > 1.0)) {

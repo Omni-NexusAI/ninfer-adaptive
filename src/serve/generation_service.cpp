@@ -301,21 +301,25 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.max_context              = options.max_context;
     engine_options.kv_capacity              = options.kv_capacity;
     engine_options.max_concurrency          = options.max_concurrency;
+    engine_options.max_concurrency_auto     = options.max_concurrency_auto;
     engine_options.max_pending_requests     = options.max_pending_requests;
     engine_options.pending_timeout_ms       = options.pending_timeout_ms;
     engine_options.prefill_chunk            = options.prefill_chunk;
     engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
     engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
+    engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
     engine_options.fast_prefill_kernel      = options.fast_prefill_kernel;
     engine_options.kv_cache                 = options.kv_cache;
     engine_options.kv_cache_automatic       = options.kv_cache_automatic;
+    engine_options.loop_kv                  = options.loop_kv;
+    engine_options.loop_depth               = options.loop_depth;
     engine_options.enable_vision            = options.enable_vision;
     engine_options.grafts                   = options.grafts;
     options.steering.apply(engine_options);
     options.prompt_routes.apply(engine_options);
     engine_options.vision_residency         = options.vision_residency;
     engine_options.vision_max_merged_tokens = options.vision_max_merged_tokens;
-    engine_options.use_cuda_graph           = options.use_cuda_graph;
+    engine_options.cuda_graph_mode          = options.cuda_graph_mode;
     engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
     engine_options.lm_head_q4               = options.lm_head_q4;
     engine_options.lm_head_q6               = options.lm_head_q6;
@@ -351,6 +355,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.tensor_parallel          = options.tensor_parallel;
     engine_options.tensor_split             = options.tensor_split;
     engine_options.tensor_attention         = options.tensor_attention;
+    engine_options.expert_placement         = options.expert_placement;
     engine_options.tensor_parallel_transport = options.tensor_parallel_transport;
     engine_options.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     engine_options.invariant_attention      = options.invariant_attention;
@@ -362,6 +367,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.kv_home_device             = options.kv_home_device;
     engine_options.draft_window               = options.draft_window;
     engine_options.cold_experts               = options.cold_experts;
+    engine_options.kv_host_tier               = options.kv_host_tier;
     engine_options.expert_cache_bytes         = options.expert_cache_bytes;
     engine_options.hybrid_experts             = options.hybrid_experts;
     engine_options.context_cost.preset_path = options.context_cost_presets;
@@ -401,6 +407,8 @@ GenerationService::GenerationService(
     engine_options.diagnostic_observer   = std::move(diagnostic_observer);
     engine_options.slot_auto_save.listener = std::move(auto_save_listener);
     engine_           = std::make_unique<ninfer::Engine>(std::move(engine_options));
+    // --max-concurrency auto: the count the Engine resolved.
+    options_.max_concurrency = engine_->options().max_concurrency;
     refuse_family_options();
     // A request that says nothing about thinking gets its template's default. Qwen's templates
     // think unless told not to; Gemma 4's chat template keeps thinking off unless enable_thinking
@@ -419,14 +427,15 @@ GenerationService::GenerationService(
 }
 
 void GenerationService::refuse_family_options() const {
-    // Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Flash-Next keep context caches of their own,
-    // with a prefix cache file and session slots but not the hybrid prefix cache. Those options
-    // would start and do nothing.
+    // Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Flash-Next (also dense Qwen4) keep
+    // context caches of their own, with a prefix cache file and session slots but not the hybrid
+    // prefix cache. Those options would start and do nothing.
     const std::string architecture = engine_->load_summary().architecture;
     const bool own_cache =
         architecture == "Gemma4ForCausalLM" || architecture == "FlintForCausalLM" ||
-        architecture == "DeepseekV41ForCausalLM" || architecture == "Inkling2ForCausalLM" ||
-        architecture == "Qwen4ExpForCausalLM";
+        architecture == "DeepseekV41ForCausalLM" || architecture == "HYV4FlashForCausalLM" ||
+        architecture == "Inkling2ForCausalLM" || architecture == "Qwen4ExpForCausalLM" ||
+        architecture == "Qwen4ForCausalLM";
     const bool own_cache_file = own_cache && options_.hybrid_cache_flag == "--prefix-cache-file";
     if (!own_cache && !options_.catalog_cache_flag.empty()) {
         throw std::invalid_argument(options_.hybrid_cache_flag +
@@ -778,14 +787,9 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
         // Inkling 2 opens its thinking blocks itself, whatever the prompt ends with; Flint and
         // Gemma 4 open their reasoning themselves while the template leaves thinking on. Their chat
         // requests keep their thinking budget.
-        const std::string architecture = engine_->load_summary().architecture;
-        const bool model_opens_thinking =
-            !request.raw_prompt &&
-            (architecture == "Inkling2ForCausalLM" ||
-             ((architecture == "FlintForCausalLM" || architecture == "Gemma4ForCausalLM") &&
-              semantics.enable_thinking != false));
-        prepared.enable_thinking = prompt.summary().starts_in_reasoning || model_opens_thinking;
-        if (model_opens_thinking && semantics.enable_thinking == false) {
+        const ninfer::PromptSummary summary = prompt.summary();
+        prepared.enable_thinking = summary.starts_in_reasoning || summary.model_opens_reasoning;
+        if (summary.model_opens_reasoning && semantics.enable_thinking == false) {
             // `enable_thinking: false` or a forced call set the lowest effort, at which Inkling may
             // still open a thinking block: the budget and the loop guard hold for it as well.
             request_options.execution.thinking.budget = request.thinking_budget
@@ -958,6 +962,8 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.completion_tokens   = static_cast<int>(result.generated_token_ids.size());
     outcome.reasoning_tokens    = static_cast<int>(result.reasoning_tokens);
     outcome.thinking            = result.thinking;
+    outcome.bad_words           = result.bad_words;
+    outcome.kv_parks            = result.kv_parks;
     outcome.finish_reason       = result.finish_reason;
     outcome.matched_stop_string = std::move(result.matched_stop_string);
 

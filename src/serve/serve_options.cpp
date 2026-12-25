@@ -1,5 +1,8 @@
 #include "serve/serve_options.h"
+#include "product/hub/hub.h"
 #include "product/kv_resident_options.h"
+#include "product/loop_depth_options.h"
+#include "product/loop_kv_options.h"
 #include "product/option_layers.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
@@ -20,6 +23,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -29,9 +33,11 @@ namespace ninfer::serve {
 namespace {
 
 int parse_nonnegative_int(const char* text, const char* label) {
+    errno            = 0;
     char* end        = nullptr;
     const long value = std::strtol(text, &end, 10);
-    if (end == text || *end != '\0' || value < 0 ||
+    // Where long has 32 bits (Windows), an out-of-range value reads as INT_MAX with ERANGE.
+    if (end == text || *end != '\0' || errno == ERANGE || value < 0 ||
         value > static_cast<long>(std::numeric_limits<int>::max())) {
         throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
     }
@@ -188,7 +194,8 @@ constexpr std::string_view kContextCapacitySettings[] = {
 bool router_option(std::string_view argument) {
     return argument == "--models-dir" || argument == "--models-preset" ||
            argument == "--models-max" || argument == "--sleep-idle-seconds" ||
-           argument == "--unload-idle-seconds";
+           argument == "--unload-idle-seconds" || argument == "--models-switch-seconds" ||
+           argument == "--models-hold-seconds";
 }
 
 ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::string>& arguments,
@@ -200,7 +207,8 @@ std::string serve_usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
            " <model.ninfer> [options]\n"
            "\n"
-           "Serves the OpenAI Responses/Chat Completions and Anthropic Messages APIs.\n"
+           "Serves the OpenAI Responses/Chat Completions and Anthropic Messages APIs.\n" +
+           std::string(product::hub::kArtifactReferenceHelp) +
            "  --help, -h                    show this help and exit\n"
            "  --version                     print the build version and exit\n"
            "  --config FILE                 read options from an INI or flat JSON launch file\n"
@@ -212,7 +220,10 @@ std::string serve_usage_text(const char* argv0) {
            "MODEL & CONTEXT\n"
            "  --max-context N               logical context ceiling of each request (default\n"
            "                                8192)\n"
-           "  --max-concurrency N           requests decoded together, 1..8 (default 1)\n"
+           "  --max-concurrency N|auto      requests decoded together, 1..64 (default 1); at\n"
+           "                                most 8 with --spec and for the families with an\n"
+           "                                Engine core of their own; auto: the most whose\n"
+           "                                states and --max-context KV windows fit\n"
            "  --prefill-chunk N             prefill chunk in tokens, a multiple of 128\n"
            "                                (default 1024; 4096 for native MoE experts\n"
            "                                in host memory or files; 2048 for\n"
@@ -224,8 +235,11 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kIq1mExpertsHelp) +
            "  --decode-rounds-per-prefill N decode rounds after each prefill chunk while\n"
            "                                others generate (0: chunk / 64; 1 alternates)\n"
-           "  --prefill-stall-budget-ms N   cut a prefill step to about N ms while others\n"
-           "                                generate (0: the whole chunk; Qwen3.5 family)\n"
+           "  --prefill-stall-budget-ms N|round\n"
+           "                                cut a prefill step to about N ms, or to about one\n"
+           "                                decode round, while others generate (0: the\n"
+           "                                whole chunk; default round past\n"
+           "                                --max-concurrency 8, else 0; Qwen3.5 family)\n"
            "  --default-max-tokens N        output limit of a request that sets none\n"
            "                                (default: the largest budget that still lets\n"
            "                                every lane be admitted at once, the remaining\n"
@@ -245,14 +259,17 @@ std::string serve_usage_text(const char* argv0) {
            "                                experts)\n"
            "  --tensor-split A,B,...        relative share of each --devices entry (default:\n"
            "                                by each card's measured bandwidth and free memory)\n" +
-           std::string(product::kTensorAttentionHelp) +
+           std::string(product::kTensorAttentionHelp) + std::string(product::kExpertPlacementHelp) +
            std::string(product::kTensorParallelTransportHelp) +
            std::string(product::kTensorParallelPartialsHelp) +
            std::string(product::kInvariantAttentionHelp) +
            "  --expert-residency device|host|disk  MoE experts on GPU (default), in pinned\n"
            "                                host memory, or in artifact files\n"
-           "  --embedding-residency device|host  token embedding on GPU (default) or in\n"
-           "                                mapped pinned host memory, read in place\n"
+           "  --embedding-residency auto|device|host  token embedding on GPU or in mapped\n"
+           "                                pinned host memory, read in place; auto (default):\n"
+           "                                host where the hybrid cache sizes the KV pool from\n"
+           "                                free memory, nothing drafts and the table is\n"
+           "                                untied, on Linux\n"
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma, Flint and DeepSeek-V4.1 allow 0 (layer\n"
            "                                banks only).\n"
@@ -260,6 +277,9 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
+           "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
+           "                                Windows and WSL2, which decode eagerly by default\n"
+           "                                (the Qwen3.8-Flash-Next family keeps its graphs)\n"
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"
@@ -293,7 +313,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8),\n"
            "                                prefill and decode alike\n"
            "  --nvfp4-w4a16                 native-FP4 cards: NVFP4 weights on the A16\n"
-           "                                routes instead of W4A4\n"
+           "                                routes instead of W4A4 (GGUF NVFP4 experts:\n"
+           "                                int8 activations)\n"
            "  --mlp-a8-decode               integer-activation MLP gate_up at decode and\n"
            "                                verify widths\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
@@ -333,6 +354,11 @@ std::string serve_usage_text(const char* argv0) {
            "  --sleep-idle-seconds N        put a model idle for N s to sleep (needs\n"
            "                                --model-suspend); also without a router\n"
            "  --unload-idle-seconds N       unload a model idle for N s\n"
+           "  --models-switch-seconds N     after N s without room, the least recently used\n"
+           "                                busy model takes no new requests and makes way\n"
+           "                                once its own are done (default 30, 0 = never)\n"
+           "  --models-hold-seconds N       a model loaded less than N s ago is not made to\n"
+           "                                make way (default 60)\n"
            "\n"
            "MODEL SUSPEND\n"
            "  --model-suspend               enable POST /v1/models/{id}/suspend and /resume\n"
@@ -351,17 +377,23 @@ std::string serve_usage_text(const char* argv0) {
            "KV CACHE\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
-           "                                checkpoint catalog); auto sizes the pool from\n"
-           "                                free memory\n"
+           "                                checkpoint catalog up to 8 requests, auto past\n"
+           "                                them); auto sizes the pool from free memory\n"
            "  --kv-headroom-mib N           memory --kv-capacity auto leaves free (default\n"
            "                                " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            "); alias --vram-headroom-mib\n"
+           "  --kv-host-mib N|auto          Qwen3.5 family, one device, Linux: extend the KV\n"
+           "                                pool past the device by N MiB of pinned host\n"
+           "                                memory the GPU reads across the bus (default 0,\n"
+           "                                off); auto: enough for every request to reach\n"
+           "                                --max-context, within the host's free memory\n"
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
            "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
            "                                Inkling 2 (its default)\n" +
-           std::string(product::kKvResidentHelp) +
+           std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
+           std::string(product::kLoopDepthHelp) +
            "\n"
            "CONTEXT CACHE\n"
            "  The hybrid prefix cache is the default. Pipeline --devices, --no-prefix-reuse,\n"
@@ -372,7 +404,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --no-prefix-reuse             disable compatible-prefix caching (on by\n"
            "                                default); excludes the options below\n"
            "  --device-state-slots N        checkpoint states on the device beyond the\n"
-           "                                active lanes (default max-concurrency)\n"
+           "                                active lanes (default min(max-concurrency,8))\n"
            "  --host-state-slots N          pinned host checkpoint states (default 8)\n"
            "  --host-kv-mib N               pinned host KV in MiB (default 8192)\n"
            "  --host-cache-mib N            one pinned host RAM ceiling instead of the two\n"
@@ -391,6 +423,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --host-cache-max-mib N        with --host-cache-mib auto: the largest budget\n"
            "  --host-cache-percent N        with --host-cache-mib auto: the largest budget as\n"
            "                                a percentage of the machine's memory\n"
+           "  --host-cache-sharing          every family but Qwen3.5's core: a conversation's\n"
+           "                                later host images take the pages an earlier one\n"
+           "                                saved and copy only the rest (default on;\n"
+           "                                --no-host-cache-sharing keeps whole copies)\n"
            "  --max-private-continuations N private continuation catalog (default 2x\n"
            "                                max-concurrency)\n"
            "  --max-shared-prefixes N       shared stable-prefix catalog (default\n"
@@ -449,7 +485,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                cheapest to rebuild and demoting the costliest\n"
            "  --kv-lease-growth             reserve a 4096-token output window and extend it\n"
            "                                instead of the whole max_tokens budget; an answer\n"
-           "                                the pool cannot extend ends with length\n"
+           "                                the pool cannot extend ends with length (default\n"
+           "                                on past eight requests at once)\n"
            "  --concurrent-prefill          admit waiting requests to free lanes while other\n"
            "                                requests prefill\n"
            "  --disk-kv-path DIR            disk tier: evicted continuations write their KV\n"
@@ -475,9 +512,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --use-original-prefix-caching the checkpoint catalog instead of the hybrid\n"
            "                                prefix cache\n"
            "  --device-snapshot-slots N     hybrid: device state snapshot slots (default\n"
-           "                                concurrency + 2, lowered as far as one when the\n"
-           "                                KV capacity would not fit beside them; a given\n"
-           "                                count is kept)\n"
+           "                                min(concurrency,8) + 2, lowered as far as one\n"
+           "                                when the KV capacity would not fit beside them;\n"
+           "                                a given count is kept)\n"
            "  --cache-taps-per-request N    hybrid: new prefill snapshots per request\n"
            "                                (default 8; 2 without a Host tier)\n"
            "  --cache-tap-ladder N          hybrid: ladder base in tokens for history\n"
@@ -505,18 +542,23 @@ std::string serve_usage_text(const char* argv0) {
            "                                request at a time whose artifact has its\n"
            "                                drafter, else none; dspark: the release's\n"
            "                                DSpark drafter\n"
-           "                                (DeepSeek-V4.1, Inkling 2);\n"
+           "                                (DeepSeek-V4.1, Inkling 2); dflash2 on Inkling 2:\n"
+           "                                incoai's DFlash2 drafter; dflash and dspark on\n"
+           "                                the Gemma 4 31B: the artifact's DFlash or DSpark\n"
+           "                                drafter;\n"
            "                                dspine: the DSpine drafter --draft-model names)\n"
            "  --draft-model PATH            dspine: the DSpine drafter artifact, trained for\n"
            "                                this model\n"
            "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
+           "                                Inkling 2 dflash2: 1..7, 7 the default;\n"
            "                                dspark: up to its block of 5, the default, 7 for\n"
-           "                                Inkling 2; dspine:\n"
-           "                                up to its block less one, 7 for Gemma 4, Flint\n"
-           "                                and DeepSeek-V4.1)\n"
+           "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
+           "                                dspine: up to its block less one, 7 for Gemma 4,\n"
+           "                                Flint and DeepSeek-V4.1)\n"
            "  --draft-min-p P               confidence floor 0..1 of Flash-Next MTP, DFlash2\n"
            "                                or DSpine, of DSpine on Gemma 4, Flint or\n"
-           "                                DeepSeek-V4.1 and of DSpark on Inkling 2: a round\n"
+           "                                DeepSeek-V4.1, of DSpark on Gemma 4 and of\n"
+           "                                DSpark or DFlash2 on Inkling 2: a round\n"
            "                                ends after its first draft at or below P\n"
            "                                (default 0 with --spec, 0.5 when\n"
            "                                the engine chooses MTP or Inkling 2's DSpark,\n"
@@ -536,13 +578,14 @@ std::string serve_usage_text(const char* argv0) {
            "                                and round cost favor; greedy output is unchanged;\n"
            "                                with DFlash, DFlash2 or DSpine (Qwen3.5-core\n"
            "                                models) a round drafts and verifies\n"
-           "                                --draft-tokens or half of them; with DSpark on\n"
-           "                                Inkling 2 a lone request's round takes\n"
+           "                                --draft-tokens or half of them; with DSpark or\n"
+           "                                DFlash2 on Inkling 2 a lone request's round takes\n"
            "                                1..--draft-tokens drafts\n"
-           "  --mtp-attention-window N      the MTP draft head attends to its first 64 keys\n"
+           "  --mtp-attention-window auto|N the MTP draft head attends to its first 64 keys\n"
            "                                and the newest N before its query, not the\n"
-           "                                whole history; verification is unchanged\n"
-           "                                (default 0: whole history)\n"
+           "                                whole history; verification is unchanged; 0\n"
+           "                                reads the whole history (default auto: Qwen3.5-\n"
+           "                                core models the newest 4096 from position 32768)\n"
            "  --ngram-draft-tokens N        copy up to N tokens (1..63) per round from\n"
            "                                earlier prompt, tool-result or output text,\n"
            "                                verified alongside --spec; on with 15 whenever\n"
@@ -556,11 +599,16 @@ std::string serve_usage_text(const char* argv0) {
            "  --ngram-session-mib N         per-session share of that archive (default 128)\n"
            "  --ngram-native-sessions       also recognize the session identities Kilo,\n"
            "                                Codex and Claude send\n"
-           "  --lookup-ngram N              context-lookup drafting alongside --spec (Flint,\n"
-           "                                which has no drafter, and DeepSeek-V4.1 without\n"
-           "                                it): the last N tokens are matched against the\n"
-           "                                sequence so far and what followed is proposed\n"
-           "                                (default 0: off)\n"
+           "  --lookup-ngram N              context-lookup drafting: the last N tokens are\n"
+           "                                matched against the sequence so far and what\n"
+           "                                followed is proposed, alone (Flint, Hy4-Flash,\n"
+           "                                DeepSeek-V4.1, Inkling 2) or where the drafter's\n"
+           "                                proposal would be (default 0: off; without\n"
+           "                                --spec 8 on Flint and beside Qwen4-35B-A3B's MTP)\n"
+           "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
+           "                                from --draft-tokens: 1..15, 1..7 where a family\n"
+           "                                verifies at most 7 (default 7; 3 on Inkling 2,\n"
+           "                                DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "VISION (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
@@ -579,31 +627,33 @@ std::string serve_usage_text(const char* argv0) {
            "  --media-urls SIZE             fetch the HTTP(S) image and video URLs of\n"
            "                                requests, each up to SIZE (512K, 20M; at most\n"
            "                                256M); default 0 refuses every URL\n"
-           "  --media-live-mib N            all live prepared media payloads (default 2048)\n"
+           "  --media-live-mib N            all live prepared media payloads, and so one\n"
+           "                                request's (default 2048)\n"
            "  --media-preprocess-threads N  media preprocessing workers (default 0: auto, at\n"
            "                                most 16)\n"
            "\n"
            "SAMPLING & THINKING\n"
-           "  --temperature F               0..2\n"
+           "  --temperature F               0 or more\n"
            "  --top-p F                     0..1\n"
-           "  --top-k N                     0..20\n"
+           "  --top-k N                     0..64\n"
            "  --min-p F                     0..1\n"
-           "  --presence-penalty F          -2..2\n"
-           "  --frequency-penalty F         -2..2\n"
+           "  --presence-penalty F          any finite value\n"
+           "  --frequency-penalty F         any finite value\n"
            "  --seed N                      seed of a request that sets none (default: fresh\n"
            "                                per request)\n"
            "  --greedy                      force temperature 0 (exact argmax)\n"
            "  --gumbel-sampling             draw sampled tokens by Gumbel-max over keyed\n"
-           "                                noise, and MTP-style drafts as the drafter's\n"
-           "                                draws under the same noise: other tokens than\n"
-           "                                the default draw for the same seed (default off)\n"
+           "                                noise, and MTP-style and DSpark drafts as the\n"
+           "                                drafter's draws under the same noise: other\n"
+           "                                tokens than the default draw for the same seed\n"
+           "                                (default off)\n"
            "  --post-thinking               sample a thinking request's answer with the\n"
            "                                post-thinking preset (temperature 0.2) from the\n"
            "                                token after its reasoning closes (default off;\n"
            "                                a request opts in with a post_thinking object)\n"
-           "  --post-thinking-temperature F 0..2; implies --post-thinking\n"
+           "  --post-thinking-temperature F 0 or more; implies --post-thinking\n"
            "  --post-thinking-top-p F       0..1; implies --post-thinking\n"
-           "  --post-thinking-top-k N       0..20; implies --post-thinking\n"
+           "  --post-thinking-top-k N       0..64; implies --post-thinking\n"
            "  --post-thinking-sampler temp=F,top_p=F,top_k=N[,min_p=F,presence=F,frequency=F]\n"
            "                                the same fields in one flag\n"
            "  --no-thinking                 disable thinking by default\n"
@@ -620,7 +670,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                thinking repeats whole passages; stop ends the\n"
            "                                reply as length, conclude closes the thinking\n"
            "                                and lets the model answer (default off)\n"
-           "  --default-reasoning-effort E  none, minimal, low, medium, high, xhigh or max\n"
+           "  --default-reasoning-effort E  none, off, minimal, low, medium, high, xhigh or max\n"
            "                                for requests that set no effort and keep\n"
            "                                thinking on\n"
            "\n"
@@ -644,6 +694,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --unconstrained-response-format\n"
            "                                without --structured-output, generate such a\n"
            "                                request unconstrained instead of refusing it\n"
+           "  --no-structured-output-instruction\n"
+           "                                keep a constrained request's messages as sent,\n"
+           "                                without the format instruction; the grammar\n"
+           "                                alone enforces the format\n"
            "  --assistant-prefill           continue a Chat Completions request's trailing\n"
            "                                assistant message in place, as /v1/messages\n"
            "                                does; needs thinking disabled\n"
@@ -665,20 +719,23 @@ std::string serve_usage_text(const char* argv0) {
            "                                none)\n"
            "  --admin-token KEY             the admin credential; enables the admin routes, of\n"
            "                                which POST /shutdown, the HTTP form of the Ctrl+Break\n"
-           "                                graceful stop, is the first; the request must carry it\n"
+           "                                graceful stop, is the first; the request must carry "
+           "it\n"
            "                                as a bearer or x-api-key (default: off)\n"
            "  --cors                        send permissive CORS headers for browser clients\n"
            "  --no-webui                    do not serve a WebUI built in with\n"
            "                                NINFER_WEBUI_DIR on GET /\n"
-           "  --webui-mcp-proxy             relay the WebUI's MCP traffic at /cors-proxy;\n"
-           "                                http targets only and reaches any host, so only\n"
-           "                                on a trusted bind\n"
+           "  --webui-mcp-proxy             relay the WebUI's MCP traffic at /cors-proxy to\n"
+           "                                http and https targets; it reaches any host, so\n"
+           "                                only on a trusted bind\n"
            "  --ui-config-file PATH         JSON object of WebUI settings that /props reports\n"
            "                                as ui_settings, the WebUI's defaults (MCP servers\n"
            "                                among them)\n"
            "  --max-request-mib N           request body limit, enforced before parsing\n"
            "                                (default 384)\n"
-           "  --max-pending-requests N      requests waiting for admission (default 16)\n"
+           "  --max-pending-requests N      requests waiting for admission (default\n"
+           "                                max(16, max-concurrency)); 0 refuses a request past\n"
+           "                                max-concurrency at once\n"
            "  --pending-timeout-ms N        preparation-plus-admission wait (default 600000)\n"
            "  --recover-invariant-failures  on a broken internal invariant, fail the active\n"
            "                                requests and keep serving the queue instead of\n"
@@ -704,9 +761,9 @@ std::string serve_usage_text(const char* argv0) {
            "NOTES\n"
            "  Sampler defaults come from the loaded model and the resolved thinking mode;\n"
            "  server flags and request fields override individual values.\n"
-           "  context cache defaults: device-state=max-concurrency, private=2x concurrency,\n"
-           "  shared=max(max-concurrency,7), anchors=2 (4 with --auto-long-anchors),\n"
-           "  Host state=8 slots, Host KV=8192 MiB.\n";
+           "  context cache defaults: device-state=min(max-concurrency,8), private=2x\n"
+           "  concurrency, shared=max(max-concurrency,7), anchors=2 (4 with\n"
+           "  --auto-long-anchors), Host state=8 slots, Host KV=8192 MiB.\n";
 }
 
 // "1,2,3" selects the ordered devices the model's pipeline stages run on; the first also holds the
@@ -853,14 +910,33 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             kv_headroom_mib = static_cast<std::size_t>(mib);
             continue;
         }
+        if (arg == "--kv-host-mib") {
+            const std::string value = require_value("--kv-host-mib");
+            if (value == "auto") {
+                options.kv_host_tier = KvHostTier{.bytes = 0, .automatic = true};
+                continue;
+            }
+            const std::uint64_t mib = parse_u64(value.c_str(), "kv-host-mib");
+            if (mib > std::numeric_limits<std::size_t>::max() / (1ULL << 20)) {
+                throw std::invalid_argument("--kv-host-mib is out of range");
+            }
+            options.kv_host_tier = KvHostTier{.bytes = static_cast<std::size_t>(mib << 20)};
+            continue;
+        }
         if (arg == "--max-concurrency") {
-            options.max_concurrency = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--max-concurrency"), "max-concurrency"));
+            const std::string value = require_value("--max-concurrency");
+            options.max_concurrency_auto = value == "auto";
+            options.max_concurrency =
+                options.max_concurrency_auto
+                    ? kMaximumConcurrency
+                    : static_cast<std::uint32_t>(
+                          parse_nonnegative_int(value.c_str(), "max-concurrency"));
             continue;
         }
         if (arg == "--max-pending-requests") {
             options.max_pending_requests = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--max-pending-requests"), "max-pending-requests"));
+            options.max_pending_requests_given = true;
             continue;
         }
         if (arg == "--pending-timeout-ms") {
@@ -882,11 +958,18 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--prefill-stall-budget-ms") {
-            options.prefill_stall_budget_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
-                require_value("--prefill-stall-budget-ms"), "prefill-stall-budget-ms"));
-            if (options.prefill_stall_budget_ms > 60000) {
-                throw std::invalid_argument("--prefill-stall-budget-ms must be in [0,60000]");
+            const std::string value = require_value("--prefill-stall-budget-ms");
+            if (value == "round") {
+                options.prefill_stall_budget_ms    = 0;
+                options.prefill_stall_round_budget = true;
+                continue;
             }
+            options.prefill_stall_budget_ms = static_cast<std::uint32_t>(
+                parse_nonnegative_int(value.c_str(), "prefill-stall-budget-ms"));
+            if (options.prefill_stall_budget_ms > 60000) {
+                throw std::invalid_argument("--prefill-stall-budget-ms must be in [0,60000] or round");
+            }
+            options.prefill_stall_round_budget = false;
             continue;
         }
         if (product::switch_option(arg, "fast-prefill-kernel",
@@ -1094,6 +1177,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 throw std::invalid_argument("--host-cache-percent must be in [1,100]");
             }
             options.context_cache.host_cache_percent = static_cast<std::uint32_t>(percent);
+            continue;
+        }
+        if (product::switch_option(arg, "host-cache-sharing", [&](bool on) {
+                options.context_cache.host_cache_sharing = on;
+            })) {
             continue;
         }
         if (arg == "--disk-kv-path") {
@@ -1334,6 +1422,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                             [&] { return require_value(arg.c_str()); })) {
             continue;
         }
+        if (product::parse_loop_kv_option(arg, options.loop_kv,
+                                           [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
+        if (product::parse_loop_depth_option(arg, options.loop_depth,
+                                             [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
         if (arg == "--stage-layers") {
             options.stage_layers = parse_stage_layers(require_value("--stage-layers"));
             continue;
@@ -1343,6 +1439,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--tensor-split") {
             options.tensor_split = product::parse_tensor_split(require_value("--tensor-split"));
+            continue;
+        }
+        if (arg == "--expert-placement") {
+            options.expert_placement =
+                product::parse_expert_placement(require_value("--expert-placement"));
             continue;
         }
         if (arg == "--tensor-attention") {
@@ -1440,8 +1541,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             const std::string value = require_value("--default-reasoning-effort");
             const auto effort       = parse_requested_reasoning_effort(value);
             if (!effort) {
-                throw std::invalid_argument("--default-reasoning-effort must be none, minimal, low, "
-                                            "medium, high, xhigh, or max");
+                throw std::invalid_argument("--default-reasoning-effort must be none, off, "
+                                            "minimal, low, medium, high, xhigh, or max");
             }
             options.default_reasoning_effort = *effort;
             continue;
@@ -1503,7 +1604,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             vision_max_merged_explicit       = true;
             continue;
         }
-        if (product::switch_option(arg, "cuda-graph", [&](bool on) { options.use_cuda_graph = on; })) {
+        if (product::switch_option(arg, "cuda-graph", [&](bool on) {
+                options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;
+            })) {
             continue;
         }
         if (arg == "--gpu-clock-floor") {
@@ -1574,9 +1677,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--mtp-attention-window") {
+            const char* text = require_value("--mtp-attention-window");
             options.speculative.mtp_attention_window =
-                static_cast<std::uint32_t>(parse_nonnegative_int(
-                    require_value("--mtp-attention-window"), "mtp-attention-window"));
+                std::string_view(text) == "auto" ? std::nullopt
+                               : std::optional(static_cast<std::uint32_t>(
+                                     parse_nonnegative_int(text, "mtp-attention-window")));
             continue;
         }
         if (product::switch_option(arg, "lm-head-q4", [&](bool on) { options.lm_head_q4 = on; })) {
@@ -1587,12 +1692,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--embedding-residency") {
             const std::string residency = require_value("--embedding-residency");
-            if (residency == "device") {
+            if (residency == "auto") {
+                options.embedding_residency = EmbeddingResidency::Auto;
+            } else if (residency == "device") {
                 options.embedding_residency = EmbeddingResidency::Device;
             } else if (residency == "host") {
                 options.embedding_residency = EmbeddingResidency::Host;
             } else {
-                throw std::invalid_argument("--embedding-residency must be device or host");
+                throw std::invalid_argument("--embedding-residency must be auto, device or host");
             }
             continue;
         }
@@ -1659,6 +1766,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 require_value("--unload-idle-seconds"), "unload-idle-seconds"));
             continue;
         }
+        if (arg == "--models-switch-seconds") {
+            options.models_switch_seconds = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--models-switch-seconds"), "models-switch-seconds"));
+            continue;
+        }
+        if (arg == "--models-hold-seconds") {
+            options.models_hold_seconds = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--models-hold-seconds"), "models-hold-seconds"));
+            continue;
+        }
         if (arg == "--suspend-snapshot") {
             const std::string value = require_value("--suspend-snapshot");
             if (value == "pageable") {
@@ -1699,6 +1816,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--lookup-ngram") {
             options.speculative.lookup_ngram = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--lookup-ngram"), "lookup-ngram"));
+            continue;
+        }
+        if (arg == "--lookup-draft-tokens") {
+            options.speculative.lookup_draft_tokens = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--lookup-draft-tokens"), "lookup-draft-tokens"));
             continue;
         }
         if (product::switch_option(arg, "prefill-cublas", [&](bool on) { options.prefill_cublas = on; })) {
@@ -1765,6 +1887,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "unconstrained-response-format", [&](bool on) { options.unconstrained_response_format = on; })) {
             continue;
         }
+        if (product::switch_option(arg, "structured-output-instruction", [&](bool on) { options.structured_output_instruction = on; })) {
+            continue;
+        }
         if (product::switch_option(arg, "assistant-prefill", [&](bool on) { options.assistant_prefill = on; })) {
             continue;
         }
@@ -1773,7 +1898,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--temperature") {
             options.sampling_overrides.temperature =
-                parse_float_in(require_value("--temperature"), "temperature", 0.0f, 2.0f);
+                parse_float_in(require_value("--temperature"), "temperature", 0.0f,
+                               std::numeric_limits<float>::max());
             continue;
         }
         if (arg == "--top-p") {
@@ -1783,7 +1909,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--top-k") {
             const int top_k = parse_nonnegative_int(require_value("--top-k"), "top-k");
-            if (top_k > 20) { throw std::invalid_argument("top-k must be in [0,20]"); }
+            if (top_k > kSamplingTopKCap) {
+                throw std::invalid_argument("top-k must be in [0," +
+                                            std::to_string(kSamplingTopKCap) + "]");
+            }
             options.sampling_overrides.top_k = top_k;
             continue;
         }
@@ -1794,12 +1923,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--presence-penalty") {
             options.sampling_overrides.presence_penalty = parse_float_in(
-                require_value("--presence-penalty"), "presence-penalty", -2.0f, 2.0f);
+                require_value("--presence-penalty"), "presence-penalty",
+                -std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
             continue;
         }
         if (arg == "--frequency-penalty") {
             options.sampling_overrides.frequency_penalty = parse_float_in(
-                require_value("--frequency-penalty"), "frequency-penalty", -2.0f, 2.0f);
+                require_value("--frequency-penalty"), "frequency-penalty",
+                -std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
             continue;
         }
         if (arg == "--seed") {
@@ -1878,8 +2009,12 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     }
     if (!kv_capacity_explicit) {
         // The hybrid cache turns every Device page no active request holds into block cache, so
-        // it sizes the KV pool to free VRAM unless a capacity is given.
-        options.kv_capacity = options.context_cache.mode == ContextCacheMode::Hybrid
+        // it sizes the KV pool to free VRAM unless a capacity is given. The checkpoint catalog
+        // shares one --max-context window among up to eight requests; past eight that window
+        // holds too few pages to give each request one (2048 tokens are 32 pages of 64), so the
+        // pool takes free VRAM too, up to a window per request.
+        options.kv_capacity = options.context_cache.mode == ContextCacheMode::Hybrid ||
+                                      options.max_concurrency > kMaximumSpeculativeRows
                                   ? KvCapacityPolicy::automatic()
                                   : KvCapacityPolicy::explicit_capacity(options.max_context);
     }
@@ -1955,6 +2090,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 std::move(settings),
                 "--no-prefix-reuse cannot be combined with context-cache capacity options");
         }
+        if (options.context_cache.host_cache_sharing.value_or(false)) {
+            throw product::OptionConflict(
+                {"prefix-reuse", "host-cache-sharing"},
+                "--no-prefix-reuse cannot be combined with --host-cache-sharing");
+        }
         if (options.auto_prefix_grid) {
             throw product::OptionConflict(
                 {"prefix-reuse", "auto-prefix-grid"},
@@ -2000,6 +2140,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     product::check_tensor_split(options.tensor_split, options.devices.size(),
                                 options.tensor_parallel);
     product::check_tensor_attention(options.tensor_attention, options.tensor_parallel);
+    product::check_expert_placement(options.expert_placement, options.tensor_parallel);
     product::check_tensor_parallel_transport(options.tensor_parallel_transport,
                                              options.tensor_parallel);
     product::check_tensor_parallel_partials(options.tensor_parallel_prompt_partials,
@@ -2047,10 +2188,25 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                       "--kv-capacity must be at least --max-context");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("--max-concurrency must be in [1,8]");
+        throw std::invalid_argument("--max-concurrency must be in [1," +
+                                    std::to_string(kMaximumConcurrency) + "] or auto");
     }
-    if (options.max_pending_requests == 0) {
-        throw std::invalid_argument("--max-pending-requests must be positive");
+    // MTP drafts while at most kMaximumSpeculativeRows requests decode and runs ordinary rounds
+    // past that; a block drafter's slots serve at most that many requests.
+    if (options.speculative.backend != SpeculativeBackend::None &&
+        options.speculative.backend != SpeculativeBackend::Mtp) {
+        if (options.max_concurrency_auto) {
+            options.max_concurrency = std::min(options.max_concurrency, kMaximumSpeculativeRows);
+        } else if (options.max_concurrency > kMaximumSpeculativeRows) {
+            throw product::OptionConflict(
+                {"spec", "max-concurrency"},
+                "a block drafter runs at most " + std::to_string(kMaximumSpeculativeRows) +
+                    " requests at once. Use --max-concurrency " +
+                    std::to_string(kMaximumSpeculativeRows) + " or less, --spec mtp or --spec none");
+        }
+    }
+    if (!options.max_pending_requests_given) {
+        options.max_pending_requests = std::max(16U, options.max_concurrency);
     }
     if (options.pending_timeout_ms == 0) {
         throw std::invalid_argument("--pending-timeout-ms must be positive");
@@ -2086,7 +2242,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw product::OptionConflict({"default-reasoning-effort", "thinking"},
                                       "--default-reasoning-effort conflicts with --no-thinking");
     }
-    if (options.cuda_graph_allowance_mib != 0 && !options.use_cuda_graph) {
+    if (options.cuda_graph_allowance_mib != 0 && options.cuda_graph_mode == CudaGraphMode::Off) {
         throw product::OptionConflict(
             {"cuda-graph-allowance-mib", "cuda-graph"},
             "--cuda-graph-allowance-mib requires CUDA graphs (omit --no-cuda-graph)");

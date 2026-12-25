@@ -255,7 +255,8 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
     return failures;
 }
 
-int selection_case(int tokens, int capacity, int first, bool ties = false, const Yarn& yarn = {}) {
+int selection_case(int tokens, int capacity, int first, bool ties = false, const Yarn& yarn = {},
+                   int workspace_tokens = 0, std::size_t key_bytes = 0) {
     Sequence seq{tokens, std::vector<float>(std::size_t(tokens) * kProjection),
                  std::vector<float>(kDim), std::vector<float>(kDim)};
     fill_uniform(seq.projection, 9100 + tokens, -2.0f, 2.0f);
@@ -284,14 +285,15 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     Tensor selected(d_selected.data(), DType::I32, {kTop, tokens});
     Tensor counts(d_counts.data(), DType::I32, {tokens});
     const ops::QsaIndexerWeights weights{&norm, nullptr};
-    WorkspaceArena workspace(ops::qsa_indexer_select_workspace_bytes(tokens, capacity));
+    WorkspaceArena workspace(ops::qsa_indexer_select_workspace_bytes(
+        workspace_tokens > 0 ? workspace_tokens : tokens, capacity, key_bytes));
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     int failures = 0;
     {
         const auto step = [&] {
             ops::qsa_indexer_select(projection, positions, weights, kEps, yarn.op(), pool, workspace,
-                                   selected, counts, stream);
+                                   selected, counts, stream, key_bytes);
         };
         cudaGraphExec_t graph = nullptr;
         for (int replay = 0; replay < 2; ++replay) {
@@ -355,6 +357,103 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     return failures;
 }
 
+// Rounds of a verification: qsa_indexer_pool over a round's columns leaves the tail, and
+// qsa_indexer_advance moves the tails of 35 indexers (two launches) over the columns the round
+// keeps, as a host count or a device word. The pooled keys of the blocks kept columns complete
+// against the oracle; the tails exactly, the raw keys of the incomplete block.
+int verification_case() {
+    Sequence seq{120, std::vector<float>(std::size_t(120) * kProjection), std::vector<float>(kDim),
+                 std::vector<float>(kDim)};
+    fill_uniform(seq.projection, 9301, -2.0f, 2.0f);
+    fill_uniform(seq.query_norm, 9302, -0.5f, 0.5f);
+    fill_uniform(seq.key_norm, 9303, -0.5f, 0.5f);
+    for (auto* v : {&seq.projection, &seq.query_norm, &seq.key_norm}) round_to_bf16(*v);
+    constexpr int kIndexers = 35, kTail = 3 * kDim;
+    const int capacity = seq.length / 4;
+    GuardedDeviceBuffer d_projection(seq.projection.size() * 2), d_kn(kDim * 2),
+        d_pooled(std::size_t(capacity) * kDim * 4), d_tails(std::size_t(kIndexers) * kTail * 4),
+        d_next(std::size_t(kTail) * 4), d_first(4), d_after(4), d_kept(4);
+    const auto bits = encode_bf16(seq.projection), kn = encode_bf16(seq.key_norm);
+    d_projection.copy_from_host(bits.data(), d_projection.bytes());
+    d_kn.copy_from_host(kn.data(), d_kn.bytes());
+    CUDA_CHECK(cudaMemset(d_pooled.data(), 0, d_pooled.bytes()));
+    CUDA_CHECK(cudaMemset(d_tails.data(), 0, d_tails.bytes()));
+    CUDA_CHECK(cudaMemset(d_next.data(), 0, d_next.bytes()));
+    Tensor key_norm(d_kn.data(), DType::BF16, {kDim});
+    Tensor pooled(d_pooled.data(), DType::FP32, {kDim, capacity});
+    const Tensor tail(d_tails.data(), DType::FP32, {kDim, 3});
+    const Tensor first(d_first.data(), DType::I32, {1}), kept(d_kept.data(), DType::I32, {1});
+    const Tensor after(d_after.data(), DType::I32, {1}); // one past the first position
+    const ops::QsaIndexerWeights weights{nullptr, &key_norm, true};
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    int failures = 0, begin = 0, round = 0;
+    for (const auto& [width, keep] : std::vector<std::pair<int, int>>{{3, 2},
+                                                                      {2, 2},
+                                                                      {8, 5},
+                                                                      {4, 1},
+                                                                      {1, 1},
+                                                                      {9, 9},
+                                                                      {3, 3},
+                                                                      {3, 1},
+                                                                      {3, 2},
+                                                                      {17, 11},
+                                                                      {2, 1}}) {
+        auto* columns =
+            static_cast<std::uint16_t*>(d_projection.data()) + std::size_t(begin) * kProjection;
+        const Tensor projection(columns, DType::BF16, {kProjection, width});
+        const int past = begin + 1;
+        d_first.copy_from_host(&begin, 4);
+        d_after.copy_from_host(&past, 4);
+        d_kept.copy_from_host(&keep, 4);
+        ops::qsa_indexer_pool(projection, first, weights, kEps, {}, tail, pooled, stream);
+        // Every indexer advances in place; the last one's tail goes to a buffer of its own too.
+        std::vector<ops::QsaTailAdvance> list;
+        for (int i = 0; i < kIndexers; ++i) {
+            float* at = static_cast<float*>(d_tails.data()) + std::size_t(i) * kTail;
+            list.push_back({columns, at,
+                            i + 1 < kIndexers ? at : static_cast<float*>(d_next.data()),
+                            round % 3 == 2 ? -1 : 0});
+        }
+        const bool word = round % 2 == 1;
+        ops::qsa_indexer_advance(list, round % 3 == 2 ? after : first, word ? width : keep,
+                                 word ? &kept : nullptr, stream);
+        ++round;
+        CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(list.back().from), d_next.data(),
+                                   d_next.bytes(), cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        begin += keep;
+        const auto tails = from_device<float>(d_tails.data(), std::size_t(kIndexers) * kTail);
+        for (int i = 0; i < kIndexers; ++i) {
+            for (int p = begin / 4 * 4; p < begin; ++p) {
+                const float* got = tails.data() + std::size_t(i) * kTail + (p % 4) * kDim;
+                const float* raw =
+                    seq.projection.data() + std::size_t(p) * kProjection + kHeads * kDim;
+                if (!std::equal(raw, raw + kDim, got)) {
+                    std::cerr << "qsa advance: indexer " << i << " position " << p << '\n';
+                    ++failures;
+                }
+            }
+        }
+    }
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    const int complete = begin / 4;
+    const auto got     = from_device<float>(d_pooled.data(), std::size_t(complete) * kDim);
+    std::vector<double> expected;
+    for (int b = 0; b < complete; ++b) {
+        const auto row = pooled_oracle(seq, b, {});
+        expected.insert(expected.end(), row.begin(), row.end());
+    }
+    failures +=
+        verify_pointwise("qsa pooled keys of verifications",
+                         std::vector<double>(got.begin(), got.end()), expected, {2e-5, 2e-5});
+    for (auto* buffer :
+         {&d_projection, &d_kn, &d_pooled, &d_tails, &d_next, &d_first, &d_after, &d_kept}) {
+        failures += buffer->verify_guards("qsa verification");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -364,6 +463,7 @@ int main() {
     }
     int failures = run(8100u);
     failures += run(8101u, {}, true);
+    failures += verification_case();
     // Scalar below 64 tokens (80 on an A100), narrow and wide SIMT tiles or the A100's tensor tile
     // above, by the device's SM count: each card meets the routes it selects.
     for (int tokens : {1, 3, 4, 5, 8, 9, 15, 16, 17, 37, 63, 64, 79, 80, 127, 128, 129, 512}) {
@@ -375,10 +475,39 @@ int main() {
     failures += selection_case(5, 512, 2047);
     failures += selection_case(5, 700, 2400, true);
     failures += selection_case(128, 700, 2400, true);
+    // Ties kept across the selection's per-warp segments, and a row that ends mid-warp.
+    failures += selection_case(5, 2048, 9000, true);
+    failures += selection_case(1, 8191, 40000);
+    // Split selections of a few queries past 4,096 blocks: a second part of one block, then of 100
+    // (all its blocks candidates), and ties across three parts.
+    failures += selection_case(1, 4200, 16387);
+    failures += selection_case(2, 4300, 16784);
+    failures += selection_case(3, 12000, 47990, true);
+    // A split call of 63 queries in the workspace of 64 (which select unsplit).
+    failures += selection_case(63, 8300, 32700, false, {}, 64);
     failures += selection_case(128, 8192, 32700);
     failures += selection_case(129, 32768, 130970);
     failures += selection_case(512, 32768, 0);
     failures += selection_case(512, 32768, 1800);
+    // Within a key budget (the executor's, short of memory: the scores of 1,024 queries over 65,537
+    // blocks) a call selects at once if its scores fit, else span by span: 768 + 256 queries one
+    // block past the budget; 256 + 256 + 88 and 256 + 1 (a span of one query that selects split)
+    // over a 1,048,576-token context's blocks.
+    const std::size_t budget = std::size_t(1024) * 65537 * 4;
+    failures += selection_case(1024, 16385, 61000, true, {}, 0, budget);
+    failures += selection_case(1024, 65538, 0, false, {}, 0, budget);
+    failures += selection_case(600, 262145, 2050, false, {}, 0, budget);
+    failures += selection_case(257, 262145, 32700, false, {}, 0, budget);
+    if (ops::qsa_indexer_select_workspace_bytes(1024, 65537, budget) < budget ||
+        ops::qsa_indexer_select_workspace_bytes(1024, 262145) < std::size_t(1024) * 262145 * 4) {
+        std::cout << "FAIL: a call within its key budget, or without one, selects span by span\n";
+        ++failures;
+    }
+    if (ops::qsa_indexer_select_workspace_bytes(1024, 262145, budget) >
+        ops::qsa_indexer_select_workspace_bytes(256, 262145) + 4096) {
+        std::cout << "FAIL: a 1,024-query call takes more workspace than its spans\n";
+        ++failures;
+    }
     // YaRN at the factor of Flash-Next's 589,824-token window: the whole prefill / decode / verify
     // flow, the scalar and tiled scoring routes, and queries near that window's end.
     const Yarn yarn{2.25, 262144.0};

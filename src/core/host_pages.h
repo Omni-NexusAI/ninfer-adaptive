@@ -32,16 +32,25 @@ public:
     // Pins the block from its start in parts that end at `ends` (ascending, past each other, the
     // last at most size()), one registration each, until a part would end past `limit` or the host
     // refuses one (Windows charges page-locked memory to a GPU's shared segment, about half the
-    // RAM). Returns the bytes pinned: the end of the last pinned part, or 0. The pages past them
-    // go back to the system and size() becomes that end; their bytes are lost. Faults in the pages
-    // nobody wrote first, as pin().
-    std::size_t pin_prefix(std::span<const std::size_t> ends, std::size_t limit);
+    // RAM). After a refusal the pinned parts that begin at or past `floor` go back too, the last
+    // first, until they free at least `refusal_headroom` bytes, so what the process pins later
+    // still finds memory the host locks. Returns the bytes pinned: the end of the last pinned
+    // part, or 0. The pages past them go back to the system and size() becomes that end; their
+    // bytes are lost. Faults in the pages nobody wrote first, as pin().
+    std::size_t pin_prefix(std::span<const std::size_t> ends, std::size_t limit,
+                           bool device_mapped = false, std::size_t refusal_headroom = 0,
+                           std::size_t floor = 0);
 
     [[nodiscard]] std::byte* data() const noexcept { return data_; }
 
     [[nodiscard]] std::size_t size() const noexcept { return bytes_; }
 
+    // Translate a range inside one independently registered part to its device address.
+    [[nodiscard]] const std::byte* device_alias(std::size_t offset, std::size_t bytes) const;
+
 private:
+    struct RegistrationRange { std::size_t begin, end; };
+    std::vector<RegistrationRange> ranges_;
     std::byte* data_   = nullptr;
     std::size_t bytes_ = 0;
     std::size_t mapping_bytes_ = 0; // the reservation, which size() may end before

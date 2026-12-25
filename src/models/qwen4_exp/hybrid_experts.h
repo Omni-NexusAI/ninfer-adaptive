@@ -19,6 +19,9 @@ namespace ninfer::models::qwen4_exp {
 
 struct HybridExpertLayer {
     std::size_t rank = 0;
+    // The experts each token selects (moe_route's top-k): 10 for Qwen3.8-Flash-Next, 8 for
+    // Qwen4-35B-A3B. The hidden width is the experts' gate input width.
+    std::uint32_t top = 0;
     // Host-readable operands borrowed from the immutable Model, including each Use's policy.
     std::vector<ops::CpuExpertWeights> experts;
     bool registered = false; // every plane belongs to a Model-owned DMA registration
@@ -49,7 +52,7 @@ public:
     // The cancellation flag must outlive finish(). Bind it outside graph capture/replay.
     void begin(const std::atomic<bool>* cancelled, bool observe);
     void run(std::size_t layer, const Tensor& x, const Tensor& ids, const Tensor& weights,
-             const Tensor& shared, ops::NativeMoeWeights banks, bool cpu_allowed,
+             const Tensor* shared, ops::NativeMoeWeights banks, bool cpu_allowed,
              WorkspaceArena& workspace, Tensor& output);
     void finish();
     [[nodiscard]] ExpertRouteCounts route_counts() const;

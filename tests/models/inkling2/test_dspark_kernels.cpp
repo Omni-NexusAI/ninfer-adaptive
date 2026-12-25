@@ -4,14 +4,20 @@
 //  - attention over a uniform block: every row sees the anchor's window (or every position) and
 //    the whole block, no sinks, gate or relative bias; window rings and full caches, one and many
 //    splits, a block of 8 and of 3 rows; BF16 and q8_1 outputs.
-//  - spark_mix: the softmax-weighted mixes of four taps RMS-normed per mix, BF16 and q8_1 rows,
+//  - spark_mix: the weighted mixes of four taps (softmax rows) RMS-normed per mix, BF16 and q8_1 rows,
 //    the last mix FP32 into the context ring from its first row on, rows past `end` untouched.
 //  - spark_rotate: per-head RMS norm and NeoX rotation of queries in place and of keys into F16
 //    caches with the values beside them (window ring and full cache), at positions up to 2^20 - 1
 //    (the angle formed in FP64).
+//  - spark_candidates exactly: each row's 16,384 largest head products by their BF16 truncation,
+//    the lowest ids of those equal to the 16,384th, over uneven slices and with ties across the
+//    boundary.
 //  - spark_step: the recurrent head's joint projection, the soft-capped logits over the head's
-//    table, the first maximum (an exact tie included), its probability and the state update, three
-//    steps chained; spark_table and spark_head_inputs exactly; silu_mul and add_rows.
+//    table for the row's candidates, the first maximum (an exact tie included), its probability
+//    over the candidates and the state update, three steps chained; silu_mul and add_rows.
+//  - a sampled step (spark_score with a vocabulary row, spark_take with a draw): the row holds
+//    exactly the candidates' logits and -inf elsewhere; a drawn candidate becomes the draft with
+//    its probability over the candidates; a draw outside the candidates keeps the first maximum.
 // BF16 and F16 outputs are compared by RMS error relative to the oracle's.
 
 #include "core/device_buffer.h"
@@ -26,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -202,7 +209,15 @@ void mix_case(const std::string& name, int tokens, bool q8, int end, int ring_be
     constexpr int kTapCount = 4, kContexts = 3;
     std::vector<std::vector<float>> taps;
     for (int j = 0; j < kTapCount; ++j) { taps.push_back(normal(std::size_t(tokens) * kHidden, 1.0f + j, rng)); }
-    const auto fuse = normal((kContexts + 1) * kTapCount, 1.5f, rng);
+    // Softmax rows, as llama.cpp's converter stores the release's fusion weights.
+    auto mix = normal((kContexts + 1) * kTapCount, 1.5f, rng);
+    for (int m = 0; m <= kContexts; ++m) {
+        double total = 0;
+        for (int j = 0; j < kTapCount; ++j) { total += std::exp(double(mix[m * kTapCount + j])); }
+        for (int j = 0; j < kTapCount; ++j) {
+            mix[m * kTapCount + j] = float(std::exp(double(mix[m * kTapCount + j])) / total);
+        }
+    }
     std::vector<std::vector<float>> norms;
     for (int m = 0; m <= kContexts; ++m) {
         auto w = normal(kHidden, 0.3f, rng);
@@ -218,7 +233,7 @@ void mix_case(const std::string& name, int tokens, bool q8, int end, int ring_be
     std::vector<DeviceBuffer> d_taps, d_norms;
     for (const auto& t : taps) { d_taps.push_back(upload(t)); }
     for (const auto& n : norms) { d_norms.push_back(upload(n)); }
-    DeviceBuffer df = upload(fuse), dp = upload(positions), ds = upload(seqs);
+    DeviceBuffer df = upload(mix), dp = upload(positions), ds = upload(seqs);
     const std::size_t q8_bytes = std::size_t(tokens) * kHidden + std::size_t(tokens) * (kHidden / 32) * 4;
     const std::size_t q8_stride = (q8_bytes + 255) / 256 * 256;
     DeviceBuffer out(std::size_t(kContexts) * tokens * kHidden * 2), outq(kContexts * q8_stride);
@@ -234,7 +249,7 @@ void mix_case(const std::string& name, int tokens, bool q8, int end, int ring_be
     a.rows.first     = chunk ? 500 : 0;
     for (int j = 0; j < kTapCount; ++j) { a.taps[j] = as<float>(d_taps[j]); }
     a.tap_count = kTapCount;
-    a.fuse      = as<float>(df);
+    a.mix       = as<float>(df);
     for (int m = 0; m <= kContexts; ++m) { a.norm[m] = as<float>(d_norms[m]); }
     a.context_count = kContexts;
     a.hidden        = kHidden;
@@ -268,12 +283,9 @@ void mix_case(const std::string& name, int tokens, bool q8, int end, int ring_be
     std::vector<bool> written(ring_init.size(), false);
     for (int t = 0; t < end; ++t) {
         for (int m = 0; m <= kContexts; ++m) {
-            double top = -INFINITY, total = 0;
-            for (int j = 0; j < kTapCount; ++j) { top = std::max(top, double(fuse[m * kTapCount + j])); }
-            for (int j = 0; j < kTapCount; ++j) { total += std::exp(fuse[m * kTapCount + j] - top); }
             std::vector<double> x(kHidden, 0.0);
             for (int j = 0; j < kTapCount; ++j) {
-                const double w = std::exp(fuse[m * kTapCount + j] - top) / total;
+                const double w = mix[m * kTapCount + j];
                 for (int c = 0; c < kHidden; ++c) { x[c] += w * taps[j][std::size_t(t) * kHidden + c]; }
             }
             double ss = 0;
@@ -421,7 +433,72 @@ void rotate_case(std::mt19937& rng) {
 
 // ---- The recurrent head -------------------------------------------------------------------------
 
-void step_case(const std::string& name, int vocab, bool tie, std::mt19937& rng) {
+std::uint32_t candidate_key(float v) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    return (u ^ ((u & 0x80000000u) != 0 ? 0xFFFFFFFFu : 0x80000000u)) >> 16;
+}
+
+// A row's candidates as spark_candidates orders them: the ids whose key exceeds the
+// kSparkCandidates-th largest key ascending, then the lowest ids of those equal to it ascending.
+std::vector<std::int32_t> candidates_of(const float* row, int vocab) {
+    std::vector<std::uint32_t> keys(vocab);
+    for (int v = 0; v < vocab; ++v) { keys[v] = candidate_key(row[v]); }
+    std::vector<std::uint32_t> sorted = keys;
+    std::nth_element(sorted.begin(), sorted.begin() + (k::kSparkCandidates - 1), sorted.end(),
+                     std::greater<>());
+    const std::uint32_t threshold = sorted[k::kSparkCandidates - 1];
+    std::vector<std::int32_t> out, ties;
+    for (int v = 0; v < vocab; ++v) {
+        if (keys[v] > threshold) { out.push_back(v); }
+        if (keys[v] == threshold) { ties.push_back(v); }
+    }
+    for (std::size_t i = 0; out.size() < std::size_t(k::kSparkCandidates); ++i) { out.push_back(ties[i]); }
+    return out;
+}
+
+void candidates_case(const std::string& name, int vocab, int rows, bool boundary_ties, std::mt19937& rng) {
+    const std::int64_t stride = vocab + 13;
+    auto base = normal(std::size_t(rows) * stride, 3.0f, rng);
+    if (boundary_ties) {
+        // kSparkCandidates - 124 ids above every other value, then 300 equal by their BF16
+        // truncation (half 8.0, half 8.0 plus less than its BF16 step) for the remaining 124 places.
+        std::vector<int> ids(vocab);
+        for (int v = 0; v < vocab; ++v) { ids[v] = v; }
+        for (int r = 0; r < rows; ++r) {
+            std::shuffle(ids.begin(), ids.end(), rng);
+            float* row = base.data() + std::size_t(r) * stride;
+            for (int v = 0; v < vocab; ++v) { row[v] = std::min(row[v], 6.0f); }
+            const int above = k::kSparkCandidates - 124;
+            for (int i = 0; i < above; ++i) { row[ids[i]] = 10.0f + 0.0001f * float(i % 1000); }
+            for (int i = above; i < above + 300; ++i) { row[ids[i]] = i % 2 == 0 ? 8.0f : 8.00001f; }
+        }
+    }
+    DeviceBuffer dbase = upload(base), ids(std::size_t(rows) * k::kSparkCandidates * 4),
+                 values(std::size_t(rows) * k::kSparkCandidates * 4),
+                 work(k::spark_candidates_bytes(rows));
+    k::spark_candidates(as<float>(dbase), stride, vocab, rows, as<std::int32_t>(ids), as<float>(values),
+                        work.p, nullptr);
+    sync("spark_candidates");
+    const auto gi = download<std::int32_t>(ids, std::size_t(rows) * k::kSparkCandidates);
+    const auto gv = download<float>(values, std::size_t(rows) * k::kSparkCandidates);
+    std::size_t wrong = 0;
+    for (int r = 0; r < rows; ++r) {
+        const float* row = base.data() + std::size_t(r) * stride;
+        const auto want  = candidates_of(row, vocab);
+        for (int o = 0; o < k::kSparkCandidates; ++o) {
+            const std::size_t at = std::size_t(r) * k::kSparkCandidates + o;
+            wrong += gi[at] != want[o] || gv[at] != row[want[o]];
+        }
+    }
+    report(wrong == 0, "spark_candidates " + name + ": " + std::to_string(wrong) + " of " +
+                           std::to_string(rows * k::kSparkCandidates) + " candidates differ");
+}
+
+
+// `sampled`: each step draws the candidate of the second largest logit, the second step an id
+// outside the candidates.
+void step_case(const std::string& name, int vocab, bool tie, bool sampled, std::mt19937& rng) {
     const int k_ = 2 * kRank + 2 * kHidden, steps = 3;
     const auto weight = normal(std::size_t(3 * kRank) * k_, 0.02f, rng);
     const auto bias   = normal(3 * kRank, 0.3f, rng);
@@ -449,8 +526,13 @@ void step_case(const std::string& name, int vocab, bool tie, std::mt19937& rng) 
                  dc = upload(c), dbase = upload(base), dh = upload(hidden), dr = upload(ring),
                  dp = upload(positions), ds = upload(seqs),
                  state(kRank * 4), prev = upload(std::vector<std::int32_t>{anchor}),
-                 drafts(kBlock * 4), conf(kBlock * 4), scratch(k::spark_step_floats(vocab) * 4);
+                 drafts(kBlock * 4), conf(kBlock * 4), scratch(k::spark_step_floats() * 4),
+                 cand_ids(std::size_t(steps) * k::kSparkCandidates * 4),
+                 cand_values(std::size_t(steps) * k::kSparkCandidates * 4),
+                 cand_work(k::spark_candidates_bytes(steps));
     state.fill(0);
+    k::spark_candidates(as<float>(dbase) + vocab, vocab, vocab, steps, as<std::int32_t>(cand_ids),
+                        as<float>(cand_values), cand_work.p, nullptr);
     k::SparkStepArgs a;
     a.weight       = as<float>(dw);
     a.bias         = as<float>(db);
@@ -461,11 +543,10 @@ void step_case(const std::string& name, int vocab, bool tie, std::mt19937& rng) 
     a.slots        = kSlots;
     a.positions    = as<std::int32_t>(dp);
     a.sequences    = as<std::int32_t>(ds);
-    a.base         = as<float>(dbase);
-    a.vocab_stride = vocab;
+    a.candidate_ids    = as<std::int32_t>(cand_ids);
+    a.candidate_values = as<float>(cand_values);
     a.m            = as<bf16>(dt);
     a.c            = as<float>(dc);
-    a.vocab        = vocab;
     a.hidden_size  = kHidden;
     a.cap          = kCap;
     a.state        = as<float>(state);
@@ -474,10 +555,44 @@ void step_case(const std::string& name, int vocab, bool tie, std::mt19937& rng) 
     a.confidence   = as<float>(conf);
     a.joint        = as<float>(scratch);
     a.logits       = a.joint + 3 * kRank;
-    a.partials     = a.logits + vocab;
+    DeviceBuffer scores(sampled ? std::size_t(vocab) * 4 : 4), draw(4);
+    std::vector<std::int32_t> drawn(steps, -1); // the sampled steps' draws
+    std::size_t row_wrong = 0;
+    if (sampled) {
+        a.scores  = as<float>(scores);
+        a.vocab   = vocab;
+        a.sampled = as<std::int32_t>(draw);
+    }
     for (int row = 1; row <= steps; ++row) {
         a.row = row;
-        k::spark_step(a, nullptr);
+        if (!sampled) {
+            k::spark_step(a, nullptr);
+            continue;
+        }
+        k::spark_score(a, nullptr);
+        sync("spark_score");
+        const auto got_row  = download<float>(scores, vocab);
+        const auto got_l    = download<float>(scratch, k::spark_step_floats());
+        const auto got_ids  = download<std::int32_t>(cand_ids, std::size_t(steps) * k::kSparkCandidates);
+        std::vector<float> want(vocab, -INFINITY);
+        int first = -1, second = -1;
+        for (int o = 0; o < k::kSparkCandidates; ++o) {
+            const int v   = got_ids[std::size_t(row - 1) * k::kSparkCandidates + o];
+            const float l = got_l[3 * kRank + o];
+            want[v]       = l;
+            if (first < 0 || l > want[first] || (l == want[first] && v < first)) {
+                second = first;
+                first  = v;
+            } else if (second < 0 || l > want[second] || (l == want[second] && v < second)) {
+                second = v;
+            }
+        }
+        for (int v = 0; v < vocab; ++v) { row_wrong += std::memcmp(&got_row[v], &want[v], 4) != 0; }
+        int outside = 0;
+        while (want[outside] != -INFINITY) { ++outside; }
+        drawn[row - 1] = row == 2 ? outside : second;
+        check(cudaMemcpy(draw.p, &drawn[row - 1], 4, cudaMemcpyHostToDevice), "draw");
+        k::spark_take(a, nullptr);
     }
     sync("spark_step");
     const auto got_drafts = download<std::int32_t>(drafts, steps);
@@ -504,35 +619,38 @@ void step_case(const std::string& name, int vocab, bool tie, std::mt19937& rng) 
             for (int i = 0; i < k_; ++i) { sum += double(weight[std::size_t(o) * k_ + i]) * x[i]; }
             j[o] = sum;
         }
-        std::vector<double> logits(vocab);
-        double top = -INFINITY, second = -INFINITY;
+        std::vector<double> logits(vocab, -INFINITY);
+        double top = -INFINITY;
         int best = 0;
-        for (int v = 0; v < vocab; ++v) {
+        for (const std::int32_t v : candidates_of(base.data() + std::size_t(row) * vocab, vocab)) {
             double d = 0;
             for (int r = 0; r < kRank; ++r) {
                 d += double(__bfloat162float(table[std::size_t(v) * kRank + r])) * std::tanh(j[2 * kRank + r]);
             }
             const double l = kCap * std::tanh((base[std::size_t(row) * vocab + v] + c[v] + d) / kCap);
             logits[v] = l;
-            if (l > top) {
-                second = top;
-                top    = l;
-                best   = v;
-            } else if (l > second) {
-                second = l;
+            if (l > top || (l == top && v < best)) {
+                top  = l;
+                best = v;
             }
         }
         double sum = 0;
         for (const double l : logits) { sum += std::exp(l - top); }
         const int got = got_drafts[row - 1];
-        if (got != best) {
-            if (top - logits[std::size_t(std::clamp(got, 0, vocab - 1))] < 1e-4) {
-                ++near;
-            } else {
-                ++mismatched;
+        const bool taken = sampled && row != 2; // a draw among the candidates
+        if (taken) {
+            mismatched += got != drawn[row - 1];
+            ep.add(got_conf[row - 1], std::exp(logits[std::size_t(got)] - top) / sum);
+        } else {
+            if (got != best) {
+                if (top - logits[std::size_t(std::clamp(got, 0, vocab - 1))] < 1e-4) {
+                    ++near;
+                } else {
+                    ++mismatched;
+                }
             }
+            ep.add(got_conf[row - 1], 1.0 / sum);
         }
-        ep.add(got_conf[row - 1], 1.0 / sum);
         for (int r = 0; r < kRank; ++r) {
             const double gate = sigmoid(j[r]), candidate = std::tanh(j[kRank + r]);
             s[r] = candidate + gate * (s[r] - candidate);
@@ -541,41 +659,12 @@ void step_case(const std::string& name, int vocab, bool tie, std::mt19937& rng) 
     }
     for (int r = 0; r < kRank; ++r) { es.add(got_state[r], s[r]); }
     const bool tie_ok = !tie || (got_drafts[0] == 7 && got_drafts[1] == 7 && got_drafts[2] == 7);
-    report(mismatched == 0 && ep.rel() < 1e-4 && es.rel() < 1e-4 && tie_ok,
+    report(mismatched == 0 && row_wrong == 0 && ep.rel() < 1e-4 && es.rel() < 1e-4 && tie_ok,
            "spark_step " + name + ": " + std::to_string(steps) + " steps, " +
                std::to_string(mismatched) + " drafts off (" + std::to_string(near) +
                " near ties), probability " + num(ep.rel()) + ", state " + num(es.rel()) +
-               (tie ? (tie_ok ? ", ties to the lower id" : ", tie broken wrongly") : ""));
-}
-
-void table_case(std::mt19937& rng) {
-    const int n = 777;
-    const auto p = normal(std::size_t(n) * (kRank + 1), 2.0f, rng);
-    DeviceBuffer dp = upload(p), m(std::size_t(n) * kRank * 2), c(std::size_t(n) * 4);
-    k::spark_table(as<float>(dp), n, as<bf16>(m), as<float>(c), nullptr);
-    const auto hidden_out = normal(std::size_t(kHidden) * kRank, 1.0f, rng);
-    const auto bias       = normal(kHidden, 1.0f, rng);
-    DeviceBuffer dho = upload(hidden_out), dbias = upload(bias), inputs(std::size_t(kRank + 1) * kHidden * 4);
-    k::spark_head_inputs(as<float>(dho), as<float>(dbias), kHidden, kRank, as<float>(inputs), nullptr);
-    sync("spark_table");
-    const auto gm = download<bf16>(m, std::size_t(n) * kRank);
-    const auto gc = download<float>(c, n);
-    const auto gi = download<float>(inputs, std::size_t(kRank + 1) * kHidden);
-    std::size_t wrong = 0;
-    for (int v = 0; v < n; ++v) {
-        for (int r = 0; r < kRank; ++r) {
-            const bf16 want = __float2bfloat16(p[std::size_t(v) * (kRank + 1) + r]);
-            wrong += std::memcmp(&gm[std::size_t(v) * kRank + r], &want, 2) != 0;
-        }
-        wrong += gc[v] != p[std::size_t(v) * (kRank + 1) + kRank];
-    }
-    for (int r = 0; r <= kRank; ++r) {
-        for (int i = 0; i < kHidden; ++i) {
-            const float want = r < kRank ? hidden_out[std::size_t(i) * kRank + r] : bias[i];
-            wrong += gi[std::size_t(r) * kHidden + i] != want;
-        }
-    }
-    report(wrong == 0, "spark_table and spark_head_inputs: " + std::to_string(wrong) + " values differ");
+               (tie ? (tie_ok ? ", ties to the lower id" : ", tie broken wrongly") : "") +
+               (sampled ? ", " + std::to_string(row_wrong) + " row values differ" : ""));
 }
 
 void elementwise_case(std::mt19937& rng) {
@@ -626,9 +715,12 @@ int main() {
         mix_case("decode rows, q8_1", 5, true, 5, 0, false, rng);
         mix_case("prompt rows, bf16", 40, false, 37, 9, true, rng);
         rotate_case(rng);
-        step_case("vocabulary of 5000", 5000, false, rng);
-        step_case("an exact tie", 1000, true, rng);
-        table_case(rng);
+        candidates_case("vocabulary of 201,088, 7 rows", 201088, 7, false, rng);
+        candidates_case("ties across the last candidate, 3 rows", 50001, 3, true, rng);
+        candidates_case("every product a candidate", k::kSparkCandidates, 1, false, rng);
+        step_case("vocabulary of 20,000", 20000, false, false, rng);
+        step_case("an exact tie", 17000, true, false, rng);
+        step_case("sampled, vocabulary of 20,000", 20000, false, true, rng);
         elementwise_case(rng);
     } catch (const std::exception& e) {
         std::cout << "FAIL " << e.what() << '\n';

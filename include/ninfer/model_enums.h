@@ -4,6 +4,8 @@
 // the Engine options, the statistics and the model loaders share.
 
 #include <cstdint>
+#include <filesystem>
+#include <optional>
 
 namespace ninfer {
 
@@ -56,6 +58,11 @@ enum class EmbeddingResidency : std::uint8_t {
     // In page-locked host RAM mapped into the primary device's address space: the gather reads
     // each step's rows over the bus, and the table's device memory goes to the KV cache.
     Host,
+    // Host where the freed device memory goes to a KV pool that takes all free memory (automatic
+    // capacity with the hybrid prefix cache), no drafter reads the table and the table is the
+    // gather's alone (untied, not transcoded), on a Linux driver with the host's pinning headroom
+    // left; Device otherwise. Startup resolves it.
+    Auto,
 };
 
 // Where supported MoE families keep routed expert banks (see each family guide).
@@ -69,6 +76,19 @@ enum class ExpertResidency : std::uint8_t {
     // through the OS page cache: the least host memory, at the cost of a wait for every expert a
     // pass needs that the cache does not hold.
     Disk,
+};
+
+// Whether decode replays CUDA Graphs.
+enum class CudaGraphMode : std::uint8_t {
+    // Graphs, except where a device's copies queue behind one another (WDDM: Windows, WSL2) and
+    // Qwen3.5 MoE, Gemma 4, Flint, DeepSeek-V4.1-Flash or Inkling 2 keep their routed experts in
+    // host memory or on disk: those passes run eagerly and wait for the experts on the host.
+    // Startup resolves it to On or Off (Engine::options()).
+    Auto,
+    // Graphs for every model and placement.
+    On,
+    // Eager decode.
+    Off,
 };
 
 // Disk experts on Linux: whether the NVMe drive writes the experts a pass reads straight into
@@ -93,6 +113,17 @@ enum class TensorAttention : std::uint8_t {
     // head, attends over its own keys, and merges its query heads' partial outputs with the
     // others' before its share of the output projection.
     Positions,
+};
+
+// Expert parallelism over Gemma 4, Flint or Inkling 2 device experts: which routed experts each
+// device holds. Each device holds as many of a layer's experts either way (--tensor-split).
+enum class ExpertPlacement : std::uint8_t {
+    // Each device a run of consecutive experts, in device order: the same for every layer.
+    Contiguous,
+    // Each layer's experts by how often a routing profile (--expert-profile, else the family's
+    // built-in one) saw them routed: the first device holds the most routed, the next device the
+    // next most routed, and so on.
+    Hot,
 };
 
 // Tensor parallelism over a Qwen3.5-core model or Qwen3.8-Flash-Next: how the devices exchange
@@ -160,6 +191,68 @@ enum class PrefillTail : std::uint8_t {
     // A given count of rows before each such position, from that row on; below the exact count the
     // decoder blocks' first rows see a shorter window, which changes the output.
     Rows,
+};
+
+// Inkling 2: which keys and values the three passes of its looped core keep (--loop-kv).
+// transformers' recurrent_kv_cache_mode "last_loop" is LastAll.
+enum class LoopKvCache : std::uint8_t {
+    // Every visit keeps its own keys and values: the model's arithmetic.
+    PerPass,
+    // The core's full-attention layers keep only the last pass's keys and values. An earlier pass
+    // reads the positions before its call from the last pass's rows and the call's positions from
+    // its own, which the last pass then overwrites. Lossy, and the output depends on how the tokens
+    // are split into calls.
+    LastFull,
+    // LastFull, and the core's sliding-window layers share the last pass's ring the same way.
+    LastAll,
+};
+
+// A recurrent-depth loop adapter's LoopCD-Hidden (the artifact's `loop` component): the state the
+// last pass's output is contrasted with (--loop-cd-ref).
+enum class LoopCdReference : std::uint8_t {
+    // The artifact's choice.
+    Artifact,
+    // The output of the pass before the last.
+    Previous,
+    // The output of the first pass.
+    First,
+};
+
+// Where LoopCD contrasts the last pass with the reference (--loop-cd-mode, arXiv:2610.02185).
+enum class LoopCdMode : std::uint8_t {
+    // LoopCD-Hidden (Eq. 2): the last pass's output extrapolated from the reference pass's before
+    // the coda, which then runs once.
+    Hidden,
+    // LoopCD-Logits (Eq. 3): the coda and head run a second time from the reference pass's output,
+    // and the logits are extrapolated from those, z + omega (z - z_ref).
+    Logits,
+    // LoopCD-Logits with the adaptive weight (Eq. 4): omega times one less the top-2 probability
+    // margin of softmax(z).
+    Adaptive,
+};
+
+// How a Qwen3.5-core, Qwen3.8-Flash-Next or DeepSeek-V4.1 model with a loop adapter runs it: the
+// adapter, passes over its core layers and LoopCD's form, weight and reference. Unset values take
+// the artifact's (--loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref).
+// Inkling 2 takes the LoopCD values only: unset, it runs without LoopCD, and Artifact names its
+// first pass.
+struct LoopDepthOptions {
+    // A loop adapter overlay (docs/looped-qwen.md): an artifact of a `loop` component, and
+    // optionally an `mtp` head, that the engine attaches to the model's artifact; its components
+    // replace the artifact's of the same names. Empty: the artifact's own adapter, if any.
+    std::filesystem::path adapter;
+    // 0: the artifact's pass count; 1 runs the base model.
+    std::uint32_t passes = 0;
+    // Unset: the artifact's weight with three or more passes, 0 below.
+    std::optional<float> cd_omega;
+    LoopCdReference cd_reference = LoopCdReference::Artifact;
+    LoopCdMode cd_mode           = LoopCdMode::Hidden;
+
+    bool operator==(const LoopDepthOptions&) const = default;
+    [[nodiscard]] bool defaulted() const noexcept {
+        return adapter.empty() && passes == 0 && !cd_omega &&
+               cd_reference == LoopCdReference::Artifact && cd_mode == LoopCdMode::Hidden;
+    }
 };
 
 } // namespace ninfer

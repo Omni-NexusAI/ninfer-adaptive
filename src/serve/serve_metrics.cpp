@@ -81,7 +81,9 @@ void append_gpus(std::string& out, std::span<const ninfer::GpuReading> gpus) {
 // The context cache's Engine counters. Selections count admissions by the source they started
 // from: `root` is a miss (a prefill from token zero), every other source a reuse, so the hit rate
 // is 1 - root / all. Pressure events are what planning did to inactive owners to make room.
-void append_context_cache(std::string& out, const ninfer::RuntimeStats& stats) {
+// `paged`: whether the Engine keeps its device KV in pages; `kv_tokens`: the tokens it holds.
+void append_context_cache(std::string& out, const ninfer::RuntimeStats& stats, bool paged,
+                          double kv_tokens) {
     const char* selections = "ninfer:context_selections_total";
     append_family(out, selections, "counter",
                   "Admissions by the context-cache source they started from; root is a miss.");
@@ -142,15 +144,20 @@ void append_context_cache(std::string& out, const ninfer::RuntimeStats& stats) {
 
     const char* occupancy = "ninfer:context_occupancy";
     append_family(out, occupancy, "gauge",
-                  "Context-cache occupancy by pool: state slots and KV pages on the Device, state "
-                  "slots and KV bytes on the Host.");
-    append_sample(out, occupancy, "pool=\"device_state_slots\"",
-                  stats.device_state_occupied_slots);
-    append_sample(out, occupancy, "pool=\"host_state_slots\"", stats.host_state_occupied_slots);
-    append_sample(out, occupancy, "pool=\"device_main_kv_pages\"",
-                  stats.device_main_kv_occupied_pages);
-    append_sample(out, occupancy, "pool=\"device_backend_kv_pages\"",
-                  stats.device_backend_kv_occupied_pages);
+                  "Context-cache occupancy by pool: state slots, KV pages and KV tokens on the "
+                  "Device, state slots and KV bytes on the Host. An Engine without KV pages has "
+                  "only the KV tokens and the Host KV bytes.");
+    if (paged) {
+        append_sample(out, occupancy, "pool=\"device_state_slots\"",
+                      stats.device_state_occupied_slots);
+        append_sample(out, occupancy, "pool=\"host_state_slots\"",
+                      stats.host_state_occupied_slots);
+        append_sample(out, occupancy, "pool=\"device_main_kv_pages\"",
+                      stats.device_main_kv_occupied_pages);
+        append_sample(out, occupancy, "pool=\"device_backend_kv_pages\"",
+                      stats.device_backend_kv_occupied_pages);
+    }
+    append_value(out, occupancy, "pool=\"device_kv_tokens\"", kv_tokens);
     append_sample(out, occupancy, "pool=\"host_kv_bytes\"",
                   static_cast<std::uint64_t>(stats.host_kv_occupied_bytes));
 }
@@ -164,6 +171,9 @@ void ServeMetrics::record_done(const GenerationOutcome& outcome) {
     prefix_cache_hit_tokens_total_ += metrics.prefix_cache_hit_tokens;
     draft_tokens_total_ += metrics.speculative_draft_tokens;
     draft_accepted_tokens_total_ += metrics.speculative_accepted_tokens;
+    bad_words_rewinds_total_ += outcome.bad_words.rewinds;
+    bad_words_dropped_tokens_total_ += outcome.bad_words.dropped_tokens;
+    bad_words_rewind_seconds_total_ += outcome.bad_words.rewind_seconds;
 }
 
 void ServeMetrics::record_failure() {
@@ -179,11 +189,15 @@ void ServeMetrics::record_rejection() {
 std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample& sample,
                                  std::span<const ninfer::GpuReading> gpus) const {
     const ninfer::RuntimeStats& stats = sample.stats;
+    // An Engine without KV pages counts its device KV in tokens.
+    const bool paged = capacity.kv_capacity_pages != 0;
     const double page_tokens =
-        capacity.kv_capacity_pages == 0
-            ? 0.0
-            : static_cast<double>(capacity.kv_capacity_tokens) / capacity.kv_capacity_pages;
-    const double kv_tokens = static_cast<double>(stats.device_main_kv_occupied_pages) * page_tokens;
+        paged ? static_cast<double>(capacity.kv_capacity_tokens) / capacity.kv_capacity_pages
+              : 0.0;
+    const double kv_tokens = paged
+                                 ? static_cast<double>(stats.device_main_kv_occupied_pages) *
+                                       page_tokens
+                                 : static_cast<double>(stats.device_kv_occupied_tokens);
     // Tokens and seconds both come from the Engine's per-unit counters, so they cover the same
     // work (in-flight, failed and cancelled requests included) and their ratio is a real rate.
     const auto prompt_tokens    = static_cast<double>(stats.computed_prefill_tokens);
@@ -214,8 +228,9 @@ std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample&
            ratio(predicted_tokens, stats.decode_seconds_total));
     append(out, "llamacpp:kv_cache_usage_ratio", "gauge",
            "Occupied share of the device KV cache; 1 means full.",
-           ratio(static_cast<double>(stats.device_main_kv_occupied_pages),
-                 static_cast<double>(capacity.kv_capacity_pages)));
+           paged ? ratio(static_cast<double>(stats.device_main_kv_occupied_pages),
+                         static_cast<double>(capacity.kv_capacity_pages))
+                 : ratio(kv_tokens, static_cast<double>(capacity.kv_capacity_tokens)));
     append(out, "llamacpp:kv_cache_tokens", "gauge", "Tokens held in the device KV cache.",
            kv_tokens);
     append(out, "llamacpp:requests_processing", "gauge", "Requests holding an execution lane.",
@@ -248,6 +263,15 @@ std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample&
     append(out, "ninfer:draft_accepted_tokens_total", "counter",
            "Speculative draft tokens accepted for completed requests.",
            static_cast<double>(draft_accepted_tokens_total_));
+    append(out, "ninfer:bad_words_rewinds_total", "counter",
+           "Banned-word rewinds of completed requests.",
+           static_cast<double>(bad_words_rewinds_total_));
+    append(out, "ninfer:bad_words_dropped_tokens_total", "counter",
+           "Generated tokens that banned-word rewinds of completed requests dropped.",
+           static_cast<double>(bad_words_dropped_tokens_total_));
+    append(out, "ninfer:bad_words_rewind_seconds_total", "counter",
+           "Delay that banned-word rewinds added to completed requests, in seconds.",
+           bad_words_rewind_seconds_total_);
     append(out, "ninfer:context_cache_exhausted_requests_total", "counter",
            "Requests failed because the context cache had no placement for them.",
            static_cast<double>(stats.context_cache_exhausted_requests));
@@ -280,7 +304,21 @@ std::string ServeMetrics::render(const LoadCapacity& capacity, const LoadSample&
     append(out, "ninfer:paced_prefill_deferred_tokens_total", "counter",
            "Prompt tokens those steps left to later steps.",
            static_cast<double>(stats.paced_prefill_deferred_tokens));
-    append_context_cache(out, stats);
+    append(out, "ninfer:kv_lease_reclaimed_extensions_total", "counter",
+           "Device KV leases extended after retained cache was released for them.",
+           static_cast<double>(stats.kv_lease_reclaimed_extensions));
+    append(out, "ninfer:kv_lease_cut_requests_total", "counter",
+           "Requests whose Device KV lease could not grow, so the answer ended with "
+           "finish_reason length before its max_tokens.",
+           static_cast<double>(stats.kv_lease_cut_requests));
+    append(out, "ninfer:kv_lease_parked_requests_total", "counter",
+           "Requests parked because their Device KV lease could not grow: the sequence ended and "
+           "the request queued again where it stood.",
+           static_cast<double>(stats.kv_lease_parked_requests));
+    append(out, "ninfer:parked_requests", "gauge",
+           "Parked requests waiting in the queue to resume.",
+           static_cast<double>(stats.parked_requests));
+    append_context_cache(out, stats, paged, kv_tokens);
     append_gpus(out, gpus);
     return out;
 }

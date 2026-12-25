@@ -35,7 +35,10 @@ rule, its report names the rule and the reason.
 NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU performance, with an
 optional layer pipeline across several GPUs on Linux. It implements
 `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
-use the same architecture, binding and execution path. Native MoE routed experts may reside
+use the same architecture, binding and execution path.
+A dense artifact may carry a loop adapter (the `loop` component, `docs/looped-qwen.md`), or take one
+from an overlay file at startup (`--loop-adapter`): its core layers run one to eight passes a token, each pass's visits with keys, values and states of their own,
+with the adapter's low-rank updates and LoopCD-Hidden on the last pass. Native MoE routed experts may reside
 on the GPU, in pinned host memory, or in the artifact's files, brought into whole-layer device
 banks beside an optional persistent device cache (`--expert-residency host|disk`). Router and
 shared experts remain resident; the GPU runs all model arithmetic, including the MTP MoE, except
@@ -44,7 +47,8 @@ the share of a decode call's host or disk expert misses that CPU threads compute
 Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`,
 `src/models/qwen4_exp`) is a second, explicit family with its own load, executor and Engine core
 (`runtime/engine/qwen4_exp_core`); it shares the Qwen3.5 frontend and Vision tower, runs up to
-eight requests at once (one batched decode step between prompt chunks), and may keep its routed
+64 requests at once (one batched decode step between prompt chunks), takes a loop adapter as the
+dense family does (its core layers' passes as visits of their own, `docs/looped-qwen.md`), and may keep its routed
 experts off the GPU, in pinned host memory with a device cache of the most used
 ones (`--expert-residency host`) or in the artifact's files, read into a device cache as each layer
 routes to them (`--expert-residency disk`). Its n-gram table is stored in the model's artifact or
@@ -57,7 +61,22 @@ release folders (`text_config.latent_moe`): each text layer's routed experts are
 8 groups (NVFP4, or Q3_K and IQ4_NL) between Q8_0 or Q4_0 group encoders and decoders, which
 `moe_latent_gguf` runs with the family's placements, CPU share and tensor parallelism by whole
 groups.
-Native Qwen MoE, Gemma MoE, Flint and Inkling 2 also support host/disk expert placements, with
+Dense Qwen4 (`Qwen4ForCausalLM`, `docs/qwen4-dense.md`) is another form of this family: the same
+blocks with a SwiGLU MLP in every layer and in the MTP block in place of the MoE, hidden 2560 or
+5120, 2 or 4 sparse-attention KV heads and no PLE, converted from its safetensors checkpoint. No
+checkpoint is public; transformers implements it as Qwen4 (`Qwen4ForConditionalGeneration`), and
+its geometry is inferred from third-party code. It has no routed experts (device weights only, no
+CPU share), and several GPUs divide its GDN key heads, sparse-attention KV heads and MLP rows
+(`--tensor-parallel`).
+Qwen4-35B-A3B (`docs/qwen4-35b-a3b.md`) is the Flash-Next architecture at hidden 2048: 16 query
+heads over 2 KV heads, 32 GDN value heads and 256 routed experts of width 512, eight a token, with
+the family's placements, CPU share, MTP, Vision, loop adapter and tensor parallelism. Qwen released it on
+2026-12-03 (`Qwen4MoeForConditionalGeneration`); its published artifacts are conversions of
+Unsloth's GGUFs (`qwen3_8_flash_next_gguf`, the MTP block from the model's GGUF), and its
+safetensors convert with `qwen3_8_flash_next` or, for disk residency and tensor parallelism,
+`qwen3_8_flash_next_q8`; a ModelOpt NVFP4 checkpoint of it converts with
+`qwen3_8_flash_next_nvfp4`, its routed experts kept as stored.
+Native Qwen MoE, Gemma MoE, Flint, Hy4-Flash and Inkling 2 also support host/disk expert placements, with
 whole-layer device banks beside the optional persistent cache and the same CPU share of decode
 misses.
 Gemma 4 26B-A4B and the dense Gemma 4 31B (`Gemma4ForCausalLM`, the text component of
@@ -65,7 +84,7 @@ Gemma 4 26B-A4B and the dense Gemma 4 31B (`Gemma4ForCausalLM`, the text compone
 explicit family converted from Google's QAT GGUFs (or a mixed-format GGUF of the same model) with
 their ggml blocks kept as stored.
 It shares the Qwen3.5 frontend (tokenizer, chat template, output channels and Gemma's tool-call
-markup), runs one to eight sequences in prompt chunks of 2048 tokens (narrower where memory is
+markup), runs one to 64 sequences in prompt chunks of 2048 tokens (narrower where memory is
 short) with an F16 KV cache or any
 `--kv-dtype` format, drafts with the release's multi-token-prediction assistant (the artifact's
 `mtp` component, `--spec mtp`),
@@ -76,7 +95,7 @@ which has none, runs on one GPU.
 Flint (`FlintForCausalLM`; `src/models/flint`, `runtime/engine/flint_core`) is a fourth explicit
 family converted from a llama.cpp GGUF of Recursive's release (Unsloth's UD-Q4_K_XL) with its ggml
 blocks kept as stored. It shares the Qwen3.5 frontend in a Flint dialect (its pre-tokenizer, the
-role-marker chat template, reasoning the model opens itself, GLM-4.7 tool calls), runs one to eight
+role-marker chat template, reasoning the model opens itself, GLM-4.7 tool calls), runs one to 64
 sequences in prompt chunks of 2048 tokens with an F16 KV cache (or its full-attention blocks in
 `int8`, `rk8v4` or `rk4v4` planes), drafts by context lookup only (`--lookup-ngram`; Recursive
 publishes no draft model), and has no vision, rotation scaling or pipeline stages; several GPUs
@@ -85,7 +104,7 @@ DeepSeek-V4.1-Flash (`DeepseekV41ForCausalLM`; `src/models/deepseek_v41`,
 `runtime/engine/deepseek_v41_core`) is a fifth explicit family converted from ISTA-DASLab's
 GSQ-RCO GGUF (IQ1_M) and its Engram table GGUF with the ggml blocks kept as stored. It shares the
 Qwen3.5 frontend in a DeepSeek dialect (the converter's transcription of the release's encoder as
-its chat template, DSML tool calls, reasoning opened by the prompt), runs one to eight sequences in
+its chat template, DSML tool calls, reasoning opened by the prompt), runs one to 64 sequences in
 prompt chunks of 2048 tokens with FP8/FP4 caches, keeps the release's FP8/FP4 attention roundings,
 drafts with the release's DSpark drafter (the `dspark` component, from beamster's STQ pack or
 Unsloth's GGUF; `--spec dspark`) or by context lookup, and keeps its routed experts in pinned host
@@ -94,7 +113,8 @@ share of a decode call's misses from the stored IQ1/IQ2 blocks while the GPU cop
 Engram table is embedded or a separate table artifact (`--ngram-table`), read a row at a time or
 held in RAM. It encodes images with the release's vision tower (the artifact's `vision` component,
 from the release's mmproj and its routing bias of image positions; resident or streamed from pinned
-memory).
+memory), and takes a loop adapter (its core blocks' passes as visits of their own, each with its
+own window latents, `docs/looped-qwen.md`).
 No video, rotation scaling or pipeline stages; several GPUs divide its host or disk experts
 (`--tensor-parallel`, each device its own banks and copies).
 Inkling 2 Mini (`Inkling2ForCausalLM`, the text component of
@@ -104,11 +124,12 @@ Thinking Machines' release (Unsloth's UD-IQ4_XS) with its ggml blocks kept as st
 layers run as 48 visits, the core layers three times with the same weights, each visit with its own
 keys, values and convolution histories. It shares the Qwen3.5 frontend in an Inkling dialect (the
 release's message blocks, reasoning and JSON tool-call blocks that the model opens itself), runs
-one to eight sequences in prompt chunks of 2048 tokens with its full-attention visits' KV in MXFP8
+one to 64 sequences in prompt chunks of 2048 tokens with its full-attention visits' KV in MXFP8
 (the default), `int8`, `rk8v4` or `rk4v4` planes or F16, the windowed rings F16, drafts with the
 release's DSpark drafter (the `dspark` component; without `--spec` while one request runs) or by
-context lookup, encodes images with the release's vision tower (the `vision` component; resident or
-streamed from pinned memory), and has no rotation scaling, video or pipeline stages; several GPUs
+context lookup, takes LoopCD-Hidden on its last pass as an option (`--loop-cd-omega`), encodes
+images with the release's vision tower (the `vision` component; resident or streamed from pinned
+memory), and has no rotation scaling, video or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`).
 Flash-Next's dense and attention arithmetic runs on the GPU. Of a decode or verification call's
 routed experts that the device cache lacks, CPU threads may compute a share from the host copy
@@ -142,11 +163,11 @@ the Native release workflow builds native multi-architecture executables but doe
 Generation uses one resident model on one GPU, or split into pipeline stages over up to eight
 (`--devices`; each stage owns whole layers with their KV and state, and the head,
 round state and sampling stay on the first device; design in
-`docs/maintainer/pipeline-stages.md`). It runs startup-fixed concurrency of one to eight
-requests, bounded FIFO ingress (whose one-token reads trade places by remaining work), no
-active-request preemption, and one compact decode batch per
-round. Tensor parallelism (`--tensor-parallel`) divides the GDN heads, the attention's KV heads
-with their cache and the dense FFN rows or routed experts of a Qwen3.5-core model over the devices
+`docs/maintainer/pipeline-stages.md`). It runs startup-fixed concurrency of one to 64
+requests (speculative rounds of at most eight), bounded FIFO ingress (whose one-token reads trade
+places by remaining work), no active-request preemption, and one compact decode batch per round.
+Tensor parallelism (`--tensor-parallel`) divides the GDN heads, the attention's KV heads with their
+cache and the dense FFN rows or routed experts of a Qwen3.5-core model over the devices
 in shares sized to each card (`--tensor-split`, or measured bandwidth and free memory), with the
 head, the shared expert and MTP on the first; Qwen3.8-Flash-Next divides its GDN key heads,
 sparse-attention KV heads and routed experts the same way, every device keeping the

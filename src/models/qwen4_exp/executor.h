@@ -34,6 +34,7 @@
 #include "models/qwen3_5/program/vision_control.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -55,6 +56,13 @@ struct ExecutorOptions {
     // the call routes enough rows to each expert (gguf::iq1m_moe_matrix_pays), or (false) the
     // vector products.
     bool iq1m_matrix = true;
+    // GGUF NVFP4 routed experts of a wide call take NVFP4 activations on a device that runs the
+    // 120a code (gguf::moe_matrix_fp4); false keeps them on q8_1 (--nvfp4-w4a16, --nvfp4-w4a8-int).
+    bool nvfp4_a4 = true;
+    // GGUF NVFP4 routed experts in device banks run a decode call's projections on the BF16 tensor
+    // cores (ops::GgufMoeWeights::tensor_core); false keeps the q8_1 integer products
+    // (--nvfp4-w4a8-int).
+    bool nvfp4_tc = true;
     // Host- or disk-resident experts: device memory lent to the expert cache, split evenly over
     // the ranks; kAutoExpertCache starts at half of what each device has free less a margin,
     // which grow_expert_cache completes once startup has allocated the rest; 0 none (host
@@ -73,15 +81,30 @@ struct ExecutorOptions {
     // How the sparse-attention layers store their paged KV: any storage kv_cache_append writes
     // for two heads of 256.
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    // Sequence images start with the KV and pooled keys of their whole blocks of
+    // kImageBlockTokens positions, block after block, so later images of a state can share them
+    // (--host-cache-sharing); false keeps each layer's together.
+    bool image_blocks = false;
     // Positions of each sparse-attention layer's KV a sequence keeps in device memory; 0 keeps
     // all of them. Fewer than max_context streams those layers (ops/kv_stream.h): their paged KV
     // lives in pinned host memory, and the device keeps that many positions' blocks (at least
     // what one decode or verification call reads), the ones the indexer selected most recently.
     // A prompt chunk reads one layer's KV from a staging copy on the device.
     std::uint32_t kv_resident = 0;
+    // With kv_resident 0 on one device: the layers stream as with kDefaultKvResidentPositions when
+    // every position's KV would take more than half the device memory free after the weights, or
+    // half as many where a drafter runs and the indexer's pooled keys and a prompt chunk's scores
+    // would take more than half that memory, where the indexer also scores a chunk's queries in
+    // spans (--kv-resident auto with device experts), so a long context leaves room for the
+    // drafter and the workspace.
+    bool kv_resident_when_short = false;
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;
+    // The most drafts a context lookup proposes a round (0..15, with draft_tokens): a
+    // verification checks up to the wider of the two, while the drafter's rounds keep
+    // draft_tokens.
+    std::uint32_t lookup_tokens = 0;
     // The drafts come from the DFlash2 drafter the model was loaded with (one masked block over
     // a context ring of the target's features) instead of the MTP block.
     bool dflash2 = false;
@@ -92,6 +115,8 @@ struct ExecutorOptions {
     float draft_min_p = 0;
     // --gumbel-sampling: draft() may take samplers, whose rows' MTP block then draws its drafts.
     bool sampled_drafts = false;
+    // follow() may chain a lone sequence's next drafts to its verification.
+    bool follow_drafts = true;
     // YaRN past the model's native window (a factor above one), for the sparse-attention layers'
     // RoPE, their indexer's and the MTP block's alike; inactive keeps the unscaled rotation.
     ops::RopeYarn rope_yarn;
@@ -107,6 +132,15 @@ struct MediaItem {
     const qwen3_5::VisionItemControl* control = nullptr;
 };
 
+// One round of a prompt's media (Executor::set_media): the items it encoded, the prompt position
+// up to which their embeddings let the prompt prefill, and with a streamed tower the bytes of its
+// blocks the items uploaded.
+struct MediaRound {
+    std::size_t encoded = 0;
+    std::uint32_t ready = 0;
+    std::uint64_t streamed_bytes = 0;
+};
+
 // One sequence's prompt tokens in a packed prompt span (Executor::forward_pieces).
 struct PromptPiece {
     std::uint32_t sequence = 0;
@@ -114,6 +148,9 @@ struct PromptPiece {
     // Whether the piece leaves its last token's logits; a piece that does not end its prompt
     // need not (Executor::forward_pieces).
     bool logits = true;
+    // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end);
+    // 0 keeps the piece's own last window.
+    std::uint32_t state_at = 0;
 };
 
 struct SequenceSnapshot;
@@ -140,6 +177,9 @@ struct ExecutorMemory {
     std::uint64_t kv_bytes      = 0;
     std::uint64_t host_kv_bytes = 0;
     bool streamed_kv            = false;
+    // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
+    // workspace, in workspace_bytes, which one item's blocks and encode take.
+    std::uint64_t vision_window_bytes = 0;
     std::vector<Rank> ranks; // by device rank
 };
 
@@ -159,6 +199,9 @@ struct SequenceSnapshot {
     // The DFlash2 drafter: the sequence's context ring lane (every layer's K, then its V).
     DeviceBuffer ring;
     bool drafter_follows   = false;
+    // The state was computed without the loop adapter's LoopCD-Hidden (Executor::set_loop_cd);
+    // restore() sets the sequence so again.
+    bool loop_cd_off       = false;
     std::uint32_t position = 0;
     NgramContext context;
 };
@@ -171,6 +214,8 @@ struct SequenceImage {
     std::uint32_t position = 0;
     NgramContext context;
     bool drafter_follows = false;
+    // As SequenceSnapshot::loop_cd_off; load_image() sets the sequence so.
+    bool loop_cd_off = false;
 };
 
 class Executor {
@@ -191,6 +236,12 @@ public:
 
     // Empties the sequence: position zero, zero states, a fresh n-gram context.
     void reset(std::uint32_t sequence);
+    // Whether the loop adapter's LoopCD-Hidden corrects the sequence's tokens from its next pass
+    // on (off for a request with thinking off, docs/looped-qwen.md); on at startup. A state
+    // computed one way serves only prompts that run the same way: snapshots and images record it
+    // (loop_cd_off) and restoring them sets it. No effect without LoopCD-Hidden.
+    void set_loop_cd(std::uint32_t sequence, bool on);
+    [[nodiscard]] bool loop_cd_off(std::uint32_t sequence) const;
     // Discards a pass interrupted inside a layer, draining its row reads and device work before
     // releasing provisional state. The caller must discard this sequence's reusable prefix.
     void abort(std::uint32_t sequence);
@@ -210,6 +261,10 @@ public:
     // the automatic expert cache (host, disk or native host experts) what each device still has
     // free beyond `keep_free_bytes`, as more slots. No effect without one.
     void grow_expert_cache(std::uint64_t keep_free_bytes);
+    // After warm_up and every other allocation of startup: with device experts and streamed KV,
+    // where the executor started without a prompt span, gives it one from what device 0 has free
+    // beyond `keep_free_bytes`; prompt_step() and packs_prompts() then report it.
+    void add_history_span(std::uint64_t keep_free_bytes);
     // Device bytes, on the rank that took the most, of the CUDA Graphs the warm-up captured
     // (zero without CUDA Graphs).
     [[nodiscard]] std::uint64_t graph_bytes() const;
@@ -237,9 +292,14 @@ public:
     // step runs on in one span.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const std::int32_t> next = {},
-                 PromptCut cut = {});
+                 PromptCut cut = {}, std::uint32_t state_at = 0);
     // Whether forward_pieces() runs: prompt steps are layer-major spans.
     [[nodiscard]] bool packs_prompts() const noexcept;
+    // Called on the calling thread of forward() and forward_pieces() as a layer-major span has
+    // queued each layer: the layers done and the span's layers. With the experts off the GPU the
+    // host waits for each layer's routes, so the count follows the device within a layer. Empty:
+    // none.
+    void set_span_progress(std::function<void(std::uint32_t done, std::uint32_t layers)> progress);
     // The widest prompt chunk a span runs alone over the cache and the missed experts rather than
     // from the layer's copied experts (64 tokens without the lossy tail skip, else 8); 0 without
     // spans. A step of such chunks only copies the experts it misses.
@@ -281,32 +341,45 @@ public:
     // Copies the sequence's recurrent state into `out`, and back; both wait for the copies.
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
-    // Bytes of an image at `position`.
+    // Bytes of an image at `position`, and how many at its start every later image of the same
+    // state repeats (none without ExecutorOptions::image_blocks).
     [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const;
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
     // Copies the sequence's state into `pages`, host memory that holds image_bytes() of its
     // position in consecutive slices of `page_bytes` (the last one may be partly used): its live
     // state, or the state at `at`, a snapshot it took whose positions it has not written since.
-    // Returns the image's header once the copies are done.
+    // The pages before `first_page` hold their bytes already. Returns the image's header once the
+    // copies are done.
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes);
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page = 0);
+    // The lowest position the sequence moved back to since the last call or load_image(): the
+    // state before it is the one they left. 0 at first.
+    std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state; returns once the copies are done.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);
     // Vision: encodes the media of the prompt the sequence prefills next from its position (a
     // prefix of the prompt it holds, or none), whose image and video tokens then take the items'
     // merged embeddings in place of the token embedding; items wholly inside that prefix are not
-    // encoded again, and the merged-token limit counts the others. `rope_positions` holds the
-    // prompt's three RoPE position axes, axis-major [3, tokens]; every later position rotates at
-    // its index plus `rope_delta`. The embeddings are kept until another sequence's media replace
-    // them, so the prompt must be prefilled before that. Returns the items encoded, once the tower
-    // has run.
-    std::size_t set_media(std::uint32_t sequence, std::span<const MediaItem> items,
-                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta);
+    // encoded again. One round encodes the next items in order as far as the merged-token limit
+    // holds them; `ready` is the prompt's end once no item is left, else the token before the
+    // first one left (its vision start, so that no pass or draft reads its embeddings), and the
+    // prompt prefills to `ready` before the next round encodes from there. `rope_positions` holds
+    // the prompt's three RoPE position axes, axis-major [3, tokens]; every later position rotates
+    // at its index plus `rope_delta`. The embeddings are kept until another round or sequence's
+    // media replace them, so the prompt must be prefilled to `ready` before that. Returns once the
+    // tower has run.
+    MediaRound set_media(std::uint32_t sequence, std::span<const MediaItem> items,
+                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta);
     [[nodiscard]] bool vision() const noexcept;
 
     // Speculative decoding with the MTP block or the DFlash2 drafter; every call needs an
     // executor with drafts.
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification checks: the wider of draft_tokens() and the options'
+    // lookup_tokens; 0 without drafts.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     // Whether the sequence's drafter follows its tokens (the MTP block's state, which a prompt
     // that ends in media breaks until the sequence is reset, or the DFlash2 context ring); a
     // sequence drafts only from a position past its first.
@@ -335,13 +408,39 @@ public:
                         std::span<std::uint32_t> extents = {}, std::uint32_t steps = 0,
                         std::span<const ops::SamplingConfig> configs = {},
                         std::span<const std::int32_t> lengths       = {});
-    // Runs 1..draft_tokens() + 1 tokens of each sequence (its anchor, then its drafts) at its next
+    // The block drafter's probability of each draft of the last draft() call, row after row.
+    [[nodiscard]] std::span<const float> draft_probabilities() const noexcept;
+    // The widths, anchor included, at which a round of `batch` block-drafted sequences verifies all
+    // of them alike, from CUDA Graphs where the device had room for them, and the seconds the
+    // startup measured for such a round; empty where a round keeps each row's own width.
+    struct BatchWidth {
+        std::uint32_t width = 0;
+        double seconds      = 0;
+    };
+    [[nodiscard]] std::span<const BatchWidth> batch_widths(std::size_t batch) const noexcept;
+    // Runs 1..verify_tokens() + 1 tokens of each sequence (its anchor, then its drafts) at its next
     // positions without committing them, and leaves the logits of every token in logits(), one
     // column per token, sequence after sequence. The sequences' positions and states stay where
     // they were until commit(). `widths` gives each sequence's token count; without it every
     // sequence has the same width, tokens.size() / sequences.
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
+    // Chains the next round's drafts to the last verify(), of `sequence` alone, on the device: from
+    // the run of tokens its acceptance licenses (`licensed`, device I32 [its width], of which the
+    // first `count`, device I32 [1]; both written by work already queued on head_stream()) the MTP
+    // block runs the cells of the run and then draft_tokens() drafts, or the DFlash2 or DSpine
+    // drafter takes the run's features into its ring and drafts one block, without a wait on the
+    // host. A commit() of at most the run's tokens then leaves the drafter's state as its own
+    // cells or features would, and a draft() from the run's last token after it returns the chained
+    // drafts. With a sampling `sampler` the MTP block's are drawn as draft() draws them for a
+    // sequence of `length` tokens plus the run. Returns false, and queues nothing, where the
+    // sequence, the verification or the executor's placement has no such chain (device experts, one
+    // device, CUDA Graphs).
+    bool follow(std::uint32_t sequence, const Tensor& licensed, const Tensor& count,
+                std::int32_t length, const ops::SamplingConfig* sampler = nullptr);
+    // The next tokens of a request's text (its prompt, then what it generates): drafts through a
+    // proposal head may take the rare ones too (draft_mentions.h). No effect without such a head.
+    void mention(std::span<const std::int32_t> tokens);
     // Keeps the first `columns[i]` (1..its verified width) tokens of the last verify() of
     // `sequences[i]`, which lists the verified sequences in their order: each sequence's state is
     // then what feeding those tokens would have left, and its MTP block has run their cells (or

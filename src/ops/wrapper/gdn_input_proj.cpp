@@ -1,6 +1,7 @@
 #include "core/weight.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/gdn_input_proj.h"
+#include "ninfer/ops/batch_rows.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
@@ -32,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <span>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -80,11 +82,10 @@ struct ConvGeometry {
 };
 
 ConvGeometry require_snapshot_input(const Tensor& x, std::int32_t hidden) {
-    constexpr std::int32_t kMaximumBatch = 8;
     constexpr std::int32_t kMaximumWidth = 16;
     const std::int32_t width             = x.ne[1];
     const std::int32_t batch             = x.ne[2];
-    if (width <= 0 || batch <= 0 || batch > kMaximumBatch || (batch > 1 && width > kMaximumWidth)) {
+    if (!batch_rows_admitted(width, batch) || (batch > 1 && width > kMaximumWidth)) {
         throw std::invalid_argument("gdn_input_proj_conv_snapshot: unsupported B/W domain");
     }
     require_conv_tensor(x, hidden, width, batch, "gdn_input_proj_conv_snapshot", "x");
@@ -247,9 +248,8 @@ void require_parent_nonoverlap(const Weight& weight,
 
 void require_snapshot_capacity_domain(std::int32_t batch_size, std::int32_t min_width,
                                       std::int32_t max_width) {
-    constexpr std::int32_t kMaximumBatch = 8;
     constexpr std::int32_t kMaximumWidth = 16;
-    if (batch_size <= 0 || batch_size > kMaximumBatch || min_width <= 0 || max_width < min_width ||
+    if (min_width <= 0 || max_width < min_width || !batch_rows_admitted(max_width, batch_size) ||
         (batch_size > 1 && max_width > kMaximumWidth)) {
         throw std::invalid_argument("gdn_input_proj_conv_snapshot workspace: invalid B/W domain");
     }
@@ -474,7 +474,7 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
 // At T=5 that was 4.8 ms of a four-draft-token MTP round.
 void require_q4_q5_conv_admitted(std::int32_t tokens, std::int32_t batch_size) {
     if (!detail::q4_q5_gdn_input_admits({5120, 4096, 12288, 10240, 6144, 5120, tokens}) ||
-        batch_size <= 0 || batch_size > 8) {
+        !batch_rows_admitted(tokens, batch_size)) {
         throw std::invalid_argument(
             "Q4/Q5 GDN input conv: exact problem or column count is not admitted");
     }
@@ -1491,9 +1491,11 @@ PartGdnGeometry require_part_gdn(const PartProjectionWeights& weights) {
 }
 
 void part_gdn_project(const Tensor& x, const PartProjectionWeights& weights, Tensor& qkv,
-                      Tensor& z, WorkspaceArena& workspace, cudaStream_t stream) {
-    Tensor* const outputs[] = {&qkv, &z};
-    detail::project_parts(x, weights, outputs, workspace, stream);
+                      Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
+                      const void* vector_input, GraphBranch* z_branch) {
+    Tensor* const outputs[]       = {&qkv, &z};
+    GraphBranch* const branches[] = {nullptr, z_branch};
+    detail::project_parts(x, weights, outputs, workspace, stream, vector_input, branches);
 }
 
 } // namespace
@@ -1506,14 +1508,15 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(const PartProjectionWeights&
 }
 
 void gdn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& qkv, Tensor& z,
-                    WorkspaceArena& workspace, cudaStream_t stream) {
+                    WorkspaceArena& workspace, cudaStream_t stream, const void* vector_input,
+                    GraphBranch* z_branch) {
     const PartGdnGeometry rows = require_part_gdn(weights);
     const std::int32_t cols    = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("gdn_input_proj: T must be positive"); }
     require_matrix(x, rows.hidden, cols, "x");
     require_matrix(qkv, rows.qkv, cols, "qkv");
     require_matrix(z, rows.z, cols, "z");
-    part_gdn_project(x, weights, qkv, z, workspace, stream);
+    part_gdn_project(x, weights, qkv, z, workspace, stream, vector_input, z_branch);
 }
 
 std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
@@ -1532,7 +1535,8 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& 
                                   const Tensor& valid_columns, const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, WorkspaceArena& ws,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, const void* vector_input,
+                                  GraphBranch* z_branch) {
     const PartGdnGeometry rows  = require_part_gdn(weights);
     const ConvGeometry geometry = require_snapshot_input(x, rows.hidden);
     require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
@@ -1549,7 +1553,8 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& 
                              snapshot_base_slots, query, key, value, z, rows.query_key,
                              rows.query_key, rows.value, geometry, ws, stream,
                              [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
-                                 part_gdn_project(x_flat, weights, projected, z_flat, ws, stream);
+                                 part_gdn_project(x_flat, weights, projected, z_flat, ws, stream,
+                                                  vector_input, z_branch);
                              });
 }
 
@@ -1566,7 +1571,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& we
                                 const Tensor& conv_weight, const Tensor& conv_states,
                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
                                 Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
-                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream) {
+                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
+                                const void* vector_input, GraphBranch* z_branch) {
     const PartGdnGeometry rows  = require_part_gdn(weights);
     const ConvGeometry geometry = require_record_input(x, rows.hidden);
     require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
@@ -1586,7 +1592,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& we
     compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
                    query, key, value, z, geometry, workspace, stream,
                    [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
-                       part_gdn_project(x_flat, weights, record_flat, z_flat, workspace, stream);
+                       part_gdn_project(x_flat, weights, record_flat, z_flat, workspace, stream,
+                                        vector_input, z_branch);
                    });
 }
 
@@ -1612,5 +1619,87 @@ void project_pair(const Tensor& x, const Weight& qk_weight, const Weight& value_
 }
 
 } // namespace
+
+namespace {
+
+// The projected plane's geometry and its destinations' rows, which cover its channels.
+ConvGeometry require_projected(const Tensor& projected, const Tensor& query, const Tensor& key,
+                               const Tensor& value, const char* op) {
+    const std::int32_t channels = projected.ne[0];
+    const std::int32_t width    = projected.ne[1];
+    const std::int32_t batch    = projected.ne[2];
+    require_conv_tensor(projected, channels, width, batch, op, "projected plane");
+    if (query.ne[0] <= 0 || key.ne[0] <= 0 || value.ne[0] <= 0 ||
+        static_cast<std::int64_t>(query.ne[0]) + key.ne[0] + value.ne[0] != channels) {
+        throw std::invalid_argument(std::string(op) + ": destinations must cover the channels");
+    }
+    require_conv_tensor(query, query.ne[0], width, batch, op, "query");
+    require_conv_tensor(key, key.ne[0], width, batch, op, "key");
+    require_conv_tensor(value, value.ne[0], width, batch, op, "value");
+    return {width, batch, width * batch};
+}
+
+void require_projected_nonoverlap(std::span<const Tensor* const> tensors, const char* op) {
+    for (std::size_t lhs = 0; lhs < tensors.size(); ++lhs) {
+        if (tensors[lhs]->data == nullptr) { continue; }
+        for (std::size_t rhs = lhs + 1; rhs < tensors.size(); ++rhs) {
+            if (tensors[rhs]->data != nullptr && overlaps(*tensors[lhs], *tensors[rhs])) {
+                throw std::invalid_argument(std::string(op) + ": operands must not overlap");
+            }
+        }
+    }
+}
+
+} // namespace
+
+void gdn_projected_conv_snapshot(const Tensor& projected, const Tensor& conv_weight,
+                                 Tensor& conv_states, const Tensor& valid_columns,
+                                 const Tensor& initial_state_slots,
+                                 const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                                 Tensor& value, cudaStream_t stream) {
+    const char* op              = "gdn_projected_conv_snapshot";
+    const ConvGeometry geometry = require_projected(projected, query, key, value, op);
+    if (!batch_rows_admitted(geometry.width, geometry.batch)) {
+        throw std::invalid_argument(std::string(op) + ": unsupported B/W domain");
+    }
+    require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
+                              snapshot_base_slots, projected.ne[0], geometry);
+    // The two state selectors may name the same slots: a row's initial window may lie in its own
+    // reservation.
+    const std::array<const Tensor*, 8> tensors{&projected, &conv_weight, &conv_states,
+                                               &valid_columns, &initial_state_slots, &query,
+                                               &key, &value};
+    require_projected_nonoverlap(tensors, op);
+    for (const Tensor* tensor : std::array<const Tensor*, 6>{&projected, &conv_weight,
+                                                             &valid_columns, &query, &key,
+                                                             &value}) {
+        if (tensor->data != nullptr && overlaps(*tensor, snapshot_base_slots)) {
+            throw std::invalid_argument(std::string(op) + ": operands must not overlap");
+        }
+    }
+    detail::gdn_projected_conv_snapshot_launch(projected, conv_weight, conv_states, valid_columns,
+                                               initial_state_slots, snapshot_base_slots, query,
+                                               key, value, stream);
+}
+
+void gdn_projected_conv_record(const Tensor& conv_record, const Tensor& conv_weight,
+                               const Tensor& conv_states, const Tensor& valid_columns,
+                               const Tensor& initial_state_slots, Tensor& query, Tensor& key,
+                               Tensor& value, cudaStream_t stream) {
+    const char* op              = "gdn_projected_conv_record";
+    const ConvGeometry geometry = require_projected(conv_record, query, key, value, op);
+    if (geometry.width < 2 || geometry.width > 64 || geometry.batch > 8 ||
+        (geometry.batch > 1 && geometry.width > 16)) {
+        throw std::invalid_argument(std::string(op) + ": unsupported B/W domain");
+    }
+    require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
+                            conv_record.ne[0], geometry);
+    const std::array<const Tensor*, 8> tensors{&conv_record, &conv_weight, &conv_states,
+                                               &valid_columns, &initial_state_slots, &query,
+                                               &key, &value};
+    require_projected_nonoverlap(tensors, op);
+    detail::gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
+                                             initial_state_slots, query, key, value, stream);
+}
 
 } // namespace ninfer::ops

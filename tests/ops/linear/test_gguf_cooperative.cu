@@ -124,7 +124,10 @@ void product_case(int k) {
             const ninfer::ops::DeviceRouteForce force(key, schedule);
             checked(cudaMemcpy(out, initial.data(), initial.size() * sizeof(float),
                                cudaMemcpyHostToDevice));
-            vec_launch<Type>(args, T, Fused, nullptr);
+            VecJobs one{};
+            one.job[0] = args;
+            one.count  = 1;
+            vec_launch<Type>(one, T, Fused, nullptr);
             checked(cudaMemcpy(cooperative.data(), out, cooperative.size() * sizeof(float),
                                cudaMemcpyDeviceToHost));
             if (std::memcmp(scalar.data(), cooperative.data(), scalar.size() * sizeof(float)) != 0) {
@@ -483,6 +486,7 @@ void moe_decode_up_route_case(int chunk, bool prepared) {
         checked(cudaMemcpy(ids_device, ids, sizeof(ids), cudaMemcpyHostToDevice));
         ninfer::ops::gguf::MoeDecodePrepArgs prep{};
         prep.m = input_device;
+        prep.k = k;
         prep.tokens = slots;
         prep.ids = ids_device;
         prep.slots = slots;

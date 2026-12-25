@@ -16,6 +16,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 
 namespace ninfer::models::qwen4_exp {
@@ -247,6 +248,28 @@ PleWeights bind_ple_replica(Bindings& b, const TextConfig& c, const std::string&
     return out;
 }
 
+// Dense Qwen4's SwiGLU MLP of layer `p` (or the MTP block's), `intermediate` rows wide.
+DenseWeights bind_dense(Bindings& b, const TextConfig& c, const std::string& p,
+                        std::uint64_t intermediate) {
+    const std::uint64_t h = c.hidden_size;
+    const std::vector<std::string> input{p + "ffn_input"};
+    return {b.parameter(p + "mlp/gate", {intermediate, h}, input),
+            b.parameter(p + "mlp/up", {intermediate, h}, input),
+            b.parameter(p + "mlp/down", {h, intermediate}, {p + "mlp/product"})};
+}
+
+// Tensor parallelism: a rank's run of layer `p`'s MLP (TensorShare::ffn_begin): those rows of gate
+// and up and those input columns of down.
+DenseWeights bind_dense_share(Bindings& b, const TextConfig& c, const std::string& p,
+                              const TensorShare& share, std::size_t rank) {
+    const std::uint64_t h = c.hidden_size, i = c.intermediate_size;
+    const Range run{share.ffn_begin, share.ffn_end};
+    const std::vector<std::string> input{p + "ffn_input"};
+    return {b.piece(p + "mlp/gate", {i, h}, input, {}, rank, row_piece(run)),
+            b.piece(p + "mlp/up", {i, h}, input, {}, rank, row_piece(run)),
+            b.piece(p + "mlp/down", {h, i}, {p + "mlp/product"}, {}, rank, column_piece({run}))};
+}
+
 // The positions in (0, count) where every layer `allowed` lists cuts whole stored runs.
 template <class Allowed>
 std::vector<std::uint64_t> common_ends(std::uint64_t count, const TextConfig& c, MixerKind kind,
@@ -305,10 +328,11 @@ std::vector<double> shared_runs(const TextConfig& c, std::span<const std::uint64
     return out;
 }
 
-// Each rank's runs of every layer, by `split`: its Gated DeltaNet key heads and routed experts, and
-// its sparse-attention KV heads, which go to as many of the first ranks as the two heads allow, in
-// proportion to their weights. A run ends only where every layer's projections cut whole stored
-// runs: the key, value and gate rows, the convolution channels and the output projection's columns.
+// Each rank's runs of every layer, by `split`: its Gated DeltaNet key heads and routed experts
+// (dense Qwen4: MLP rows), and its sparse-attention KV heads, which go to as many of the first ranks
+// as the heads allow, in proportion to their weights. A run ends only where every layer's
+// projections cut whole stored runs: the key, value and gate rows, the convolution channels and the
+// output projection's columns.
 std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& c,
                                             std::span<const double> split) {
     const std::uint64_t h     = c.hidden_size;
@@ -352,27 +376,33 @@ std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& c,
     // the runs, and weights measured at startup move from one start to the next (two ranks at an
     // even split hold two and a half of its five tiles, which rounded to three or two by the
     // measurement's noise).
-    const std::uint64_t width = c.shared_expert_intermediate_size;
-    const std::uint64_t tile  = width / 128 >= split.size() ? 128 : 1;
-    std::vector<bool> shared_allowed(width + 1, true);
+    // Dense Qwen4's MLP rows end where every layer's gate and up rows and down columns cut whole
+    // stored runs, and follow the split's weights.
+    const std::uint64_t width = c.dense() ? c.intermediate_size : c.shared_expert_intermediate_size;
+    const std::string run_prefix = c.dense() ? "mlp/" : "moe/shared/";
+    const std::string product    = c.dense() ? "mlp/product" : "moe/shared/product";
+    const std::uint64_t tile     = !c.dense() && width / 128 >= split.size() ? 128 : 1;
+    std::vector<bool> run_allowed(width + 1, true);
     for (std::uint32_t layer = 0; layer < c.num_hidden_layers; ++layer) {
-        const std::string m  = "text/layers/" + std::to_string(layer) + "/moe/";
-        const auto gate_rows = b.row_ends(m + "shared/gate", {width, h});
-        const auto up_rows   = b.row_ends(m + "shared/up", {width, h});
-        const auto down      = b.column_ends(m + "shared/down", {h, width}, {m + "shared/product"});
+        const std::string m  = "text/layers/" + std::to_string(layer) + "/";
+        const auto gate_rows = b.row_ends(m + run_prefix + "gate", {width, h});
+        const auto up_rows   = b.row_ends(m + run_prefix + "up", {width, h});
+        const auto down      = b.column_ends(m + run_prefix + "down", {h, width}, {m + product});
         for (std::uint64_t at = 0; at <= width; ++at) {
-            shared_allowed[at] = shared_allowed[at] && gate_rows[at] && up_rows[at] && down[at];
+            run_allowed[at] = run_allowed[at] && gate_rows[at] && up_rows[at] && down[at];
         }
     }
-    std::vector<std::uint64_t> shared_ends;
+    std::vector<std::uint64_t> run_ends;
     for (std::uint64_t at = tile; at < width; at += tile) {
-        if (shared_allowed[at]) { shared_ends.push_back(at); }
+        if (run_allowed[at]) { run_ends.push_back(at); }
     }
     const std::size_t ranks    = split.size();
     // A latent MoE's ranks hold whole groups, which each layer cuts by its labels so that the
     // experts follow the split (latent_group_ends); the shared runs follow that share.
-    const auto experts         = expert_ends(c.num_experts, split);
-    const auto shared          = split_shares(width, shared_ends, shared_runs(c, experts));
+    const auto experts = c.dense() ? std::vector<std::uint64_t>(ranks + 1, 0)
+                                   : expert_ends(c.num_experts, split);
+    const auto runs    = c.dense() ? split_shares(width, run_ends, split)
+                                   : split_shares(width, run_ends, shared_runs(c, experts));
     const auto key_heads       = split_shares(c.linear_num_key_heads, key_ends, split);
     const std::size_t kv_ranks = std::min(ranks, kv_ends.size() + 1);
     const auto kv_heads        = split_shares(c.num_key_value_heads, kv_ends, split.first(kv_ranks));
@@ -382,8 +412,10 @@ std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& c,
         out[r].key_head_end   = static_cast<std::uint32_t>(key_heads[r + 1]);
         out[r].expert_begin   = static_cast<std::uint32_t>(experts[r]);
         out[r].expert_end     = static_cast<std::uint32_t>(experts[r + 1]);
-        out[r].shared_begin   = static_cast<std::uint32_t>(shared[r]);
-        out[r].shared_end     = static_cast<std::uint32_t>(shared[r + 1]);
+        auto& run_begin       = c.dense() ? out[r].ffn_begin : out[r].shared_begin;
+        auto& run_end         = c.dense() ? out[r].ffn_end : out[r].shared_end;
+        run_begin             = static_cast<std::uint32_t>(runs[r]);
+        run_end               = static_cast<std::uint32_t>(runs[r + 1]);
         if (r < kv_ranks) {
             out[r].kv_head_begin = static_cast<std::uint32_t>(kv_heads[r]);
             out[r].kv_head_end   = static_cast<std::uint32_t>(kv_heads[r + 1]);
@@ -427,7 +459,8 @@ ExpertLocation locate(const artifact::Reader& reader, const std::string& name, s
     return out;
 }
 
-// Zero bytes after each down bank; see bind_moe.
+// Zero bytes after each down bank, and after each latent gate and up bank; see bind_moe. A
+// 512-value NVFP4 activation step reads at most 448 values (252 bytes) past a row.
 constexpr std::uint64_t kExpertTail = 256;
 
 // Whether two parameters are stored in one object.
@@ -602,9 +635,12 @@ void bind_latent_experts(Bindings& b, const TextConfig& c, const std::string& p,
         out.up[e]   = b.piece(x + "up", {w, width}, {m + "latent/input"}, {}, rank, row_piece({0, w}));
         out.down[e] = b.piece(x + "down", {width, w}, {x + "product"}, {}, rank,
                               row_piece({0, width}));
-        for (const auto& part : b.at(out.down[e]).reference.binding.parts) {
-            if (is_gguf(b.binder.geometry(part.object).format)) {
-                b.binder.device_tail(part.object, kExpertTail);
+        // An NVFP4 activation's 512-value steps read past a gate or up row of `width` values too.
+        for (const WeightId id : {out.gate[e], out.up[e], out.down[e]}) {
+            for (const auto& part : b.at(id).reference.binding.parts) {
+                if (is_gguf(b.binder.geometry(part.object).format)) {
+                    b.binder.device_tail(part.object, kExpertTail);
+                }
             }
         }
     }
@@ -700,9 +736,14 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
         downs.push_back(out.shared_down);
     }
     // The expert matrix kernel reads a down row's 640 values in three 256-value steps, past the end
-    // of each bank's last row: zeros follow every down bank in device memory.
+    // of each bank's last row: zeros follow every down bank in device memory. With NVFP4
+    // activations it reads a latent gate or up row of 1792 or 1280 values in 512-value steps.
     if (residency == ExpertResidency::Device) {
         downs.insert(downs.end(), out.down.begin(), out.down.end());
+        if (c.latent_moe) {
+            downs.insert(downs.end(), out.gate.begin(), out.gate.end());
+            downs.insert(downs.end(), out.up.begin(), out.up.end());
+        }
     }
     for (const WeightId id : downs) {
         for (const auto& part : b.at(id).reference.binding.parts) {
@@ -737,6 +778,211 @@ void bind_shared_run(Bindings& b, const TextConfig& c, const std::string& p,
     }
 }
 
+// A loop adapter fits the model it was trained on: an overlay made for another stack width, or
+// one whose router updates score all 512 experts on an expert-pruned build, binds none of its
+// matrices there.
+void check_loop_geometry(const artifact::Binder& binder, const TextConfig& c) {
+    const LoopConfig& loop = *c.loop;
+    const auto& bindings   = binder.reader().directory().bindings;
+    const auto elements    = [&](const std::string& name) -> std::uint64_t {
+        const auto found = bindings.find("loop/" + name);
+        return found == bindings.end() ? 0 : found->second.elements;
+    };
+    const std::uint64_t width = std::uint64_t(c.hc_count) * c.hidden_size;
+    if (const std::uint64_t stored = elements("entry/state_norm"); stored != width) {
+        throw artifact::ArtifactError("the loop adapter's hyper-connection stack is " +
+                                      std::to_string(stored) + " values wide; this model's is " +
+                                      std::to_string(width));
+    }
+    for (std::uint32_t layer = loop.core_begin; layer < loop.coda_end; ++layer) {
+        const std::uint64_t rank = loop.core(layer) ? loop.router_rank : loop.coda_router_rank;
+        const std::uint64_t up =
+            elements("layers/" + std::to_string(layer) + "/moe/router_lora/up");
+        if (rank == 0 || up == 0 || up == rank * c.num_experts) { continue; }
+        throw artifact::ArtifactError(
+            "the loop adapter's router updates score " + std::to_string(up / rank) +
+            " experts a layer; this model routes " + std::to_string(c.num_experts) +
+            " (an adapter trained on the full model does not fit an expert-pruned build)");
+    }
+}
+
+// The loop adapter's parameters under loop/ (tools/convert/loop_adapter.py), every update the
+// artifact stores. With a tensor-parallel `share`, rank `rank`'s copy: each update's rows of the
+// outputs the rank projects (its Gated DeltaNet heads' q/k/v, z, a and b rows, its query, gate,
+// key and value rows, its run of the shared expert's gate and up) and its columns of the inputs
+// the rank holds (the output projections' and the shared expert's down), every other parameter
+// whole. A rank without KV heads binds no attention updates.
+LoopWeights bind_loop(Bindings& b, const TextConfig& c, std::size_t rank = 0,
+                      const TensorShare* share = nullptr) {
+    check_loop_geometry(b.binder, c);
+    const LoopConfig& loop = *c.loop;
+    const std::uint64_t h = c.hidden_size, slots = loop.gate_slots;
+    const std::uint64_t width = std::uint64_t(c.hc_count) * h;
+    const std::uint64_t kd    = std::uint64_t(c.linear_num_key_heads) * c.linear_key_head_dim;
+    const std::uint64_t vd    = std::uint64_t(c.linear_num_value_heads) * c.linear_value_head_dim;
+    const std::uint64_t nv    = c.linear_num_value_heads;
+    const std::uint64_t q     = std::uint64_t(c.num_attention_heads) * c.head_dim;
+    const std::uint64_t kv    = std::uint64_t(c.num_key_value_heads) * c.head_dim;
+    const std::uint64_t s     = c.shared_expert_intermediate_size;
+    const auto fp32 = [&](const std::string& name, const Shape& shape) {
+        if (rank == 0) { return b.direct("loop/" + name, shape, QType::FP32); }
+        return replica(b, "loop/" + name, shape, {}, QType::FP32, rank);
+    };
+    // The rows (an up matrix) or columns (a down matrix) of a share; empty: the whole parameter.
+    const auto piece = [&](const std::string& name, const Shape& shape, Piece::Cut cut,
+                           std::vector<Range> ranges) {
+        if (share == nullptr || ranges.empty()) { return fp32(name, shape); }
+        return b.piece("loop/" + name, shape, {}, QType::FP32, rank, Piece{cut, std::move(ranges)});
+    };
+    // Each role's rows of its up and columns of its down under `share`.
+    const auto share_ranges =
+        [&](LoopLoraRole role) -> std::pair<std::vector<Range>, std::vector<Range>> {
+        if (share == nullptr) { return {}; }
+        const std::uint64_t ratio = nv / c.linear_num_key_heads;
+        const std::uint64_t group = c.num_attention_heads / c.num_key_value_heads;
+        const Range key   = scaled(share->key_head_begin, share->key_head_end, c.linear_key_head_dim);
+        const Range heads = scaled(share->key_head_begin, share->key_head_end, ratio);
+        const Range value = scaled(heads.first, heads.second, c.linear_value_head_dim);
+        const Range query =
+            scaled(share->kv_head_begin * group, share->kv_head_end * group, c.head_dim);
+        const Range kv_rows = scaled(share->kv_head_begin, share->kv_head_end, c.head_dim);
+        const Range run{share->shared_begin, share->shared_end};
+        switch (role) {
+        case LoopLoraRole::GdnQkv:
+            return {{key, shifted(key, kd), shifted(value, 2 * kd)}, {}};
+        case LoopLoraRole::GdnZ: return {{value}, {}};
+        case LoopLoraRole::GdnA:
+        case LoopLoraRole::GdnB: return {{heads}, {}};
+        case LoopLoraRole::GdnOutput: return {{}, {value}};
+        case LoopLoraRole::Query: return {{query}, {}};
+        case LoopLoraRole::Key:
+        case LoopLoraRole::Value: return {{kv_rows}, {}};
+        case LoopLoraRole::AttentionOutput: return {{}, {query}};
+        case LoopLoraRole::Router: return {}; // every rank routes every token
+        case LoopLoraRole::SharedGate:
+        case LoopLoraRole::SharedUp: return {{run}, {}};
+        case LoopLoraRole::SharedDown: return {{}, {run}};
+        }
+        return {};
+    };
+    const auto gate = [&](const std::string& name, std::uint64_t columns) {
+        return qwen3_5::LoopGateWeights{fp32(name, {columns}), fp32(name + "_pass", {slots, columns}),
+                                        fp32(name + "_remaining", {slots, columns})};
+    };
+    LoopWeights out;
+    out.state_norm  = fp32("entry/state_norm", {width});
+    out.anchor_norm = fp32("entry/anchor_norm", {width});
+    out.down        = fp32("entry/down", {loop.entry_rank, 2 * width});
+    out.up          = fp32("entry/up", {width, loop.entry_rank});
+    out.state_gate  = gate("entry/state_gate", width);
+    out.mix_gate    = gate("entry/mix_gate", width);
+    // Each role's name, inputs and outputs.
+    const auto role_of = [&](LoopLoraRole role) -> std::tuple<const char*, std::uint64_t,
+                                                              std::uint64_t> {
+        switch (role) {
+        case LoopLoraRole::GdnQkv: return {"gdn/qkv_lora/", h, 2 * kd + vd};
+        case LoopLoraRole::GdnZ: return {"gdn/z_lora/", h, vd};
+        case LoopLoraRole::GdnA: return {"gdn/a_lora/", h, nv};
+        case LoopLoraRole::GdnB: return {"gdn/b_lora/", h, nv};
+        case LoopLoraRole::GdnOutput: return {"gdn/output_lora/", vd, h};
+        case LoopLoraRole::Query: return {"attention/query_lora/", h, q};
+        case LoopLoraRole::Key: return {"attention/key_lora/", h, kv};
+        case LoopLoraRole::Value: return {"attention/value_lora/", h, kv};
+        case LoopLoraRole::AttentionOutput: return {"attention/output_lora/", q, h};
+        case LoopLoraRole::Router: return {"moe/router_lora/", h, c.num_experts};
+        case LoopLoraRole::SharedGate: return {"moe/shared/gate_lora/", h, s};
+        case LoopLoraRole::SharedUp: return {"moe/shared/up_lora/", h, s};
+        case LoopLoraRole::SharedDown: return {"moe/shared/down_lora/", s, h};
+        }
+        return {"", 0, 0};
+    };
+    constexpr std::array kGdnRoles{LoopLoraRole::GdnQkv, LoopLoraRole::GdnZ, LoopLoraRole::GdnA,
+                                   LoopLoraRole::GdnB, LoopLoraRole::GdnOutput};
+    constexpr std::array kAttentionRoles{LoopLoraRole::Query, LoopLoraRole::Key,
+                                         LoopLoraRole::Value, LoopLoraRole::AttentionOutput};
+    constexpr std::array kMoeRoles{LoopLoraRole::Router, LoopLoraRole::SharedGate,
+                                   LoopLoraRole::SharedUp, LoopLoraRole::SharedDown};
+    const bool attends = share == nullptr || share->kv_head_end > share->kv_head_begin;
+    const bool shares_expert = share == nullptr || share->shared_end > share->shared_begin;
+    for (std::uint32_t layer = loop.core_begin; layer < loop.coda_end; ++layer) {
+        const bool core         = loop.core(layer);
+        const std::string p     = "layers/" + std::to_string(layer) + "/";
+        LoopLayerWeights& entry = out.layers.emplace_back();
+        if (core && std::binary_search(loop.mixer_layers.begin(), loop.mixer_layers.end(), layer)) {
+            entry.mixer = qwen3_5::LoopMixerWeights{
+                fp32(p + "mixer/norm", {width}), fp32(p + "mixer/down", {loop.mixer_rank, width}),
+                fp32(p + "mixer/up", {width, loop.mixer_rank}), gate(p + "mixer/kappa", width),
+                gate(p + "mixer/gamma", width)};
+        }
+        std::vector<LoopLoraRole> roles(kMoeRoles.begin(), kMoeRoles.end());
+        if (c.layer_types[layer] == MixerKind::GatedDeltaNet) {
+            roles.insert(roles.end(), kGdnRoles.begin(), kGdnRoles.end());
+        } else if (attends) {
+            roles.insert(roles.end(), kAttentionRoles.begin(), kAttentionRoles.end());
+        }
+        for (const LoopLoraRole role : roles) {
+            const bool router = role == LoopLoraRole::Router;
+            if (!shares_expert && !router &&
+                (role == LoopLoraRole::SharedGate || role == LoopLoraRole::SharedUp ||
+                 role == LoopLoraRole::SharedDown)) {
+                continue;
+            }
+            const std::uint64_t r = core   ? (router ? loop.router_rank : loop.lora_rank)
+                                    : router ? loop.coda_router_rank
+                                             : loop.coda_lora_rank;
+            const auto [label, inputs, outputs] = role_of(role);
+            const std::string name              = p + label;
+            if (r == 0 || !b.binder.contains("loop/" + name + "down")) { continue; }
+            const auto [up_rows, down_columns] = share_ranges(role);
+            qwen3_5::LoopLoraWeights lora;
+            lora.down = piece(name + "down", {r, inputs}, Piece::Cut::Columns, down_columns);
+            if (role == LoopLoraRole::Query) {
+                lora.up      = piece(name + "up_query", {outputs, r}, Piece::Cut::Rows, up_rows);
+                lora.up_gate = piece(name + "up_gate", {outputs, r}, Piece::Cut::Rows, up_rows);
+            } else {
+                lora.up = piece(name + "up", {outputs, r}, Piece::Cut::Rows, up_rows);
+            }
+            if (core && b.binder.contains("loop/" + name + "pass_gate")) {
+                lora.pass_gate      = fp32(name + "pass_gate", {slots, r});
+                lora.remaining_gate = fp32(name + "remaining_gate", {slots, r});
+            }
+            entry.lora[static_cast<std::size_t>(role)] = lora;
+        }
+    }
+    return out;
+}
+
+// Every loop adapter parameter of stored layer `layer`: its mixer and updates, and the entry's at
+// the core's first layer; they move with the layer to its stage.
+std::vector<WeightId> loop_layer_weights(const LoopWeights& weights, const LoopConfig& loop,
+                                         std::uint32_t layer) {
+    std::vector<WeightId> out;
+    const auto gate = [&](const qwen3_5::LoopGateWeights& g) {
+        out.insert(out.end(), {g.base, g.pass, g.remaining});
+    };
+    if (layer == loop.core_begin) {
+        out.insert(out.end(), {weights.state_norm, weights.anchor_norm, weights.down, weights.up});
+        gate(weights.state_gate);
+        gate(weights.mix_gate);
+    }
+    if (layer < loop.core_begin || layer >= loop.coda_end) { return out; }
+    const LoopLayerWeights& entry = weights.layers.at(layer - loop.core_begin);
+    if (entry.mixer) {
+        out.insert(out.end(), {entry.mixer->norm, entry.mixer->down, entry.mixer->up});
+        gate(entry.mixer->kappa);
+        gate(entry.mixer->gamma);
+    }
+    const WeightId none{};
+    for (const auto& lora : entry.lora) {
+        if (!lora) { continue; }
+        for (const WeightId id :
+             {lora->down, lora->up, lora->up_gate, lora->pass_gate, lora->remaining_gate}) {
+            if (!(id == none)) { out.push_back(id); }
+        }
+    }
+    return out;
+}
+
 PleWeights bind_ple(Bindings& b, const TextConfig& c, const std::string& p) {
     const std::uint64_t width = std::uint64_t(c.hc_count) * c.hidden_size;
     const std::string q = p + "ple/", input = p + "ple/embedding";
@@ -763,6 +1009,11 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     out.layer.attn_hc   = bind_hc(b, c, p + "attn_hc/", true);
     out.layer.mlp_hc    = bind_hc(b, c, p + "mlp_hc/", true);
     out.layer.mixer     = bind_attention(b, c, p);
+    if (c.dense()) {
+        out.layer.dense = bind_dense(b, c, p, mtp.intermediate_size);
+        out.final_mixer = bind_hc(b, c, "mtp/final_mixer/", false);
+        return out;
+    }
     TextConfig experts  = c;
     experts.num_experts = mtp.num_experts;
     // The MTP block keeps the base model's experts.
@@ -770,6 +1021,34 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     experts.expert_output_scales = false;
     out.layer.moe       = bind_moe(b, experts, p, residency, split);
     out.final_mixer     = bind_hc(b, c, "mtp/final_mixer/", false);
+    return out;
+}
+
+// The artifact's indexed proposal head over the public tokens, for the drafts of the MTP block or
+// the DFlash2 drafter, whose final hidden (`input`) it reads.
+ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t public_tokens,
+                              const std::string& input) {
+    const auto& proposal = b.binder.reader().directory().component("text").proposal;
+    if (!proposal) {
+        throw artifact::ArtifactError("--lm-head-draft: the artifact stores no proposal head");
+    }
+    if (!proposal->indexed || proposal->rows < 2 || proposal->rows > public_tokens) {
+        throw artifact::ArtifactError(
+            "the proposal head must index 2 to " + std::to_string(public_tokens) +
+            " public tokens");
+    }
+    ProposalWeights out;
+    out.rows      = static_cast<std::uint32_t>(proposal->rows);
+    out.head      = b.parameter("proposal/head", {proposal->rows, c.hidden_size}, {input});
+    out.token_ids = b.direct("proposal/token_ids", {proposal->rows}, QType::INT32);
+    std::set<std::int32_t> unique;
+    for (const auto id :
+         b.binder.values(b.at(out.token_ids).reference.binding, QType::INT32).integers()) {
+        if (id < 0 || std::uint32_t(id) >= public_tokens || !unique.insert(id).second) {
+            throw artifact::ArtifactError(
+                "proposal token IDs must be unique and in the public domain");
+        }
+    }
     return out;
 }
 
@@ -790,9 +1069,15 @@ std::vector<WeightId> layer_weights(const LayerWeights& layer, bool with_experts
                                a->key_norm, a->index_query, a->index_key, a->index_query_norm,
                                a->index_key_norm});
     }
+    if (layer.dense) {
+        out.insert(out.end(), {layer.dense->gate, layer.dense->up, layer.dense->down});
+    }
     const MoeWeights& m = layer.moe;
     if (m.expert_scales) { out.push_back(*m.expert_scales); }
-    out.insert(out.end(), {m.router, m.shared_score, m.shared_gate, m.shared_up, m.shared_down});
+    if (!layer.dense) {
+        out.insert(out.end(),
+                   {m.router, m.shared_score, m.shared_gate, m.shared_up, m.shared_down});
+    }
     if (m.latent) {
         out.insert(out.end(), {m.latent->encode, m.latent->decode, m.latent->labels});
         if (m.latent->expert_scales) { out.push_back(*m.latent->expert_scales); }
@@ -870,6 +1155,7 @@ std::vector<WeightId> dflash2_parameters(const DFlash2Weights& d) {
                     l.context_value, l.query_norm, l.key_norm, l.output, l.gate, l.up, l.down,
                     l.attention_base, l.attention_projection, l.mlp_base, l.mlp_projection});
     }
+    if (d.proposal) { out.insert(out.end(), {d.proposal->head, d.proposal->token_ids}); }
     return out;
 }
 
@@ -877,6 +1163,7 @@ std::vector<WeightId> mtp_parameters(const MtpWeights& mtp, bool with_experts) {
     std::vector<WeightId> out = layer_weights(mtp.layer, with_experts);
     out.insert(out.end(), {mtp.embedding_norm, mtp.hidden_norm, mtp.fc_embedding, mtp.fc_hidden,
                            mtp.final_mixer.norm, mtp.final_mixer.down, mtp.final_mixer.up});
+    if (mtp.proposal) { out.insert(out.end(), {mtp.proposal->head, mtp.proposal->token_ids}); }
     return out;
 }
 
@@ -926,6 +1213,52 @@ StagePlan balanced_stages(std::span<const std::uint64_t> layer_bytes, std::uint6
     return StagePlan(layers, std::move(boundaries));
 }
 
+// balanced_stages with a loop adapter's core as one unit of its layers' bytes: every pass of a
+// looping core runs on one device.
+StagePlan balanced_core_stages(std::span<const std::uint64_t> layer_bytes,
+                               std::uint64_t first_extra, std::uint64_t last_extra,
+                               std::size_t ranks, const LoopConfig* loop) {
+    if (loop == nullptr || !loop->looping()) {
+        return balanced_stages(layer_bytes, first_extra, last_extra, ranks);
+    }
+    std::vector<std::uint64_t> units;
+    std::vector<std::uint32_t> ends; // the stored layers each unit ends before
+    for (std::uint32_t i = 0; i < layer_bytes.size(); ++i) {
+        if (loop->core(i) && i != loop->core_begin) {
+            units.back() += layer_bytes[i];
+            ends.back() = i + 1;
+            continue;
+        }
+        units.push_back(layer_bytes[i]);
+        ends.push_back(i + 1);
+    }
+    if (units.size() < ranks) {
+        throw std::invalid_argument("the layers outside the loop core cannot give each of the " +
+                                    std::to_string(ranks) + " stages one");
+    }
+    const StagePlan plan = balanced_stages(units, first_extra, last_extra, ranks);
+    std::vector<std::uint32_t> boundaries;
+    for (std::size_t stage = 0; stage < plan.stages(); ++stage) {
+        boundaries.push_back(ends[plan.stage_end(stage) - 1]);
+    }
+    return StagePlan(static_cast<std::uint32_t>(layer_bytes.size()), std::move(boundaries));
+}
+
+// Every pass of a looping core runs on one device: a pipeline stage may begin at the core's first
+// layer or after its last, never inside it.
+void check_loop_stages(const LoopConfig& loop, const StagePlan& stages) {
+    for (std::size_t stage = 1; stage < stages.stages(); ++stage) {
+        const std::uint32_t begin = stages.stage_begin(stage);
+        if (loop.splits_core(begin)) {
+            throw std::invalid_argument(
+                "--stage-layers: stage " + std::to_string(stage) + " begins at layer " +
+                std::to_string(begin) + ", inside the loop core (layers " +
+                std::to_string(loop.core_begin) + "-" + std::to_string(loop.core_end - 1) +
+                "), whose passes run on one device");
+        }
+    }
+}
+
 } // namespace
 
 Model::Model(TextConfig config, LoadOptions options, TextWeights weights, StagePlan stages,
@@ -971,11 +1304,16 @@ std::vector<double> default_tensor_split(const artifact::Reader& reader, const L
         reader,
         [&](std::string_view name) {
             return name.starts_with("text/") || (options.mtp && name.starts_with("mtp/")) ||
+                   (options.proposal && name.starts_with("proposal/")) ||
                    (options.dflash2 && name.starts_with("dflash2/")) ||
                    (options.vision && name.starts_with("vision/"));
         },
         [](std::string_view name) {
-            return name.starts_with("text/") && name.find("/moe/experts/") != std::string_view::npos;
+            // What the split divides: the routed experts, or dense Qwen4's MLP rows (the mixers'
+            // heads divide with them; the MLP is the bulk of a dense layer).
+            return name.starts_with("text/") &&
+                   (name.find("/moe/experts/") != std::string_view::npos ||
+                    name.find("/mlp/") != std::string_view::npos);
         },
         rank_free, speed);
 }
@@ -1013,7 +1351,14 @@ bool is_qwen4_exp(const artifact::Reader& reader) {
     const auto& config = text->second.config;
     return config.is_object() && config.contains("architectures") &&
            config.at("architectures").is_array() && config.at("architectures").size() == 1 &&
-           config.at("architectures")[0] == "Qwen4ExpForCausalLM";
+           (config.at("architectures")[0] == "Qwen4ExpForCausalLM" ||
+            config.at("architectures")[0] == "Qwen4ForCausalLM");
+}
+
+const char* family_name(const TextConfig& config) noexcept {
+    if (config.dense()) { return "dense Qwen4"; }
+    // A MoE model at hidden 2048 is Qwen4-35B-A3B; Flash-Next and Edge0 run at 2560.
+    return config.hidden_size == 2048 ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
 }
 
 // Host GGUF experts (Residency::PinnedOrFiles): when the pinned block holds every one, they stay
@@ -1022,7 +1367,8 @@ bool is_qwen4_exp(const artifact::Reader& reader) {
 // holds it (ExpertLocation::pinned) and read from the files where it does not; the residency
 // becomes Disk.
 void settle_host_experts(TextWeights& weights, std::optional<MtpWeights>& mtp,
-                         const std::vector<BoundWeight>& bound, LoadOptions& options) {
+                         const std::vector<BoundWeight>& bound, LoadOptions& options,
+                         const artifact::MaterializedArtifact& backing) {
     std::vector<MoeWeights*> blocks;
     for (auto& layer : weights.layers) { blocks.push_back(&layer.moe); }
     if (mtp) { blocks.push_back(&mtp->layer.moe); }
@@ -1052,7 +1398,13 @@ void settle_host_experts(TextWeights& weights, std::optional<MtpWeights>& mtp,
                 for (std::size_t e = 0; e < ids->size(); ++e) {
                     const auto& view = bound.at((*ids)[e].index).view;
                     if (!view.parts.empty()) {
-                        (*places)[e].pinned = static_cast<const std::byte*>(native_weight(view).qdata);
+                        auto& location = (*places)[e];
+                        location.pinned = static_cast<const std::byte*>(native_weight(view).qdata);
+                        location.pinned_device = static_cast<const std::byte*>(
+                            backing.pinned_device_alias(location.pinned, std::size_t(location.bytes)));
+                        if (!location.pinned_device) {
+                            throw artifact::ArtifactError("pinned expert is outside the pinned block");
+                        }
                     }
                 }
                 ids->clear();
@@ -1069,10 +1421,17 @@ void settle_host_experts(TextWeights& weights, std::optional<MtpWeights>& mtp,
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
                                   DeviceContext& device, const StartupObserver* observer) {
     if (!is_qwen4_exp(reader)) {
-        throw artifact::ArtifactError("the artifact's text component is not Qwen4ExpForCausalLM");
+        throw artifact::ArtifactError(
+            "the artifact's text component is not Qwen4ExpForCausalLM or Qwen4ForCausalLM");
     }
+    TextConfig config = parse_text_config(reader.directory(), options.loop_depth);
+    const std::string family = family_name(config);
     if (options.ranks == 0 || options.ranks != device.size()) {
-        throw std::invalid_argument("Qwen3.8-Flash-Next stages must match the device ranks");
+        throw std::invalid_argument(family + " stages must match the device ranks");
+    }
+    if (config.dense() && options.experts != ExpertResidency::Device) {
+        throw std::invalid_argument("dense Qwen4 has no routed experts: --expert-residency "
+                                    "host and disk apply to MoE models");
     }
     const bool tensor_parallel = !options.tensor_split.empty();
     if (tensor_parallel) {
@@ -1081,15 +1440,14 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                 "tensor parallelism needs one share per device rank and at least two ranks");
         }
         if (options.experts != ExpertResidency::Device) {
-            throw std::invalid_argument(
-                "--tensor-parallel divides Qwen3.8-Flash-Next's layers over "
-                "the devices: it needs --expert-residency device");
+            throw std::invalid_argument("--tensor-parallel divides " + family +
+                                        "'s layers over the devices: it needs "
+                                        "--expert-residency device");
         }
         if (!options.stage_layers.empty()) {
             throw std::invalid_argument("--tensor-parallel and --stage-layers exclude each other");
         }
     }
-    TextConfig config = parse_text_config(reader.directory().component("text").config);
     artifact::Binder binder(reader);
     std::optional<qwen3_5::VisionConfig> vision_config;
     if (options.vision) {
@@ -1099,6 +1457,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                         "(--components text,vision)");
         }
         vision_config = qwen3_5::parse_vision_config(reader.directory());
+    }
+    if (options.proposal && !options.mtp && !options.dflash2) {
+        throw std::invalid_argument("--lm-head-draft drafts with the MTP block or the DFlash2 "
+                                    "drafter (--spec mtp|dflash2)");
     }
     std::optional<MtpConfig> mtp_config;
     if (options.mtp) {
@@ -1125,18 +1487,23 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                         "parallelism, not over pipeline stages");
         }
         if (options.mtp || options.dflash2) {
-            throw std::invalid_argument("Qwen3.8-Flash-Next drafts with one drafter: its MTP "
-                                        "block, its DFlash2 drafter or a DSpine drafter");
+            throw std::invalid_argument(family + " drafts with one drafter: its MTP block, its "
+                                        "DFlash2 drafter or a DSpine drafter");
         }
         dspine::check_target(dspine::read_config(options.dspine), config.hidden_size,
-                             config.vocab_size, config.num_hidden_layers, "Qwen3.8-Flash-Next");
+                             config.vocab_size, config.num_hidden_layers, family.c_str());
     }
     FrontendResources resources = bind_resources(binder, config, options.vision);
     Bindings b(binder);
 
     TextWeights weights;
-    weights.token_embedding =
-        b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size});
+    if (options.host_embedding && tensor_parallel) {
+        throw std::invalid_argument(family + ": --embedding-residency host runs on one device or "
+                                             "pipeline stages, not with --tensor-parallel");
+    }
+    weights.token_embedding = b.parameter(
+        "text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {},
+        options.host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
     std::vector<std::string> head_uses{"text/final_hidden"};
     if (mtp_config) { head_uses.emplace_back("mtp/final_hidden"); }
     if (tensor_parallel) {
@@ -1184,10 +1551,19 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             layer.mixer = tensor_parallel ? bind_attention_share(b, config, p, shares[0], 0)
                                           : bind_attention(b, config, p);
         }
-        layer.moe = bind_moe(b, config, p, options.experts, options.tensor_split);
-        if (tensor_parallel) { bind_shared_run(b, config, p, shares[0], 0, layer.moe); }
+        if (config.dense()) {
+            layer.dense = tensor_parallel
+                              ? bind_dense_share(b, config, p, shares[0], 0)
+                              : bind_dense(b, config, p, config.intermediate_size);
+        } else {
+            layer.moe = bind_moe(b, config, p, options.experts, options.tensor_split);
+            if (tensor_parallel) { bind_shared_run(b, config, p, shares[0], 0, layer.moe); }
+        }
         if (ple_layer(i)) { layer.ple = bind_ple(b, config, p); }
         weights.layers.push_back(std::move(layer));
+    }
+    if (config.loop) {
+        weights.loop = bind_loop(b, config, 0, tensor_parallel ? &shares[0] : nullptr);
     }
     // Every other rank's replicas and runs of each layer.
     for (std::size_t rank = 1; tensor_parallel && rank < options.ranks; ++rank) {
@@ -1210,6 +1586,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             } else if (share.kv_head_end > share.kv_head_begin) {
                 layer.mixer = bind_attention_share(b, config, p, share, rank);
             }
+            if (config.dense()) {
+                layer.dense = bind_dense_share(b, config, p, share, rank);
+                if (ple_layer(i)) { layer.ple = bind_ple_replica(b, config, p, rank); }
+                layers.push_back(std::move(layer));
+                continue;
+            }
             layer.moe.router =
                 replica(b, m + "router", {config.num_experts, config.hidden_size}, {input}, {}, rank);
             layer.moe.shared_score =
@@ -1223,16 +1605,32 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             layers.push_back(std::move(layer));
         }
         weights.rank_layers.push_back(std::move(layers));
+        if (config.loop) { weights.rank_loop.push_back(bind_loop(b, config, rank, &share)); }
     }
     std::optional<MtpWeights> mtp_weights;
-    if (mtp_config) { mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {}); }
+    if (mtp_config) {
+        mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {});
+        if (options.proposal) {
+            mtp_weights->proposal =
+                bind_proposal(b, config, resources.public_token_count, "mtp/final_hidden");
+        }
+    }
     std::optional<DFlash2Weights> dflash2_weights;
-    if (dflash2_config) { dflash2_weights = bind_dflash2(b, config, *dflash2_config); }
-    // The tower stays on rank 0, with the token embedding its output joins.
+    if (dflash2_config) {
+        dflash2_weights = bind_dflash2(b, config, *dflash2_config);
+        if (options.proposal) {
+            dflash2_weights->proposal =
+                bind_proposal(b, config, resources.public_token_count, "dflash2/final_hidden");
+        }
+    }
+    // The tower stays on rank 0, with the token embedding its output joins, or in pinned host
+    // memory when streamed through an overlay window (--vision-residency overlay).
     std::optional<qwen3_5::VisionWeights> vision_weights;
     if (vision_config) {
+        const auto vision_residency =
+            options.vision_overlay ? artifact::Residency::Pinned : artifact::Residency::Device;
         vision_weights = qwen3_5::loading::bind_vision(b, *vision_config, config.hidden_size,
-                                                       artifact::Residency::Device);
+                                                       vision_residency);
     }
 
     // The stage split: what was asked, or the even split of the bytes each device would hold.
@@ -1247,8 +1645,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         } else {
             std::set<std::size_t> seen;
             std::vector<std::uint64_t> layer_bytes;
-            for (const auto& layer : weights.layers) {
-                const auto ids = layer_weights(layer, device_experts);
+            for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                auto ids = layer_weights(weights.layers[i], device_experts);
+                if (weights.loop) {
+                    const auto loop = loop_layer_weights(*weights.loop, *config.loop, i);
+                    ids.insert(ids.end(), loop.begin(), loop.end());
+                }
                 layer_bytes.push_back(stored_bytes(b, ids, seen));
             }
             const std::vector<WeightId> first{weights.token_embedding};
@@ -1262,13 +1664,20 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                 const auto drafter = dflash2_parameters(*dflash2_weights);
                 last.insert(last.end(), drafter.begin(), drafter.end());
             }
-            stages = balanced_stages(layer_bytes, stored_bytes(b, first, seen),
-                                     stored_bytes(b, last, seen), options.ranks);
+            stages = balanced_core_stages(layer_bytes, stored_bytes(b, first, seen),
+                                          stored_bytes(b, last, seen), options.ranks,
+                                          config.loop ? &*config.loop : nullptr);
         }
+        if (config.loop) { check_loop_stages(*config.loop, stages); }
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
             const std::size_t rank = stages.placement(i).stage;
             for (const WeightId id : layer_weights(weights.layers[i], device_experts)) {
                 b.place(id, rank);
+            }
+            if (weights.loop) {
+                for (const WeightId id : loop_layer_weights(*weights.loop, *config.loop, i)) {
+                    b.place(id, rank);
+                }
             }
         }
         b.place(weights.token_embedding, 0);
@@ -1288,7 +1697,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
 
     InstanceInfo info;
-    info.name = reader.directory().metadata.value("name", std::string("Qwen3.8-Flash-Next"));
+    info.name = reader.directory().metadata.value("name", family);
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
@@ -1299,11 +1708,19 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
-    auto backing = artifact::materialize(reader, std::move(materialization), device, observer,
-                                         nullptr, {.files_after_bytes = options.expert_host_bytes});
+    auto backing = artifact::materialize(
+        reader, std::move(materialization), device, observer, nullptr,
+        {.files_after_bytes    = options.expert_host_bytes,
+         .device_shortage_hint =
+             qwen3_5::loading::device_experts_hint(options.experts, !config.dense())});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
+    std::optional<qwen3_5::VisionOverlayLayout> vision_overlay;
+    if (vision_weights && options.vision_overlay) {
+        vision_overlay = qwen3_5::loading::vision_overlay_layout(*vision_weights, bound,
+                                                                 backing.pinned_block());
+    }
     LoadOptions settled = options;
-    settle_host_experts(weights, mtp_weights, bound, settled);
+    settle_host_experts(weights, mtp_weights, bound, settled, backing);
     auto model           = std::unique_ptr<Model>(
         new Model(std::move(config), std::move(settled), std::move(weights), std::move(stages),
                   std::move(bound), std::move(resources), std::move(info), std::move(backing)));
@@ -1311,6 +1728,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->replicas_       = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->vision_config_  = std::move(vision_config);
     model->vision_weights_ = std::move(vision_weights);
+    model->vision_overlay_ = std::move(vision_overlay);
     model->mtp_config_     = std::move(mtp_config);
     model->mtp_weights_    = std::move(mtp_weights);
     model->dflash2_config_  = std::move(dflash2_config);

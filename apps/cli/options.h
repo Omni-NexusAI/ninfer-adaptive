@@ -29,6 +29,7 @@ struct Options {
     std::uint32_t max_new        = 128;
     std::uint32_t max_context    = 2048;
     KvCapacityPolicy kv_capacity = KvCapacityPolicy::explicit_capacity(2048);
+    KvHostTier kv_host_tier;     // --kv-host-mib
     std::uint32_t prefill_chunk  = 0; // 0: the Engine's automatic chunk
     int device                   = 0;
     // Several ids split the model's layers into one pipeline stage per device, the first also
@@ -41,6 +42,7 @@ struct Options {
     // The relative size of each device's tensor-parallel share. Empty lets the engine choose.
     std::vector<double> tensor_split;
     ninfer::TensorAttention tensor_attention = ninfer::TensorAttention::Heads;
+    ninfer::ExpertPlacement expert_placement = ninfer::ExpertPlacement::Contiguous;
     ninfer::TensorParallelTransport tensor_parallel_transport =
         ninfer::TensorParallelTransport::Auto;
     ninfer::TensorParallelPartials tensor_parallel_prompt_partials =
@@ -55,11 +57,13 @@ struct Options {
 
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     bool kv_cache_automatic = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
+    LoopKvCache loop_kv     = LoopKvCache::PerPass; // Inkling 2: --loop-kv
+    LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-omega, --loop-cd-ref
     SpeculativeOptions speculative;
     bool enable_vision  = false;
     VisionResidency vision_residency       = VisionResidency::Resident;
     std::uint32_t vision_max_merged_tokens = 16384;
-    bool use_cuda_graph = true;
+    CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4     = false;
     bool lm_head_q6     = false;
@@ -94,6 +98,8 @@ struct Options {
 
     std::vector<TokenId> stop_token_ids;
     std::vector<StopString> stop_strings;
+    // --bad-word: text the reply never contains (ExecutionOptions::bad_words).
+    std::vector<std::string> bad_words;
 
     // Omitted fields are resolved from the loaded model and rendered prompt mode by Engine.
     SamplingOverrides sampling;

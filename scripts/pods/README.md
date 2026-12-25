@@ -131,10 +131,10 @@ python3.11 scripts/pods/harness.py start build scripts/pods/build.sh --after boo
 `serve_ab.py PLAN.json --out DIR` runs ninfer-serve configurations interleaved: round r starts at
 configuration r mod n, each start passes over the prompts `repeat` times, and every request is
 greedy with EOS ignored. It records decode and prefill rates, time to first token, the expert
-cache's hits and bytes moved, and each answer's digest, and writes a per-configuration summary with
-ranges and the change against the first configuration. Servers run in their own process group and
-are ended on exit or SIGTERM, so `stop-job` leaves none behind. Stage the plan and any prompt files
-with `--input`.
+cache's hits and bytes moved, and each answer's digest over its reasoning and its content, and
+writes a per-configuration summary with ranges and the change against the first configuration.
+Servers run in their own process group and are ended on exit or SIGTERM, so `stop-job` leaves none
+behind. Stage the plan and any prompt files with `--input`.
 
 `residency_check.sh` (MODEL and TABLE in the environment) scores the first 40 KB of the WikiText
 stream with host and with disk experts and fails unless the two agree exactly. Run it after any
@@ -191,8 +191,10 @@ Keep model deletion separate from upload; a failed backup does not authorize del
 Large artifact work that needs no GPU runs on a CPU Pod: `runpod_cpu.py create` provisions a 4-vCPU
 Pod with a temporary volume (select `.local/pods/runpod-cpu/pod.json` with `NINFER_POD_STATE`), the
 same harness deploys and runs on it, and `runpod_cpu.py destroy` deletes only that Pod and volume
-once a local `cleanup-approved.json` receipt authorizes it. Model weights stay on the remote Linux
-host; the release scripts refuse macOS and paths outside `/workspace`, hash-check every source,
+once a local `cleanup-approved.json` receipt authorizes it. The script uses REST v2 through
+`~/runpod/pod-lib.sh`; its local guard stops the Pod two hours after creation, and `stop`,
+`destroy` and the guard itself remove its launchd job on macOS. Model weights stay on the remote
+Linux host; the release scripts refuse macOS and paths outside `/workspace`, hash-check every source,
 read back every output object before uploading it, and record the local SHA-256, the remote hash
 and the size before deleting temporary copies. A successful upload does not establish GPU
 qualification.

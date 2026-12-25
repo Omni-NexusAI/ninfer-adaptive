@@ -65,8 +65,8 @@ ninfer::SamplingOverrides resolve_sampling_overrides(const SamplingParams& reque
         !finite(sampling.presence_penalty) || !finite(sampling.frequency_penalty)) {
         invalid_sampling("sampling parameters must be finite", "sampling");
     }
-    if (sampling.temperature && (*sampling.temperature < 0.0F || *sampling.temperature > 2.0F)) {
-        invalid_sampling("temperature must be in [0,2]", "temperature");
+    if (sampling.temperature && *sampling.temperature < 0.0F) {
+        invalid_sampling("temperature must not be negative", "temperature");
     }
     if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
         invalid_sampling("top_p must be in [0,1]", "top_p");
@@ -77,14 +77,6 @@ ninfer::SamplingOverrides resolve_sampling_overrides(const SamplingParams& reque
     if (sampling.top_k) { sampling.top_k = clamp_request_top_k(*sampling.top_k); }
     if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {
         invalid_sampling("min_p must be in [0,1]", "min_p");
-    }
-    if (sampling.presence_penalty &&
-        (*sampling.presence_penalty < -2.0F || *sampling.presence_penalty > 2.0F)) {
-        invalid_sampling("presence_penalty must be in [-2,2]", "presence_penalty");
-    }
-    if (sampling.frequency_penalty &&
-        (*sampling.frequency_penalty < -2.0F || *sampling.frequency_penalty > 2.0F)) {
-        invalid_sampling("frequency_penalty must be in [-2,2]", "frequency_penalty");
     }
     if (server.greedy) { sampling.temperature = 0.0F; }
     return sampling;
@@ -230,6 +222,7 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         .requested_preserve_thinking = preserve,
         .chat_template_kwargs_json   = kwargs.dump(),
     };
+    result.structured_output_instruction = server.structured_output_instruction;
     // The server's default effort yields to everything the request decides: its own thinking
     // switch, a forced call, and an assistant prefill.
     std::optional<RequestedReasoningEffort> applied = effort;
@@ -419,7 +412,9 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
         };
         input.context_cache.markers.insert(input.context_cache.markers.begin(), automatic);
     }
-    product::apply_structured_output_instruction(input, request.structured_output);
+    if (semantics.structured_output_instruction) {
+        product::apply_structured_output_instruction(input, request.structured_output);
+    }
     return input;
 }
 
@@ -485,6 +480,7 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
             options.execution.post_thinking_sampling->presence_penalty = 0.0F;
         }
     }
+    options.execution.bad_words      = request.bad_words;
     options.execution.logprobs       = request.logprobs;
     options.execution.readout_tokens = request.readout_tokens;
     options.execution.speculative_drafting = request.speculative_drafting;

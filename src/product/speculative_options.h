@@ -114,9 +114,16 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw OptionConflict({"ngram-draft-tokens", "spec"},
                              "ngram drafting requires --spec mtp|dflash|dflash2|dspine");
     }
-    if (options.mtp_attention_window != 0 &&
+    if (options.lookup_draft_tokens > 15) {
+        throw std::invalid_argument("--lookup-draft-tokens takes 1..15");
+    }
+    if (options.lookup_draft_tokens != 0 && options.lookup_ngram == 0) {
+        throw OptionConflict({"lookup-draft-tokens", "lookup-ngram"},
+                             "--lookup-draft-tokens requires --lookup-ngram");
+    }
+    if (options.mtp_attention_window.value_or(0) != 0 &&
         (options.backend != SpeculativeBackend::Mtp ||
-         options.mtp_attention_window < options.draft_tokens + 1)) {
+         *options.mtp_attention_window < options.draft_tokens + 1)) {
         throw OptionConflict(
             {"mtp-attention-window", "spec", "draft-tokens"},
             "--mtp-attention-window requires --spec mtp and at least --draft-tokens + 1 keys");
@@ -133,22 +140,28 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     }
     switch (options.backend) {
     case SpeculativeBackend::None:
-        // Without --spec, --draft-tokens sizes a context lookup's proposals (Flint, DeepSeek-V4.1);
-        // the model's Engine checks that it drafts by lookup alone and the range it verifies.
-        if ((options.draft_tokens != 0 && options.lookup_ngram == 0) ||
-            options.proposal_head != ProposalHead::Auto) {
-            throw OptionConflict({"lm-head-draft", "draft-tokens", "lookup-ngram", "spec"},
-                                 "--lm-head-draft, --full-draft-head and --draft-tokens without "
-                                 "--lookup-ngram require --spec mtp|dflash|dflash2|dspark|dspine");
+        // --draft-tokens sizes a drafter's rounds; a context lookup's take --lookup-draft-tokens.
+        if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Auto) {
+            throw OptionConflict({"lm-head-draft", "draft-tokens", "spec"},
+                                 "--lm-head-draft, --full-draft-head and --draft-tokens require "
+                                 "--spec mtp|dflash|dflash2|dspark|dspine (a context lookup's "
+                                 "rounds take --lookup-draft-tokens)");
         }
         return;
     case SpeculativeBackend::Mtp:
     case SpeculativeBackend::DFlash:
-    case SpeculativeBackend::DFlash2:
         if (options.draft_tokens == 0 || options.draft_tokens > 15) {
             throw OptionConflict({"spec", "draft-tokens"},
                                  std::string("--spec ") + speculative_backend_name(options.backend) +
                                      " requires --draft-tokens in [1,15]");
+        }
+        return;
+    case SpeculativeBackend::DFlash2:
+        // Without --draft-tokens Inkling 2's round verifies the drafter's whole block; the
+        // Qwen3.5-core models and Qwen3.8-Flash-Next refuse that themselves.
+        if (options.draft_tokens > 15) {
+            throw OptionConflict({"spec", "draft-tokens"},
+                                 "--spec dflash2 takes --draft-tokens up to 15");
         }
         return;
     case SpeculativeBackend::DSpark:

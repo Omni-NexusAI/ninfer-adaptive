@@ -128,12 +128,30 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                      PagedKVLayerView cache, cudaStream_t stream);
 
 /**
+ * Append the BF16 K/V columns of B sequences to batched paged storage of any 16-bit-input or
+ * quantized D256 profile above except Float16.
+ *
+ * k/v are contiguous BF16 [256,Hkv,W,B] with Hkv=1..4, positions contiguous device I32 [W,B],
+ * table_rows contiguous device I32 [B], and valid_columns either empty (every column valid) or
+ * contiguous device I32 [B]. For row b, columns i < min(max(valid_columns[b], 0), W) are stored at
+ * positions[0,b] + i through table row table_rows[b], each in exactly the representation the
+ * single-sequence form stores for that column (the fused append of causal attention stores the
+ * same). The columns past a row's valid count write nothing. The caller guarantees positions[i,b]
+ * = positions[0,b] + i, materialized table entries for every stored position, and that no two
+ * stored columns address the same row of the cache. Inputs are unchanged.
+ */
+void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
+                     const Tensor& valid_columns, const Tensor& table_rows,
+                     PagedKVBatchLayerView cache, cudaStream_t stream);
+
+/**
  * Append device-selected BF16 prefixes to batched paged growing-cache storage.
  *
- * k/v are contiguous BF16 [128,8,T,B], positions is contiguous device I32 [T,B], and counts and
- * table_rows are contiguous device I32 [B]. For row b and i in [0,counts[b]), k/v[:, :, i, b]
- * store K and V bit-for-bit, both BF16, at logical position positions[i,b] through
- * table row table_rows[b]. The paged planes use head-major order [128,64,Nphysical,8]. No byte
+ * k/v are contiguous BF16 [128,Hkv,T,B] with Hkv 2, 4 or 8, positions is contiguous device I32
+ * [T,B], and counts and table_rows are contiguous device I32 [B]. For row b and i in
+ * [0,counts[b]), k/v[:, :, i, b] store K and V bit-for-bit, both BF16, at logical position
+ * positions[i,b] through table row table_rows[b]. The paged planes use head-major order
+ * [128,64,Nphysical,Hkv]. No byte
  * belonging only to the rejected physical tail [counts[b],T) is written. Inputs are unchanged,
  * and the Op neither decides nor publishes a committed frontier.
  *
@@ -150,11 +168,11 @@ void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& posi
  * Append device-selected BF16 prefixes to lane-owned cyclic storage.
  *
  * k/v, positions, counts, and their storage-conversion and mutation contracts match the paged
- * overload; lanes[b] selects the destination lane. The registered profiles have fixed geometry
- * D=128, Hkv=8 and capacity 2048, 4096 or 8192. Absolute position p maps to slot p mod capacity.
- * For a nonempty prefix, the caller guarantees that the row's existing live interval ends
- * immediately before positions[0,b]. Advancing it by counts[b] makes every overwritten old slot
- * dead, and one row commits at most the ring capacity. A zero count reads no positions or K/V
+ * overload; lanes[b] selects the destination lane. The registered profiles have D=128, Hkv 2, 4
+ * or 8 (the cache's and k's) and capacity 2048, 4096 or 8192. Absolute position p maps to slot p
+ * mod capacity. For a nonempty prefix, the caller guarantees that the row's existing live interval
+ * ends immediately before positions[0,b]. Advancing it by counts[b] makes every overwritten old
+ * slot dead, and one row commits at most the ring capacity. A zero count reads no positions or K/V
  * and changes no cache bytes. Physical T is independent of the committed prefix length.
  * Consequently, no two live writes race for one physical slot. The Op does not own or publish the
  * lane frontier.

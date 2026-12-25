@@ -73,11 +73,16 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
 | `qwen3_8_27b_nvfp4_nvidia` | nvidia/Qwen3.8-27B-NVFP4 (ModelOpt AutoQuant): imported NVFP4 MLP projections and per-row FP8 attention and GDN projections; FP8 embedding, and the NVFP4 output head re-quantized to FP8 | `quantized` |
 | `qwen3_8_27b_nvfp4_orcarouter` | orcarouter/Qwen3.8-27B-Uncensored-NVFP4 (GPTQ compressed-tensors): imported NVFP4 MLP projections in layers 0-55, per-row FP8 everywhere else; FP8 embedding and output head from BF16 | `quantized` |
-| `bonsai2_27b_ternary` | Imported ternary T2 text tower with Hadamard-rotated Uses, Q8 primal embedding | `ternary` (GGUF) |
+| `bonsai2_27b_ternary` | Ternary Bonsai 2 or 2.5: the Hadamard-rotated ternary text tower, token table and output head kept as stored (PQ2_0 as `t2_g128_fp16`, PTQ1_0 as `gguf_ptq1_0`) with the signs on their Uses; an `-mtp` GGUF's MTP head in its Q4_0 blocks | `ternary` (GGUF), `vision` (mmproj GGUF) |
 | `qwen3_8_27b_gguf` | Every text, embedding, head and MTP tensor in its GGUF block format, byte for byte; an untied BF16 output head as BF16 words | `gguf` (GGUF), `vision` (mmproj GGUF) |
-| `qwen3_8_flash_next_gguf` | Qwen3.8-Flash-Next: every text tensor in its GGUF block format, byte for byte, expert banks expert-major, and the n-gram table's IQ4_NL or Q8_0 rows in the same artifact or in a table artifact of their own; every hyper-connection matrix as ggml Q8_0 rows (the release's BF16 ones re-quantised); the MTP block from an MTP GGUF, its matrices in their blocks | `gguf` (the release's first shard), `ngram` (its second shard), `vision` (mmproj GGUF), `mtp` (an MTP GGUF) |
+| `qwen3_8_flash_next_gguf` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](qwen4-35b-a3b.md): every text tensor in its GGUF block format, byte for byte, expert banks expert-major, and the n-gram table's BF16, IQ4_NL or Q8_0 rows in the same artifact or in a table artifact of their own; every hyper-connection matrix as ggml Q8_0 rows (the release's BF16, Q4_K or Q5_K ones re-quantised); the MTP block from an MTP GGUF or from the model's GGUF, its matrices in their blocks | `gguf` (the release's first shard), `ngram` (its second shard), `vision` (mmproj GGUF), `mtp` (an MTP GGUF; Qwen4-35B-A3B's model GGUF holds its own) |
 | `qwen3_8_flash_next_gguf_preserve` | [Native-source preservation](flash-next-native-dflash2.md): encoded expert grids, FP32 norm gamma and decay, Basalt HC8 rounding and BF16 prefill injection; explicit `--compat-bf16` for the source recipe's compatibility casts | `gguf`, `ngram` (GGUF or NVIDIA FP8 PLE safetensors), optional `vision` and `mtp` |
+| `qwen3_8_flash_next` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](qwen4-35b-a3b.md) from its safetensors checkpoint: routed experts' gate and up Q4 and down Q5, the shared expert, attention and Gated DeltaNet Q8, embedding Q8, head Q6, the MTP block's routed experts Q4 and its other projections BF16; the n-gram table as FP8 rows or IQ4_NL rows | `ngram` (the checkpoint's BF16 table shards or an IQ4_NL table GGUF), `mtp` (safetensors) |
+| `qwen3_8_flash_next_q8` | The same with every routed and shared expert, the MTP block's too, as GGUF Q8_0 banks, which disk residency and tensor parallelism need | as `qwen3_8_flash_next` |
+| `qwen3_8_flash_next_nvfp4` | A ModelOpt NVFP4 checkpoint of [Qwen4-35B-A3B](qwen4-35b-a3b.md#from-a-modelopt-nvfp4-checkpoint): every routed expert's E2M1 codes and E4M3 block scales as ggml NVFP4 banks, its three matrix multipliers as FP32 expert scales, the shared experts and the MTP block's experts (per-block FP8 in the checkpoint) as GGUF Q8_0 banks, the rest as `qwen3_8_flash_next`; the n-gram table as a stock table GGUF holds it, or the checkpoint's FP8 table as Q8_0 rows | `ngram` (a Q8_0 or IQ4_NL table GGUF, or the checkpoint) |
+| `qwen3_8_flash_next_nvfp4_hc8` | The same with the hyper-connection matrices as HC8 (`gguf_q8_0`) instead of the checkpoint's BF16 | as `qwen3_8_flash_next_nvfp4` |
 | `edge0_pack`, `edge0_pack_q8`, `edge0_pack_q4` | Edge0-145B and Edge0-120B from an Edge0 release folder: the Flash-Next skeleton GGUF as `qwen3_8_flash_next_gguf` reads it, every latent expert row (NVFP4, Q3_K, IQ4_NL) and encoder and decoder row (Q8_0 or Q4_0: the release's choice, or the one the recipe names) byte for byte, the labels, the NVFP4 experts' FP32 multipliers or the reciprocals of the Q3_K builds' column scales; the FP8 n-gram table's codes in the artifact or in a table artifact of their own; the release's MTP block | `pack` (the release folder); `gguf`, `ngram`, `mtp` override its files |
+| `qwen4_dense` | [Dense Qwen4](qwen4-dense.md) from its safetensors checkpoint: Q4 MLP gate and up and mixer query and key, Q5 MLP down and the other mixer projections, HC8 (`gguf_q8_0`) hyper-connection matrices, Q8 embedding and MTP block, Q6 head | none |
 | `gemma4_gguf` | Gemma 4 26B-A4B or the dense 31B from Google's QAT GGUF (or a mixed-format GGUF of it): every matrix in its block format (Q4_0, the tied token table Q6_K), byte for byte, a block's Q, K and V grouped into one parent when they share a format and the [gate; up] MLP projections always, the vectors and expert scales as FP32; with `--components text,mtp` the assistant from its own GGUF the same way, with `vision` the tower from the release's mmproj | `gguf`, `mtp`, `vision` (mmproj GGUF) |
 | `flint_gguf` | Flint from a llama.cpp GGUF (Unsloth's UD-Q4_K_XL or another quantization): every matrix in its block format, byte for byte, the routed experts' gate and up banks interleaved per expert by whole rows, a block's Q, K and V grouped into one parent when they share a format and the [gate; up] rows of the dense MLP and the shared expert always, the router (BF16 in the GGUF), norms and sinks as FP32 | `gguf` |
 | `deepseek_v41_gguf` | DeepSeek-V4.1-Flash from ISTA-DASLab's split GSQ-RCO GGUF, in llama.cpp's layout or the earlier one: every matrix in its block format, byte for byte, the routed experts' gate and up banks interleaved per expert by whole rows, the BF16 and F32 tensors (router, compressors, indexers, hyper-connection matrices, norms, sinks) as FP32, the Engram gate as the FP32 product of its BF16 factors; the Engram GGUF's IQ4_NL rows in the same artifact or in a table artifact of their own | `gguf` (the first shard), `engram` (the Engram GGUF), `dspark`, `vision`, `bias_vl` (the earlier layout's image routing bias) |
@@ -168,19 +173,24 @@ text,vision,mtp,dflash2`). An artifact may contain several optional
 components; the Engine loads only the ones selected at startup, including at most one speculative
 backend. Component availability and startup selection are independent.
 
-### Ternary Bonsai 2 27B
+### Ternary Bonsai 2 and 2.5 27B
 
 `bonsai2_27b_ternary` ([`ternary.py`](../tools/convert/ternary.py)) builds a Qwen3.8-27B artifact
-whose text tower comes from PrismML's `Ternary-Bonsai-2-27B-PQ2_0.gguf`. Every text projection
-except the GDN A/B controls, the output head and the token-embedding table are stored as
-`t2_g128_fp16`: the ternary codes and their per-128 scales are imported without rounding. Those
+whose text tower comes from PrismML's `Ternary-Bonsai-2-27B-PQ2_0.gguf`, or from a Bonsai 2.5
+release in either of its two ternary forms. Every text projection except the GDN A/B controls, the
+output head and the token-embedding table are stored without rounding: PQ2_0 rows as
+`t2_g128_fp16` (the ternary codes and their per-128 scales), PTQ1_0 rows as `gguf_ptq1_0`, their
+28-byte blocks byte for byte ([GGUF block formats](gguf.md#formats)). Those
 matrices are Hadamard-rotated in the checkpoint, so each projection's Uses carry the
 `hadamard_signs` auxiliary of its input width (three shared vectors in total), and the runtime
 rotates the matching activations. The token table has no Use of its own: the runtime restores each
 gathered row to the primal basis with the hidden-width signs that the output head carries. The
 recipe also undoes llama.cpp's exporter conventions: GDN value heads return from the tiled to the
-grouped order, norms from `1 + w` to `w`, and `ssm_a` to `A_log`. Vision and the frontend
-resources come from the Qwen3.8-27B checkpoint, which shares the geometry. The published artifact
+grouped order, norms from `1 + w` to `w`, and `ssm_a` to `A_log`; Bonsai 2.5 stores its GDN
+controls as F32 words, which the recipe takes only when BF16 holds every one exactly. Vision and the
+frontend resources come from the Qwen3.8-27B checkpoint, which shares the geometry, or Vision from
+the release's `mmproj` GGUF with `--source vision=` (in the official Vision formats). The published
+Bonsai 2 artifact
 takes its MTP head and DFlash2 adapter from ProCreations' heads trained on Bonsai 2 itself
 ([MTP](https://huggingface.co/ProCreations/Ternary-Bonsai-2-27B-MTP),
 [DFlash2](https://huggingface.co/ProCreations/Ternary-Bonsai-2-27B-DFlash2)), which accept more drafts
@@ -204,13 +214,60 @@ python3 -m tools.convert \
 
 Without `--source mtp` the MTP head comes from the checkpoint, and `--source
 dflash2=/path/to/Qwen3.8-27B-DFlash2` selects z-lab's adapter. `--proposal` takes the proposal
-head's rows from the ternary output head itself: PrismML's T2 rows of the 131,072 most frequent
-tokens, in their own encoding and with the head's rotation, so a draft through `--lm-head-draft`
-scores those tokens exactly as the full head does. It adds 170 MiB to the file and is loaded only
-with `--lm-head-draft`.
+head's rows from the ternary output head itself: PrismML's rows of the 131,072 most frequent
+tokens, in their own encoding (T2 or PTQ1_0 blocks) and with the head's rotation, so a draft through
+the proposal head scores those tokens exactly as the full head does. It adds 170 MiB to the Bonsai 2
+file; a drafter loads it unless `--full-draft-head` keeps the drafts on the full head.
+
+Bonsai 2.5's `-mtp` GGUFs carry PrismML's MTP head as block 64: one layer in Q4_0 blocks, which
+PrismML fine-tuned from Bonsai 2's head (itself started from Qwen3.8-27B's). With `--components
+...,mtp` and no `--source mtp`, the recipe stores its blocks byte for byte as `gguf_q4_0`; the head
+reads the Engine's ordinary, unrotated activations. Bonsai 2.5 has no DFlash2 adapter. The two
+published artifacts:
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.8-27B \
+  --recipe bonsai2_27b_ternary \
+  --source ternary=/path/to/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+  --source vision=/path/to/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf \
+  --components text,vision,mtp \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
+  --proposal \
+  --name bonsai2.5-27b \
+  --out models/Ternary-Bonsai-2.5-27B-PTQ1_0-ninfer-v3.ninfer
+```
+
+`--source ternary=.../Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf` gives the PQ2_0 artifact. `--model`
+needs only the checkpoint's configuration and tokenizer files here. PQ2_0 and PTQ1_0 hold the same
+ternary values and scales; PTQ1_0 packs them in 1.75 bits per weight instead of 2.125.
 
 A named source whose path ends in `.gguf` opens as a GGUF file; the recipe validates its header,
-tensor set and Hadamard metadata before reading anything.
+tensor set and Hadamard metadata before reading anything. Both Bonsai releases also take the
+looped Qwen3.8-27B adapter ([a loop adapter](#a-loop-adapter)).
+
+### A loop adapter
+
+A Qwen3.5-core dense model, Qwen3.8-Flash-Next, Qwen4-35B-A3B and DeepSeek-V4.1 take a
+recurrent-depth loop adapter ([loop adapters](looped-qwen.md)) as an overlay, an artifact of its
+own that the engine attaches to the model's artifact (`--loop-adapter`): `--recipe loop_adapter
+--components loop --source loop=ADAPTER.safetensors` stores the adapter's tensors as published
+(FP32), with its metadata from the `.json` of the same name beside it; `--model` names the base
+checkpoint, whose config gives the widths, and none of its weights is written. `--components
+loop,mtp` adds an MTP head (`--source mtp=HEAD.safetensors`, its projections Q8), which then
+replaces the model's own. An overlay's metadata says `overlay: true`; its components target the
+base artifact's `text`, and the loader checks the adapter against that artifact's geometry.
+`--components ...,loop` beside `text` bakes the adapter into the model's artifact instead.
+`--mtp-hidden pre_norm` marks an MTP head that reads the last layer's residual before the final
+norm, as the Looped-Qwen3.8-27B release's calibrated head does (`--source
+mtp=model-mtp.safetensors`); the default, `final_norm`, is the base releases'. Commands and the
+published adapter: [Looped Qwen3.8-27B](looped-qwen.md#converting).
+
+A DeepSeek-V4.1 adapter, kforge's sushi export (`sushi-dsv41-loop-v1`), converts the same way from
+the export's directory (`--source loop=DIR`), with `--model` naming a directory with
+DeepSeek-V4.1's `config.json`. The export records no run settings: `--loop-passes`,
+`--loop-cd-omega` and `--loop-cd-ref` set the overlay's defaults. Commands and the published
+overlays: [Looped DeepSeek-V4.1](looped-qwen.md#converting-the-deepseek-v41-adapter).
 
 ### A mixed-precision Qwen3.8-27B GGUF
 
@@ -221,8 +278,10 @@ table, output head and, in an `-mtp` file, the MTP head keep their blocks: each 
 matching `gguf_*` format in the `gguf_blocks_v1` layout, so a row of the artifact is a row of the
 GGUF, byte for byte, and nothing is requantized. The one exception is the GDN controls
 (`ssm_alpha`, `ssm_beta`), which the Engine takes in BF16: an export that stores them as Q8_0
-blocks, as Underdog-Saluki's releases do, has their values rounded to BF16. An untied BF16 output
-head, which some community builds keep beside their blocks, is stored as `bf16` with the same
+blocks, as Underdog-Saluki's releases do, has their values rounded to BF16.
+`--source mtp=HEAD.safetensors` replaces the file's MTP head with another one, such as the looped
+release's calibrated head, whose projections take the official recipe's Q8 rows. An untied BF16
+output head, which some community builds keep beside their blocks, is stored as `bf16` with the same
 words; no other unquantized type is accepted. All eighteen `gguf_*` block types are supported:
 Q8_0, Q2_0, Q4_0, Q5_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL
 and IQ4_XS ([GGUF block formats](gguf.md)). The recipe undoes llama.cpp's Qwen3.5 exporter
@@ -334,18 +393,32 @@ model shard of a Qwen3.8-Flash-Next GSQ-RCO release the same way: every matrix k
 the 512-expert banks stay expert-major (one expert is one contiguous byte range), and the exporter's
 conventions are undone by row gathers and exact small-tensor transforms. The release's second
 shard, the n-gram table, is the `ngram` component: the model always records the table's hash
-constants, row format and SHA-256. Both IQ4_NL and Q8_0 (Q8PLE) table rows keep their
-stored bytes. `--components` decides where the rows go -- `text,ngram`
-(the default) into the model's artifact, `text` nowhere (the model reads a table artifact at run
-time), `ngram` into a table artifact without a model. The runtime reads only the rows each token
-addresses. `mtp` beside `text` adds the MTP block from one of Unsloth's MTP GGUFs
-(`--source mtp=...shared-Q8_0.gguf`, block 48 with `nextn.*` tensors): its fused input projection
+constants, row format and SHA-256. BF16, IQ4_NL and Q8_0 (Q8PLE) table rows keep their
+stored bytes; the larger formats are the recommended ones
+([which table to use](qwen3-8-flash-next.md#which-table-to-use)). `--components` decides where the
+rows go -- `text,ngram` (the default) into the model's artifact, `text` nowhere (the model reads a
+table artifact at run time), `ngram` into a table artifact without a model. The runtime reads only
+the rows each token addresses. `mtp` beside `text` adds the MTP block from one of Unsloth's MTP
+GGUFs (`--source mtp=...shared-Q8_0.gguf`, block 48 with `nextn.*` tensors): its fused input projection
 `eh_proj` splits between blocks into `fc_embedding` and `fc_hidden`, its norms drop their `1 + w`,
 and its hyper-connection matrices keep their Q8_0 blocks. The text model's hyper-connection
 matrices, BF16 in the GSQ-RCO GGUFs, are the one thing the recipe re-quantises: to ggml Q8_0 by its
 reference rounding, which halves the largest share of a decoded token's weight reads. Commands,
 runtime options and measurements:
 [Qwen3.8-Flash-Next](qwen3-8-flash-next.md).
+
+### Qwen4-35B-A3B GGUF releases
+
+`qwen3_8_flash_next_gguf` reads Unsloth's Qwen4-35B-A3B GGUFs with the release's `config.json` and
+`tokenizer-compat` files as `--model`. Each quantized release is two shards, the model and the
+n-gram table (IQ4_NL, Q5_1 or Q8_0 rows of 128 values; the runtime decodes IQ4_NL and Q8_0 rows,
+not Q5_1). A BF16 table GGUF, as ISTA-DASLab and Unsloth publish it, converts with `--components ngram`
+and is the recommended table ([the n-gram tables](qwen4-35b-a3b.md#the-n-gram-tables)). The model
+shard holds the MTP block after the 40 layers (`nextn_predict_layers` 1), which the `mtp` component
+reads without `--source mtp`, and llama.cpp's concatenated matrices (`attn_qkv_gate`,
+`ssm_beta_alpha`, `hc_{attn,ffn}_down_inject`), which the converter splits by rows. Hyper-connection
+matrices that a release stores in Q4_K or Q5_K become Q8_0 rows, as Flash-Next's BF16 ones do.
+Commands, the published conversions and their checks: [Qwen4-35B-A3B](qwen4-35b-a3b.md).
 
 ### Edge0 release folders
 
@@ -356,6 +429,30 @@ its expert, encoder and decoder rows byte for byte. The text configuration gains
 latent width, the 8 groups and which scales the artifact stores). The FP8 n-gram table becomes
 `fp8_e4m3fn_row_fp16` rows with the release's one scale in each row, and `--components` places it as
 for Flash-Next. Commands, runtime options and the mathematics: [Edge0](edge0.md).
+
+### Dense Qwen4 checkpoints
+
+`qwen4_dense` reads a dense Qwen4 (`Qwen4ForCausalLM`) safetensors checkpoint through the
+Flash-Next converter ([`qwen4_exp.py`](../tools/convert/qwen4_exp.py)): the same hyper-connection,
+Gated DeltaNet and sparse-attention tensors, a SwiGLU MLP in every layer and in the MTP block, and
+no PLE, so no n-gram table. No GGUF layout of dense Qwen4 exists, so `--source gguf` and `--source
+pack` are refused for it.
+Commands, the accepted geometry and the checks: [Dense Qwen4](qwen4-dense.md).
+
+### Qwen4-35B-A3B checkpoints
+
+`qwen3_8_flash_next` and `qwen3_8_flash_next_q8` read a Qwen4-35B-A3B safetensors checkpoint
+through the Flash-Next converter, which takes its config's hidden width of 2048 and 256 experts of
+width 512. The second writes the experts as GGUF Q8_0 banks, so its artifact takes disk residency
+and tensor parallelism. A checkpoint whose regular tokenizer files are in `tokenizer-compat/` (the
+root holding a tiktoken vocabulary, as in the release) is read from there. Both recipes bind every
+parameter of the release from its safetensors headers; neither has converted its weights.
+`qwen3_8_flash_next_nvfp4` and `qwen3_8_flash_next_nvfp4_hc8` read a ModelOpt NVFP4 checkpoint of
+the model ([`qwen4_exp_nvfp4.py`](../tools/convert/qwen4_exp_nvfp4.py)): a routed expert's E2M1 codes and E4M3
+block scales go into a ggml NVFP4 bank without requantization, its matrices' multipliers into the
+layer's FP32 expert scales, and `--source ngram` names a table GGUF of the stock model or the
+checkpoint's own FP8 table. Commands, the accepted geometry and the checks:
+[Qwen4-35B-A3B](qwen4-35b-a3b.md).
 
 ### Gemma 4 GGUF releases
 
@@ -407,14 +504,15 @@ digest stay the same. Commands, runtime defaults and measurements: [DeepSeek-V4.
 `inkling2_gguf` ([`inkling2.py`](../tools/convert/inkling2.py)) imports Inkling 2 Mini from a
 llama.cpp GGUF of `thinkingmachines/Inkling-2-Mini` with `--model` holding the release's
 `config.json`, tokenizer, `chat_template.jinja` and `generation_config.json` and `--source gguf=`
-the GGUF. It reads both layouts of Unsloth's repository: llama.cpp's `inkling2_loop` (24 blocks,
-the loop's message queries and controllers per block) and the earlier `inkling2` of its root files
-(48 unrolled blocks in the metadata, the queries global). Both convert to the same payload byte for
-byte. It checks the GGUF's metadata against the config (the stored and visited layers, the
-sliding-window pattern, the attention and expert geometry, the softcap) and imports every row as
-stored. `--components text,vision,dspark` adds the vision tower from `--source vision=` (the
-release's mmproj, projector `inkling2v`) and the DSpark drafter from `--source dspark=` (llama.cpp
-architecture `dflash`). Commands, runtime defaults and measurements: [Inkling 2 Mini](inkling2.md).
+the GGUF. It reads both layouts of Unsloth's repository: llama.cpp's `inkling2_loop` of its root
+files (24 blocks, the loop's message queries and controllers per block) and the earlier `inkling2`
+in `Old_Support/` (48 unrolled blocks in the metadata, the queries global). Both convert to the same
+payload byte for byte. It checks the GGUF's metadata against the config (the stored and visited
+layers, the sliding-window pattern, the attention and expert geometry, the softcap) and imports
+every row as stored. `--components text,vision,dspark` adds the vision tower from `--source vision=`
+(the release's mmproj, projector `inkling2v`) and the DSpark drafter from `--source dspark=`
+(llama.cpp's mainline architecture `dflash`, Unsloth's root `dspark-Inkling-2-Mini-Q8_0.gguf`, its
+Markov output folded with the head; the earlier `dspark-Inkling-2-Mini-Q8_0_Old.gguf` is refused). Commands, runtime defaults and measurements: [Inkling 2 Mini](inkling2.md).
 
 ## Change part of a recipe
 
@@ -489,6 +587,7 @@ The converter currently writes these formats:
 | `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | `grouped_absmax`, `grouped_search` | Supply a custom method/source if needed |
 | `fp8_e4m3fn_row_bf16` | `fp8_row_maxabs` | `import_encoded` |
 | `nvfp4` | Supply a custom quantizer | `import_encoded` |
+| `mxfp8` | None: it stores exact values only | `import_encoded` (Inkling 2's exact BF16 expert banks) |
 
 `grouped_absmax` stores one FP16 scale per group and signed integer codes. `grouped_search` stores
 the same words but picks each group's scale from about seventy candidates by the rounding error
@@ -512,7 +611,9 @@ does not cover (the embedding, the output head, MTP and draft components) are se
 channel weights. The search runs on `--device`; a CUDA device is much faster than the CPU.
 
 `fp8_row_maxabs` first rounds input values to BF16, then produces E4M3FN codes and one BF16
-multiplier per row.
+multiplier per row. Rows quantize independently, so it reads at least 2,097,152 values a chunk
+whatever `--rows-per-chunk` says (16,384 rows of an n-gram table of width 128); the bytes do not
+depend on the chunk.
 `import_encoded` preserves compatible code and scale words, including NVFP4's matrix weight divisor.
 It does not dequantize and requantize them.
 

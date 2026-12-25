@@ -2,10 +2,11 @@
 
 Every text projection, the token table, the output head and the MTP head of an ``-mtp`` build are
 stored as the exporter's own blocks, one ggml type per tensor, so no weight is re-quantised: a row
-of the artifact is byte for byte a row of the GGUF. An untied BF16 output head, which some
-community builds keep, stays BF16, its words exact. llama.cpp's Qwen3.5 exporter conventions are
-undone where they touch rows or small tensors: value heads return to the grouped order,
-zero-centred norms drop their stored ``1 + w`` and ``ssm_a`` becomes ``A_log`` again.
+of the artifact is byte for byte a row of the GGUF. ``--source mtp`` replaces the GGUF's MTP head
+with a safetensors one, whose projections take the official recipe's Q8 rows. An untied BF16 output
+head, which some community builds keep, stays BF16, its words exact. llama.cpp's Qwen3.5 exporter
+conventions are undone where they touch rows or small tensors: value heads return to the grouped
+order, zero-centred norms drop their stored ``1 + w`` and ``ssm_a`` becomes ``A_log`` again.
 
 ``ssm_out`` is the exception. Its tiled value heads are its input columns, which a row copy cannot
 move without re-quantising. Its encoded rows keep the stored order, and their import gives the Use an
@@ -40,7 +41,7 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .official_recipes import Q4, Q5, Q6, Q8
-from .sources.gguf import TYPE_BF16, GGUFFile
+from .sources.gguf import TYPE_BF16, TYPE_PTQ1_0, GGUFFile, decode_ptq1_0
 from .sources.logical import EncodedRows, LogicalSource, array_source
 from .ternary import (
     ATTENTION_HEAD_DIM,
@@ -249,6 +250,10 @@ def has_mtp(gguf: GGUFFile) -> bool:
 def validate(gguf: GGUFFile) -> None:
     """Refuse any GGUF that is not a dense Qwen3.5/3.8-27B text tower of stored block types."""
 
+    if any(key.startswith("prism.hadamard.") for key in gguf.kv):
+        raise ValueError(
+            f"{gguf.path}: a Hadamard-rotated PrismML GGUF converts with bonsai2_27b_ternary"
+        )
     for key, expected in EXPECTED_HEADER.items():
         if gguf.kv.get(key) != expected:
             raise ValueError(
@@ -378,6 +383,29 @@ def dequantize_nvfp4(blocks: np.ndarray) -> np.ndarray:
     return (_NVFP4_VALUES[codes] * scale).reshape(rows, -1)
 
 
+def nvfp4_blocks(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """ggml NVFP4 rows of pair-packed rows: `codes` uint8 ``[rows, k / 2]`` holds value 2 i in the
+    low nibble of byte i and value 2 i + 1 in the high one (compressed-tensors' and ModelOpt's
+    order), `scales` uint8 ``[rows, k / 16]`` an E4M3 byte for each 16 values. The bytes move and
+    keep their meaning: a ggml block halves its scale and doubles its code values
+    (dequantize_nvfp4), so every weight is the source's code times its scale."""
+
+    rows = codes.shape[0] if codes.ndim == 2 else -1
+    if (codes.dtype != np.uint8 or scales.dtype != np.uint8 or rows < 0
+            or codes.shape[1] % 32 or scales.shape != (rows, codes.shape[1] // 8)):
+        raise ValueError("NVFP4 rows need uint8 codes [rows, k / 2] and scales [rows, k / 16] "
+                         "with k a multiple of 64")
+    # ggml reads bits 0-6 of a scale byte and takes 0x7F as zero; E4M3 has NaN there.
+    if ((scales & 0x80) != 0).any() or (scales == 0x7F).any():
+        raise ValueError("NVFP4 block scales must be nonnegative finite E4M3 bytes")
+    pairs = codes.reshape(rows, -1, 8)
+    values = np.stack((pairs & 15, pairs >> 4), axis=-1).reshape(rows, -1, 16)
+    out = np.empty((rows, codes.shape[1] // 32, 36), dtype=np.uint8)
+    out[..., :4] = scales.reshape(rows, -1, 4)
+    out[..., 4:] = (values[..., :8] | (values[..., 8:] << 4)).reshape(rows, -1, 32)
+    return out.reshape(rows, -1)
+
+
 def dequantize_mxfp4(blocks: np.ndarray) -> np.ndarray:
     """ggml MXFP4 rows: 32 values per 17-byte block, an E8M0 exponent byte e then 16 code bytes;
     value j is kvalues[c] * 2^(e - 128) (kvalues doubled), c the low nibble of byte j for j < 16
@@ -412,18 +440,28 @@ def mxfp4_as_q8_0(blocks: np.ndarray) -> np.ndarray:
     return out
 
 
+def dequantize_ptq1_0(blocks: np.ndarray) -> np.ndarray:
+    """PrismML PTQ1_0 rows (``uint8 [rows, row bytes]``, 28-byte blocks of 128 ternary values):
+    each value times its block's binary16 d."""
+
+    rows = blocks.shape[0]
+    ternary = decode_ptq1_0(np.ascontiguousarray(blocks).reshape(rows, -1, 28))
+    values = ternary.values.astype(np.float32) * ternary.scales.astype(np.float32)[..., None]
+    return values.reshape(rows, -1)
+
+
 GGML_Q4_0 = 2
 GGML_MXFP4 = 39
 GGML_NVFP4 = 40
 _LOCAL_DECODERS = {GGML_Q2_0: dequantize_q2_0, GGML_Q4_0: dequantize_q4_0,
                    GGML_Q8_0: dequantize_q8_0, GGML_MXFP4: dequantize_mxfp4,
-                   GGML_NVFP4: dequantize_nvfp4}
+                   GGML_NVFP4: dequantize_nvfp4, TYPE_PTQ1_0: dequantize_ptq1_0}
 
 
 def dequantize_blocks(type_id: int, blocks: np.ndarray) -> torch.Tensor:
     """FP32 values ``[rows, columns]`` of encoded ggml rows ``blocks`` (``uint8 [rows, row
-    bytes]``) of block type `type_id`: local decoders for Q2_0, Q4_0, Q8_0, MXFP4 and NVFP4,
-    gguf-py's for the others."""
+    bytes]``) of block type `type_id`: local decoders for Q2_0, Q4_0, Q8_0, MXFP4, NVFP4 and
+    PTQ1_0, gguf-py's for the others."""
 
     rows = blocks.shape[0]
     local = _LOCAL_DECODERS.get(type_id)
@@ -645,14 +683,18 @@ def q8_native_source(
                          raw_source.read_values, encoded)
 
 
-def tiled_input_columns() -> np.ndarray:
+def tiled_input_columns(
+    k_heads: int = GDN_KEY_HEADS,
+    v_heads: int = GDN_VALUE_HEADS,
+    head_dim: int = GDN_HEAD_DIM,
+) -> np.ndarray:
     """For each stored ``ssm_out`` column (tiled value heads), its grouped activation element."""
 
-    columns = np.arange(GDN_VALUE_DIM, dtype=np.int64)
-    tiled_head, lane = columns // GDN_HEAD_DIM, columns % GDN_HEAD_DIM
-    per_key = GDN_VALUE_HEADS // GDN_KEY_HEADS
-    grouped_head = (tiled_head % GDN_KEY_HEADS) * per_key + tiled_head // GDN_KEY_HEADS
-    return (grouped_head * GDN_HEAD_DIM + lane).astype(np.int32)
+    columns = np.arange(v_heads * head_dim, dtype=np.int64)
+    tiled_head, lane = columns // head_dim, columns % head_dim
+    per_key = v_heads // k_heads
+    grouped_head = (tiled_head % k_heads) * per_key + tiled_head // k_heads
+    return (grouped_head * head_dim + lane).astype(np.int32)
 
 
 def _attention(
@@ -807,25 +849,30 @@ def _vision_source(model, sources):
     )
 
 
+def assign_vision(model, recipe, sources) -> None:
+    """Every Vision parameter from `--source vision` (the release's mmproj GGUF, or a checkpoint):
+    projections in the official Vision formats, the rest in their direct formats."""
+
+    vision = _vision_source(model, sources)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("vision/"):
+            continue
+        source = model.source(name, vision)
+        if parameter.projection:
+            recipe.assign(name, format=_vision_format(name), method=grouped_absmax, source=source)
+        else:
+            recipe.assign(
+                name, format=parameter.direct_format, method=cast_direct, source=source
+            )
+
+
 def _companions(model, recipe, sources) -> None:
     """Vision from the mmproj GGUF in the official formats; DFlash2 as the official recipe."""
 
-    vision = _vision_source(model, sources) if "vision" in model.components else None
+    if "vision" in model.components:
+        assign_vision(model, recipe, sources)
     for name, parameter in model.parameters.items():
-        if name.startswith("vision/"):
-            source = model.source(name, vision)
-            if parameter.projection:
-                recipe.assign(
-                    name, format=_vision_format(name), method=grouped_absmax, source=source
-                )
-            else:
-                recipe.assign(
-                    name,
-                    format=parameter.direct_format,
-                    method=cast_direct,
-                    source=source,
-                )
-        elif name.startswith(("dflash/", "dflash2/")) and parameter.projection:
+        if name.startswith(("dflash/", "dflash2/")) and parameter.projection:
             if name.endswith(
                 (
                     "/attention_conv/kernel_projection",
@@ -866,10 +913,16 @@ def qwen3_8_27b_gguf(model, recipe, sources):
     validate(gguf)
     vocabulary = stored_vocabulary(gguf)
     check_vocabulary(model, gguf, vocabulary)
-    mtp = "mtp" in model.components
+    # The GGUF's own MTP head (block 64), unless `--source mtp` names another one, which takes the
+    # official recipe's Q8 projections.
+    mtp = "mtp" in model.components and "mtp" not in sources
     if mtp and not has_mtp(gguf):
         raise ValueError(f"{gguf.path}: the MTP component needs an -mtp GGUF (blk.64.nextn.*)")
     _companions(model, recipe, sources)
+    if "mtp" in model.components and not mtp:
+        for name, parameter in model.parameters.items():
+            if name.startswith("mtp/") and parameter.projection:
+                recipe.assign(name, format=Q8, method=grouped_absmax)
     encoded, direct = text_sources(gguf, mtp=mtp, vocabulary=vocabulary)
     formats = {}
     for name, source in encoded.items():
@@ -907,6 +960,7 @@ RECIPES = {"qwen3_8_27b_gguf": qwen3_8_27b_gguf}
 __all__ = [
     "EXPECTED_HEADER",
     "RECIPES",
+    "assign_vision",
     "block_format",
     "bf16_source",
     "block_source",
